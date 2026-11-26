@@ -110,10 +110,14 @@ PieGPIOController::stop(IOService *provider)
 	fInterruptCount = 0;
 	if (fDebounceTimer != NULL) {
 		fDebounceTimer->cancelTimeout();
-		fWorkLoop->removeEventSource(fDebounceTimer);
+		if (fDebounceTimer->getWorkLoop() != NULL) {
+			fWorkLoop->removeEventSource(fDebounceTimer);
+		}
 	}
 	if (fGate != NULL) {
-		fWorkLoop->removeEventSource(fGate);
+		if (fGate->getWorkLoop() != NULL) {
+			fWorkLoop->removeEventSource(fGate);
+		}
 	}
 	super::stop(provider);
 }
@@ -145,7 +149,7 @@ PieGPIOController::chipNumber(void)
 void
 PieGPIOController::readProperties(void)
 {
-	IOService *node = dtNode();
+	IORegistryEntry *node = dtNode();
 	char name[16];
 	snprintf(name, sizeof(name), "gpiochip%u", chipNumber());
 	setProperty(kPieGPIOChipNameKey, name);
@@ -202,6 +206,9 @@ PieGPIOController::readProperties(void)
 			continue;
 		}
 		Line &l = fLines[line - lineNamesFirst()];
+		if (l.immutable) {
+			continue;
+		}
 		l.reserved = true;
 		strlcpy(l.consumer, consumer != NULL ? consumer->getCStringNoCopy() : "kernel", sizeof(l.consumer));
 	}
@@ -307,6 +314,9 @@ PieGPIOController::logicalValue(unsigned line)
 void
 PieGPIOController::drive(unsigned line, bool logical)
 {
+	if (fLines[line].immutable) {
+		return;
+	}
 	const PieGPIOLineSettings &s = fLines[line].settings;
 	bool pin = logical != (s.activeLow != 0);
 	if (s.drive == OPEN_DRAIN && !fHwOpenDrain[line]) {
@@ -469,7 +479,7 @@ PieGPIOController::checkRequest(PieGPIORequestUserClient *client, const PieGPIOR
 		if (r->settings[i].edge != EDGE_NONE && !hwCanDetectEdges()) {
 			return kIOReturnUnsupported;
 		}
-		if (!reconfigure && (fLines[line].owner != NULL || fLines[line].reserved)) {
+		if (fLines[line].immutable || (!reconfigure && (fLines[line].owner != NULL || fLines[line].reserved))) {
 			return kIOReturnBusy;
 		}
 	}
@@ -487,6 +497,9 @@ void
 PieGPIOController::applySettings(unsigned line, const PieGPIOLineSettings *s, bool first)
 {
 	Line &l = fLines[line];
+	if (l.immutable) {
+		return;
+	}
 	uint8_t direction = s->direction;
 	if (direction == AS_IS) {
 		direction = first ? (hwIsOutput(line) ? OUTPUT : INPUT) : l.settings.direction;
@@ -617,7 +630,8 @@ PieGPIOController::setValues(PieGPIORequestUserClient *client, uint64_t mask, ui
 			return kIOReturnBadArgument;
 		}
 		for (uint32_t i = 0; i < client->fNumLines; i++) {
-			if ((mask & (1ULL << i)) && fLines[client->fOffsets[i]].settings.direction != OUTPUT) {
+			const Line &l = fLines[client->fOffsets[i]];
+			if ((mask & (1ULL << i)) && (l.immutable || l.settings.direction != OUTPUT)) {
 				return kIOReturnNotPermitted;
 			}
 		}
@@ -642,6 +656,9 @@ PieGPIOController::releaseLines(PieGPIORequestUserClient *client)
 		for (uint32_t i = 0; i < client->fNumLines; i++) {
 			unsigned line = client->fOffsets[i];
 			Line &l = fLines[line];
+			if (l.immutable) {
+				continue;
+			}
 			hwSetEdges(line, false, false);
 			l.owner = NULL;
 			l.debounceDeadline = 0;
@@ -681,7 +698,7 @@ PieGPIOController::callPlatformFunction(const OSSymbol *functionName, bool waitF
 				return kIOReturnBadArgument;
 			}
 			Line &l = fLines[line];
-			if (l.owner != NULL || (l.reserved && strncmp(l.consumer, consumer, sizeof(l.consumer)) != 0)) {
+			if (l.immutable || l.owner != NULL || (l.reserved && strncmp(l.consumer, consumer, sizeof(l.consumer)) != 0)) {
 				return kIOReturnBusy;
 			}
 			bool first = !l.reserved;
@@ -893,7 +910,7 @@ PieGPIOController::setPinctrl(IORegistryEntry *config, const char *consumer)
 	return gated(^IOReturn {
 		for (unsigned i = 0; i < count; i++) {
 			const Line &l = fLines[list[i].line];
-			if (l.owner != NULL || (l.reserved && strncmp(l.consumer, consumer, sizeof(l.consumer)) != 0)) {
+			if (l.immutable || l.owner != NULL || (l.reserved && strncmp(l.consumer, consumer, sizeof(l.consumer)) != 0)) {
 				return kIOReturnBusy;
 			}
 		}
@@ -929,7 +946,7 @@ PieGPIOController::releaseConsumer(const char *consumer)
 	return gated(^IOReturn {
 		for (unsigned line = 0; line < fLineCount; line++) {
 			Line &l = fLines[line];
-			if (l.reserved && l.owner == NULL && strncmp(l.consumer, consumer, sizeof(l.consumer)) == 0) {
+			if (!l.immutable && l.reserved && l.owner == NULL && strncmp(l.consumer, consumer, sizeof(l.consumer)) == 0) {
 				if (l.kernelFn != NULL) {
 					hwSetEdges(line, false, false);
 					l.kernelFn = NULL;
@@ -958,7 +975,7 @@ PieGPIOController::requestKernelEdges(const PieGPIOKernelEdges *e)
 			return kIOReturnUnsupported;
 		}
 		Line &l = fLines[e->line];
-		if (l.owner != NULL || (l.reserved && strncmp(l.consumer, consumer, sizeof(l.consumer)) != 0)) {
+		if (l.immutable || l.owner != NULL || (l.reserved && strncmp(l.consumer, consumer, sizeof(l.consumer)) != 0)) {
 			return kIOReturnBusy;
 		}
 		bool first = !l.reserved;

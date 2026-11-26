@@ -26,16 +26,16 @@ uc = $(shell echo $(1) | tr a-z A-Z)
 OTOOL := $(TOOLCHAIN)/prefix/bin/aarch64-apple-darwin-otool
 KERNEL = $(KB)/$(1)/obj/DEVELOPMENT_ARM64_$(call uc,$(1))/kernel.development.$(1)
 
-# kext NAME DIR SOURCES CXXFLAGS LIBDIRS
+# kext NAME DIR SOURCES CXXFLAGS LIBDIRS [SOCS]
 KEXT = $(MAKE) -s -f $(K)/kext.mk KEXT=$(1) KEXT_OBJ=$(KX)/$(2) KEXT_PLIST=$(CURDIR)/kexts/$(2)/Info.plist \
 	KEXT_SOURCES="$(addprefix $(CURDIR)/kexts/$(2)/,$(3))" KEXT_CXXFLAGS="$(4)" \
-	KEXT_LIBDIRS="$(5)" KEXT_LDFLAGS="$(KEXT_OSO)" KERNEL_BUILD=$(KB) all
+	KEXT_LIBDIRS="$(5)" KEXT_LDFLAGS="$(KEXT_OSO)" KERNEL_BUILD=$(KB) $(if $(6),KEXT_SOCS="$(6)") all
 PIEGPIO := -I$(CURDIR)/kexts/GPIO/include
 KEXT_OSO := -Wl,-oso_prefix,$(CURDIR)/
 KEXT_NOTICE := KEXT_LDFLAGS="-Wl,-sectcreate,__TEXT,__source,$(CURDIR)/debian/kext-source-notice.txt $(KEXT_OSO)"
 
 PI_SOCS := bcm2711 bcm2712
-EARLY := PIEWatchdog PIERandom@pi PIERTC@pi PIEDMA@pi piegpio@pi msdosfs IONetworkingFamily \
+EARLY := PIEWatchdog PIERandom@pi PIERTC@pi PIEDMA@pi piegpio msdosfs IONetworkingFamily \
 	PIEEthernet@pi PIEThermal@pi PIEBoard@pi IOSerialFamily PIESerial@pi PIECPUFreq@pi
 
 install:
@@ -70,7 +70,7 @@ install:
 	$(call KEXT,PIECPUFreq,CPUFreq,RPiCPUFreq.cpp)
 	$(call KEXT,PIEDMA,DMA,DMAController.cpp DMABCM2835.cpp DMADWAxi.cpp,-I$(CURDIR)/kexts/DMA/include)
 	$(call KEXT,piegpio,GPIO,PieGPIOController.cpp PieGPIOUserClient.cpp PieGPIOBCM2711.cpp PieGPIORP1.cpp \
-		PieGPIOBrcmstb.cpp,$(PIEGPIO))
+		PieGPIOBrcmstb.cpp PieGPIORockchip.cpp,$(PIEGPIO),,$(SOCS))
 	$(call KEXT,PIEEthernet,Ethernet,RPiGENET.cpp RPiGEM.cpp RPiPHY.cpp VirtioMMIONet.cpp,,$(KX)/IONetworkingFamily)
 	$(call KEXT,PIEUSBEthernet,USBEthernet,RTLUSBEthernet.cpp,-Wall -Werror -Wno-inconsistent-missing-override,$(KX)/IONetworkingFamily)
 	$(call KEXT,PIERTC,RTC,RPiRTC.cpp)

@@ -43,6 +43,7 @@ public:
 		PieGPIORequestUserClient *owner;        /* retained while it holds the line */
 		char consumer[kPieGPIONameSize];
 		bool reserved;                          /* the kernel's (IOGPIOReservedLines, a platform function) */
+		bool immutable;                         /* unavailable to claims, reconfiguration and release */
 		bool peripheral;                        /* given a peripheral's function by kPieGPIOSetPinctrl */
 		bool stable;                            /* a debounced line's last steady logical value */
 		PieGPIOLineSettings settings;           /* while it is requested */
@@ -133,7 +134,7 @@ protected:
 	 * (gpio-line-names, phandle, IOGPIOReservedLines), its number, label,
 	 * and its lines' first index in the node's.
 	 */
-	virtual IOService *dtNode(void) { return getProvider(); }
+	virtual IORegistryEntry *dtNode(void) { return getProvider(); }
 	virtual unsigned chipNumber(void);
 	virtual const char *chipLabel(void) = 0;
 	virtual unsigned lineNamesFirst(void) { return 0; }
@@ -175,6 +176,7 @@ private:
 
 	friend class PieGPIOChipUserClient;
 	friend class PieGPIORequestUserClient;
+	friend class PieGPIORockchipBank;
 };
 
 /* A process's view of the chip: line info, and its changes for the lines it watches. */

@@ -1,3 +1,13 @@
+xnu (12377.121.6+pie14) blueberry-pie-os; urgency=medium
+
+  * piegpio drives the RK3566's GPIO banks as gpiochip0 to gpiochip4. It
+    sets their pins' pulls and output levels from rockchip,pins groups for
+    kernel drivers. It leaves pins that are muxed to a peripheral to the
+    kernel.
+  * piegpio loads at boot on every board.
+
+ -- Maxwell <maxwell@blueberrypieos.com>  Thu, 26 Nov 2026 23:08:36 +0000
+
 xnu (12377.121.6+pie13) blueberry-pie-os; urgency=medium
 
   * Kexts can make input devices: the evdev calls are in the platform

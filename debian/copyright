@@ -3365,6 +3365,8 @@ Files-Included:
  kexts/GPIO/PieGPIOController.cpp
  kexts/GPIO/PieGPIOController.h
  kexts/GPIO/PieGPIORP1.cpp
+ kexts/GPIO/PieGPIORockchip.cpp
+ kexts/GPIO/PieGPIORockchipRegs.h
  kexts/GPIO/PieGPIOUserClient.cpp
  kexts/GPIO/include/*
  kexts/RTC/Info.plist

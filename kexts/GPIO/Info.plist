@@ -24,6 +24,21 @@
 	<string>1.0</string>
 	<key>IOKitPersonalities</key>
 	<dict>
+		<key>PieGPIORockchip</key>
+		<dict>
+			<key>CFBundleIdentifier</key>
+			<string>com.blueberrypieos.iokit.piegpio</string>
+			<key>IOClass</key>
+			<string>PieGPIORockchip</string>
+			<key>IOProviderClass</key>
+			<string>IOPlatformDevice</string>
+			<key>IONameMatch</key>
+			<array>
+				<string>rockchip,rk3568-pinctrl</string>
+			</array>
+			<key>GPIOGroupID</key>
+			<integer>98</integer>
+		</dict>
 		<key>PieGPIOBCM2711</key>
 		<dict>
 			<key>CFBundleIdentifier</key>
