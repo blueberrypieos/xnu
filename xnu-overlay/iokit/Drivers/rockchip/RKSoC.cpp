@@ -11,6 +11,7 @@
 #include <libkern/OSByteOrder.h>
 #include <mach/mach_time.h>
 
+#include "../../pie/rockchip.h"
 #include "../rpi/RPiPlatform.h"
 #include "RKSoC.h"
 
@@ -297,4 +298,68 @@ RKFindRegulators(IORegistryEntry *node, uint32_t ms)
 	}
 	OSSafeReleaseNULL(match);
 	return found;
+}
+
+static const char *const rk_unit_compat[PIE_RK_UNITS] = {
+	"rockchip,rk3568-cru", "rockchip,rk3568-pmucru", "rockchip,rk3568-grf", "rockchip,rk3568-pmugrf",
+};
+static IOMemoryMap *rk_unit_map[PIE_RK_UNITS];
+
+/* The unit's registers, mapped on first use and kept; NULL if the board has none. */
+static IOMemoryMap *
+RKUnitMap(unsigned unit)
+{
+	IOMemoryMap *map = __atomic_load_n(&rk_unit_map[unit], __ATOMIC_ACQUIRE);
+	if (map != NULL) {
+		return map;
+	}
+	IOMemoryMap *fresh = RKMapCompatible(rk_unit_compat[unit]);
+	if (fresh == NULL) {
+		return NULL;
+	}
+	IOMemoryMap *expected = NULL;
+	if (!__atomic_compare_exchange_n(&rk_unit_map[unit], &expected, fresh, false, __ATOMIC_ACQ_REL,
+	    __ATOMIC_ACQUIRE)) {
+		fresh->release();
+		return expected;
+	}
+	return fresh;
+}
+
+static IOReturn
+RKUnitCheck(unsigned unit, uint32_t offset, IOMemoryMap **map)
+{
+	if (unit >= PIE_RK_UNITS || (offset & 3) != 0) {
+		return kIOReturnBadArgument;
+	}
+	*map = RKUnitMap(unit);
+	if (*map == NULL) {
+		return kIOReturnNoDevice;
+	}
+	if ((uint64_t)offset + 4 > (*map)->getLength()) {
+		return kIOReturnBadArgument;
+	}
+	return kIOReturnSuccess;
+}
+
+IOReturn
+pie_rk_read(unsigned unit, uint32_t offset, uint32_t *value)
+{
+	IOMemoryMap *map = NULL;
+	IOReturn ret = value != NULL ? RKUnitCheck(unit, offset, &map) : kIOReturnBadArgument;
+	if (ret == kIOReturnSuccess) {
+		*value = RKRead(map, offset);
+	}
+	return ret;
+}
+
+IOReturn
+pie_rk_update(unsigned unit, uint32_t offset, uint32_t mask, uint32_t value)
+{
+	IOMemoryMap *map = NULL;
+	IOReturn ret = mask <= 0xffff ? RKUnitCheck(unit, offset, &map) : kIOReturnBadArgument;
+	if (ret == kIOReturnSuccess && mask != 0) {
+		RKWriteMasked(map, offset, mask, value);
+	}
+	return ret;
 }

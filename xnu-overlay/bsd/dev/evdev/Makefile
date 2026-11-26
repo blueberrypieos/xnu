@@ -17,5 +17,9 @@ INSTALL_MI_LIST = ${DATAFILES}
 
 INSTALL_MI_DIR = dev/evdev
 
+EXPORT_MI_DIR = dev/evdev
+
+INSTALL_KF_MI_LCL_LIST = evdev.h input.h input-event-codes.h
+
 include $(MakeInc_rule)
 include $(MakeInc_dir)
