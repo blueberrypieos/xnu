@@ -1,3 +1,10 @@
+xnu (12377.121.6+pie15) blueberry-pie-os; urgency=medium
+
+  * The RK817 power key is an evdev device, "RK817 Power Key", sending
+    KEY_POWER. It uses the PMIC's interrupt line through piegpio.
+
+ -- Maxwell <maxwell@blueberrypieos.com>  Tue, 01 Dec 2026 23:30:00 +0000
+
 xnu (12377.121.6+pie14) blueberry-pie-os; urgency=medium
 
   * piegpio drives the RK3566's GPIO banks as gpiochip0 to gpiochip4. It

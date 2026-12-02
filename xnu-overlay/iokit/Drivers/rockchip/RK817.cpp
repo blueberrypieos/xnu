@@ -15,10 +15,13 @@
 #include <sys/proc.h>
 #include <sys/signal.h>
 #include <sys/sysctl.h>
+#include <kern/thread_call.h>
+#include <PieGPIOKernel.h>
 
 #include "../rpi/RPiPlatform.h"
 #include "RKI2C.h"
 #include "RKSoC.h"
+#include "../../../bsd/dev/evdev/evdev.h"
 
 /* RK817 registers. */
 enum {
@@ -32,6 +35,9 @@ enum {
 	CHRG_STS_BAT_EXISTS = 1U << 7, CHRG_STS_USB_EXISTS = 1U << 1, SYS_STS_PLUG_IN = 1U << 6,
 	POWER_EN_BOOST = 1,
 	PMIC_POWER_EN1 = 0xb2, PMIC_LDO1_ON_VSEL = 0xcc, LDOS = 9, LDO_ALL = (1U << LDOS) - 1,
+	PMIC_INT_STS0 = 0xf8, PMIC_INT_MSK0 = 0xf9, PMIC_INT_STS1 = 0xfa, PMIC_INT_MSK1 = 0xfb, PMIC_INT_STS2 = 0xfc,
+	PMIC_INT_MSK2 = 0xfd, PMIC_GPIO_INT_CONFIG = 0xfe, INT_REGS = 7,
+	INT_PWRON_FALL = 1U << 0, INT_PWRON_RISE = 1U << 1, INT_POL_HIGH = 1U << 1, SYS_STS_PWRON_UP = 1U << 7,
 	LDO_VSEL = 0x7f, LDO_VSEL_MAX = 0x70, LDO_MIN_UV = 600000, LDO_STEP_UV = 25000,
 };
 
@@ -72,6 +78,64 @@ enum { GUARD_GRACE_MS = 120000, GUARD_POLLS = 6, GUARD_AGAIN_MS = 300000, GAUGE_
 enum { REFUSED_BOOST = 1, REFUSED_UNREAD = 2 };
 enum { SLOT_NONE, SLOT_OFF, SLOT_BOOST };
 #define OCV_POINTS      32
+
+/*
+ * The power key. The PMIC's INT pin is the device tree's interrupts line of
+ * its interrupt-parent, a GPIO controller's line. Once piegpio publishes
+ * that controller, every PMIC interrupt is masked and cleared, INT is set to
+ * the polarity the device tree's interrupt type names, the "RK817 Power Key"
+ * evdev device is registered, the line's assertion is requested from the
+ * controller, and the power key's falling and rising interrupts alone are
+ * unmasked. Each assertion is served on a thread call: the key's interrupt
+ * bits are read and cleared, PWRON_STS is read after them, KEY_POWER goes
+ * down and up as they say, and the line is read again, up to KEY_PASSES
+ * times, until INT is released. Every key transfer is made under lock in a
+ * slot that ldoSlot gives, as the LDOs' are, two one-byte transfers at most
+ * while BOOST may be on; a run waits for slots and makes passes for
+ * KEY_RUN_MS at most, KEY_ARM_MS while arming. When no slot comes, a
+ * transfer fails or INT stays asserted, the work is tried again KEY_RETRY_MS
+ * later, until KEY_BUDGET_MS have passed since the first such try; then the
+ * key is masked, its line released and its device removed, and it is armed
+ * again KEY_REARM_S later, twice as long each time up to KEY_REARM_MAX_S
+ * until it has stayed armed for KEY_REARM_S. When the controller terminates,
+ * the same is done without the controller, and a controller published with
+ * the same handle is used. A key that is off and still unmasked is masked as
+ * the work is tried again, or logged when it cannot be. A falling or rising
+ * bit that differs from the key's reported state is reported, both bits
+ * together only as a press and release that PWRON_STS missed, and then
+ * KEY_POWER follows PWRON_STS, which reads set while the key is up; bits
+ * read are kept until a PWRON_STS read reports them. When the key is armed,
+ * PWRON_STS is read and STS0 cleared in one slot, and that state is taken
+ * without a report. A state evdev already has is not sent again. Edges,
+ * controller notices and retries reach the work through sKeySink, so no
+ * later retry delays a run already asked for. At halt, restart and stop the
+ * key work ends first; at stop the key is masked while the switches read
+ * off. Without piegpio the PMIC's interrupts are left as they are. A long
+ * press still switches the PMIC off by itself.
+ */
+#define KEY_CONSUMER    "rk817-int"
+enum {
+	KEY_PASSES = 8, KEY_RUN_MS = 2000, KEY_ARM_MS = 4000, KEY_RETRY_MS = 100, KEY_BUDGET_MS = 5000,
+	KEY_REARM_S = 10, KEY_REARM_MAX_S = 600,
+};
+
+/*
+ * Where edge callbacks go. It is never freed, so a callback that a stopping
+ * controller still makes finds it; call is NULL once the key work's thread
+ * call is gone, and now says a run was asked for since the work last began.
+ */
+static struct {
+	IOSimpleLock *lock;
+	thread_call_t call;
+	bool now;
+} sKeySink;
+
+struct RK817KeyOp {
+	uint8_t reg;
+	bool write;
+	uint8_t value;
+	uint8_t *out;
+};
 
 struct RK817Report {
 	bool external, installed, charging, full;
@@ -198,11 +262,42 @@ class RK817 : public RKRegulators
 	uint16_t ldoOn, ldoKnown;
 	uint8_t ldoRefused[LDOS];
 
+	IONotifier *keyNotifier, *keyGoneNotifier;
+	IOService *keyController, *keyPending;
+	thread_call_t keyCall;
+	struct evdev_dev *keyDev;
+	uint8_t keyCells[12];
+	bool keyActiveLow, keyStopping, keyDetach, keyArmed, keyLine, keyTouched, keyFailed, keyDown;
+	bool keyMaskGiven, keyFresh, keyShown;
+	uint8_t keyBits;
+	uint64_t keyGiveUp, keyRearmAt, keyRunEnd, keyArmedAt;
+	unsigned keyRearmS;
+
 	IOReturn read(uint8_t reg, uint8_t *value);
+	IOReturn write(uint8_t reg, uint8_t value);
+	void keyStart(IOService *provider);
+	void keyQuiesce(void);
+	void keyFinish(void);
+	int keyRun(const struct RK817KeyOp *ops, unsigned n);
+	int keyArm(void);
+	int keyService(void);
+	void keyReport(bool down);
+	void keyEvents(uint8_t key, bool pressed);
+	void keyDrop(const char *why, bool gone);
+	void keyMask(void);
+	void keyLater(void);
+	void keyKick(void);
+	void keyAt(uint64_t deadline);
+	bool keyEnding(void);
+	bool keyExpired(void);
+	static bool keyPublished(void *target, void *refCon, IOService *service, IONotifier *notifier);
+	static bool keyTerminated(void *target, void *refCon, IOService *service, IONotifier *notifier);
+	static void keyEdge(void *refcon, uint32_t line, bool rising);
+	static void keyWork(thread_call_param_t p0, thread_call_param_t p1);
 	unsigned ldo(IORegistryEntry *node);
 	bool switchesOff(void);
 	bool switchesKnown(void);
-	int ldoSlot(void);
+	int ldoSlot(uint64_t keyEnd = 0);
 	bool readLDOs(void);
 	bool readLDO(unsigned n);
 	bool firstRefusal(unsigned n, uint8_t why);
@@ -248,6 +343,537 @@ IOReturn
 RK817::read(uint8_t reg, uint8_t *value)
 {
 	return bus->readRegisters(address, reg, value, 1);
+}
+
+IOReturn
+RK817::write(uint8_t reg, uint8_t value)
+{
+	return bus->writeRegisters(address, reg, &value, 1);
+}
+
+void
+RK817::keyStart(IOService *provider)
+{
+	OSData *parent = OSDynamicCast(OSData, provider->getProperty("interrupt-parent"));
+	OSData *irq = OSDynamicCast(OSData, provider->getProperty("interrupts"));
+	if (parent == NULL || parent->getLength() != 4 || irq == NULL || irq->getLength() < 8) {
+		IOLog("RK817: no interrupt line; no power key\n");
+		return;
+	}
+	uint32_t phandle = OSReadLittleInt32(parent->getBytesNoCopy(), 0);
+	uint32_t line = OSReadLittleInt32(irq->getBytesNoCopy(), 0), type = OSReadLittleInt32(irq->getBytesNoCopy(), 4);
+	keyActiveLow = type == 2 || type == 8;
+	OSWriteBigInt32(keyCells, 0, phandle);
+	OSWriteBigInt32(keyCells, 4, line);
+	OSWriteBigInt32(keyCells, 8, keyActiveLow ? 1 : 0);
+	keyCall = thread_call_allocate_with_options(&RK817::keyWork, this, THREAD_CALL_PRIORITY_KERNEL,
+	    THREAD_CALL_OPTIONS_ONCE);
+	if (sKeySink.lock == NULL) {
+		sKeySink.lock = IOSimpleLockAlloc();
+	}
+	if (sKeySink.lock == NULL) {
+		IOLog("RK817: no lock for the power key; no power key\n");
+		return;
+	}
+	IOSimpleLockLock(sKeySink.lock);
+	sKeySink.call = keyCall;
+	IOSimpleLockUnlock(sKeySink.lock);
+	const OSSymbol *key = OSSymbol::withCStringNoCopy(kPieGPIOPHandleKey);
+	OSNumber *value = OSNumber::withNumber(phandle, 32);
+	OSDictionary *match = key != NULL && value != NULL ? IOService::propertyMatching(key, value) : NULL;
+	if (keyCall != NULL && match != NULL) {
+		keyGoneNotifier = addMatchingNotification(gIOTerminatedNotification, match, &RK817::keyTerminated, this);
+		if (keyGoneNotifier != NULL) {
+			keyNotifier = addMatchingNotification(gIOFirstPublishNotification, match, &RK817::keyPublished, this);
+		}
+	}
+	OSSafeReleaseNULL(match);
+	OSSafeReleaseNULL(value);
+	OSSafeReleaseNULL(key);
+	if (keyNotifier == NULL) {
+		IOLog("RK817: cannot wait for GPIO controller %u; no power key\n", phandle);
+	}
+}
+
+bool
+RK817::keyPublished(void *target, void *refCon, IOService *service, IONotifier *notifier)
+{
+	RK817 *me = (RK817 *)target;
+	IOLockLock(me->lock);
+	if (!me->keyStopping && !service->isInactive()) {
+		if (me->keyController == NULL) {
+			service->retain();
+			me->keyController = service;
+			me->keyFresh = true;
+			me->keyKick();
+		} else if (me->keyController != service && me->keyPending == NULL) {
+			service->retain();
+			me->keyPending = service;
+		}
+	}
+	IOLockUnlock(me->lock);
+	return true;
+}
+
+bool
+RK817::keyTerminated(void *target, void *refCon, IOService *service, IONotifier *notifier)
+{
+	RK817 *me = (RK817 *)target;
+	IOLockLock(me->lock);
+	if (service == me->keyController) {
+		me->keyDetach = true;
+		me->keyKick();
+	} else if (service == me->keyPending) {
+		me->keyPending->release();
+		me->keyPending = NULL;
+	}
+	IOLockUnlock(me->lock);
+	return true;
+}
+
+void
+RK817::keyEdge(void *refcon, uint32_t line, bool rising)
+{
+	if (rising) {
+		IOSimpleLockLock(sKeySink.lock);
+		if (sKeySink.call != NULL) {
+			sKeySink.now = true;
+			thread_call_enter(sKeySink.call);
+		}
+		IOSimpleLockUnlock(sKeySink.lock);
+	}
+}
+
+/*
+ * The ops in order, under lock in ldoSlot's slots: all in one while the
+ * switches read off, two at most in each while BOOST may be on. 1 when all
+ * were made, 0 when no slot came or the key work is ending, -1 when a
+ * transfer failed.
+ */
+int
+RK817::keyRun(const struct RK817KeyOp *ops, unsigned n)
+{
+	unsigned i = 0;
+	while (i < n) {
+		IOLockLock(lock);
+		int slot = ldoSlot(keyRunEnd);
+		if (slot == SLOT_NONE) {
+			IOLockUnlock(lock);
+			return 0;
+		}
+		unsigned end = slot == SLOT_OFF || n - i < 2 ? n : i + 2;
+		for (; i < end; i++) {
+			IOReturn ret = ops[i].write ? write(ops[i].reg, ops[i].value) : read(ops[i].reg, ops[i].out);
+			if (ret != kIOReturnSuccess) {
+				IOLockUnlock(lock);
+				return -1;
+			}
+		}
+		IOLockUnlock(lock);
+	}
+	return 1;
+}
+
+void
+RK817::keyWork(thread_call_param_t p0, thread_call_param_t p1)
+{
+	RK817 *me = (RK817 *)p0;
+	IOSimpleLockLock(sKeySink.lock);
+	sKeySink.now = false;
+	IOSimpleLockUnlock(sKeySink.lock);
+	IOLockLock(me->lock);
+	bool stop = me->keyStopping, detach = me->keyDetach, bound = me->keyController != NULL;
+	if (me->keyFresh && !detach) {
+		me->keyFresh = false;
+		me->keyFailed = false;
+		me->keyGiveUp = 0;
+		me->keyRearmS = 0;
+	}
+	IOLockUnlock(me->lock);
+	if (stop) {
+		return;
+	}
+	clock_interval_to_deadline(me->keyArmed ? KEY_RUN_MS : KEY_ARM_MS, kMillisecondScale, &me->keyRunEnd);
+	if (me->keyGiveUp != 0 && me->keyGiveUp < me->keyRunEnd) {
+		me->keyRunEnd = me->keyGiveUp;
+	}
+	if (detach) {
+		me->keyDrop("its GPIO controller has gone", true);
+		return;
+	}
+	if (!bound) {
+		if (me->keyTouched && !me->keyArmed && !me->keyMaskGiven) {
+			me->keyMask();
+		}
+		return;
+	}
+	if (me->keyFailed) {
+		if (me->keyTouched && !me->keyMaskGiven) {
+			me->keyMask();
+			if (me->keyTouched && !me->keyMaskGiven) {
+				return;
+			}
+		}
+		if (mach_absolute_time() < me->keyRearmAt) {
+			me->keyAt(me->keyRearmAt);
+			return;
+		}
+		me->keyFailed = false;
+		me->keyMaskGiven = false;
+		me->keyGiveUp = 0;
+		IOLog("RK817: power key: arming again\n");
+	}
+	int r = me->keyArmed ? me->keyService() : me->keyArm();
+	if (r == 1) {
+		me->keyGiveUp = 0;
+		if (me->keyRearmS != 0 && mach_absolute_time() >= me->keyArmedAt) {
+			me->keyRearmS = 0;
+		}
+		return;
+	}
+	if (me->keyEnding()) {
+		return;
+	}
+	if (me->keyExpired()) {
+		me->keyDrop(r < 0 ? "a transfer or request failed" : "its interrupt was not served", false);
+	} else {
+		me->keyLater();
+	}
+}
+
+bool
+RK817::keyEnding(void)
+{
+	IOLockLock(lock);
+	bool ending = keyStopping;
+	IOLockUnlock(lock);
+	return ending;
+}
+
+/* A run now, remembered until the work begins, so that keyAt cannot put it off. */
+void
+RK817::keyKick(void)
+{
+	IOSimpleLockLock(sKeySink.lock);
+	sKeySink.now = true;
+	thread_call_enter(keyCall);
+	IOSimpleLockUnlock(sKeySink.lock);
+}
+
+/* A run at deadline, unless one has been asked for since the work began. */
+void
+RK817::keyAt(uint64_t deadline)
+{
+	IOSimpleLockLock(sKeySink.lock);
+	if (!sKeySink.now) {
+		thread_call_enter_delayed(keyCall, deadline);
+	}
+	IOSimpleLockUnlock(sKeySink.lock);
+}
+
+bool
+RK817::keyExpired(void)
+{
+	if (keyGiveUp == 0) {
+		clock_interval_to_deadline(KEY_BUDGET_MS, kMillisecondScale, &keyGiveUp);
+		return false;
+	}
+	return mach_absolute_time() >= keyGiveUp;
+}
+
+void
+RK817::keyLater(void)
+{
+	uint64_t deadline;
+	clock_interval_to_deadline(KEY_RETRY_MS, kMillisecondScale, &deadline);
+	keyAt(deadline);
+}
+
+/* The key's interrupts masked after the key has gone off, tried again as the work is, then given up and logged. */
+void
+RK817::keyMask(void)
+{
+	struct RK817KeyOp mask = { PMIC_INT_MSK0, true, 0xff, NULL };
+	int r = keyRun(&mask, 1);
+	if (r == 1) {
+		keyTouched = false;
+		keyGiveUp = 0;
+		IOLog("RK817: power key masked\n");
+	} else if (keyEnding()) {
+		return;
+	} else if (keyExpired()) {
+		keyGiveUp = 0;
+		keyMaskGiven = true;
+		IOLog("RK817: cannot mask the power key\n");
+	} else {
+		keyLater();
+	}
+}
+
+int
+RK817::keyArm(void)
+{
+	if (keyController == NULL) {
+		return 0;
+	}
+	uint8_t sts0 = 0, sts1 = 0, sts2 = 0, cfg = 0, sys = 0;
+	struct RK817KeyOp quiet[] = {
+		{ PMIC_INT_STS0, false, 0, &sts0 }, { PMIC_INT_STS1, false, 0, &sts1 },
+		{ PMIC_INT_MSK0, true, 0xff, NULL }, { PMIC_INT_MSK1, true, 0xff, NULL },
+		{ PMIC_INT_MSK2, true, 0xff, NULL }, { PMIC_INT_STS1, true, 0xff, NULL },
+		{ PMIC_SYS_STS, false, 0, &sys }, { PMIC_INT_STS0, true, 0xff, NULL },
+		{ PMIC_INT_STS2, true, 0xff, NULL }, { PMIC_INT_STS2, false, 0, &sts2 },
+		{ PMIC_GPIO_INT_CONFIG, false, 0, &cfg },
+	};
+	keyTouched = true;
+	int r = keyRun(quiet, 11);
+	if (r != 1) {
+		return r;
+	}
+	struct RK817KeyOp polarity = {
+		PMIC_GPIO_INT_CONFIG, true, (uint8_t)(keyActiveLow ? cfg & ~INT_POL_HIGH : cfg | INT_POL_HIGH), NULL,
+	};
+	if ((r = keyRun(&polarity, 1)) != 1) {
+		return r;
+	}
+	if (keyDev == NULL) {
+		keyShown = false;
+		keyDev = evdev_alloc();
+		if (keyDev == NULL) {
+			return -1;
+		}
+		evdev_set_name(keyDev, "RK817 Power Key");
+		evdev_set_phys(keyDev, "rk817");
+		evdev_set_id(keyDev, BUS_I2C, 0, 0, 0);
+		evdev_support_event(keyDev, EV_SYN);
+		evdev_support_event(keyDev, EV_KEY);
+		evdev_support_key(keyDev, KEY_POWER);
+		if (evdev_register(keyDev) != 0) {
+			evdev_free(keyDev);
+			keyDev = NULL;
+			return -1;
+		}
+	}
+	if (!keyLine) {
+		PieGPIOKernelEdges e = {
+			.line = OSReadBigInt32(keyCells, 4), .activeLow = keyActiveLow, .rising = true, .falling = false,
+			.consumer = KEY_CONSUMER, .fn = &RK817::keyEdge, .refcon = this,
+		};
+		if (PieGPIOCall(keyController, kPieGPIORequestEdges, &e, NULL, NULL) != kIOReturnSuccess) {
+			return -1;
+		}
+		keyLine = true;
+	}
+	struct RK817KeyOp unmask = { PMIC_INT_MSK0, true, (uint8_t)~(INT_PWRON_FALL | INT_PWRON_RISE), NULL };
+	if ((r = keyRun(&unmask, 1)) != 1) {
+		return r;
+	}
+	keyArmed = true;
+	clock_interval_to_deadline(KEY_REARM_S, kSecondScale, &keyArmedAt);
+	keyBits = 0;
+	keyDown = (sys & SYS_STS_PWRON_UP) == 0;
+	IOLog("RK817: power key on GPIO line %u; INT_POL was %u, INT_STS 0x%02x 0x%02x\n", OSReadBigInt32(keyCells, 4),
+	    (cfg & INT_POL_HIGH) != 0, sts0, sts1);
+	return keyService();
+}
+
+void
+RK817::keyReport(bool down)
+{
+	keyDown = down;
+	if (down != keyShown) {
+		evdev_push_key(keyDev, KEY_POWER, down);
+		evdev_sync(keyDev);
+		keyShown = down;
+	}
+}
+
+void
+RK817::keyEvents(uint8_t key, bool pressed)
+{
+	bool fall = (key & INT_PWRON_FALL) != 0, rise = (key & INT_PWRON_RISE) != 0;
+	if (fall && rise) {
+		if (keyDown == pressed) {
+			keyReport(!keyDown);
+			keyReport(!keyDown);
+		}
+	} else if (fall && !keyDown) {
+		keyReport(true);
+	} else if (rise && keyDown) {
+		keyReport(false);
+	}
+	if (keyDown != pressed) {
+		keyReport(pressed);
+	}
+}
+
+int
+RK817::keyService(void)
+{
+	for (unsigned pass = 0; pass < KEY_PASSES && mach_absolute_time() < keyRunEnd; pass++) {
+		uint8_t sts = 0, sys = 0;
+		struct RK817KeyOp status = { PMIC_INT_STS0, false, 0, &sts };
+		int r = keyRun(&status, 1);
+		if (r != 1) {
+			return r;
+		}
+		uint8_t key = sts & (INT_PWRON_FALL | INT_PWRON_RISE);
+		keyBits |= key;
+		struct RK817KeyOp after[] = { { PMIC_INT_STS0, true, key, NULL }, { PMIC_SYS_STS, false, 0, &sys } };
+		if ((r = key != 0 ? keyRun(after, 2) : keyRun(&after[1], 1)) != 1) {
+			return r;
+		}
+		keyEvents(keyBits, (sys & SYS_STS_PWRON_UP) == 0);
+		keyBits = 0;
+		uint32_t pin = 0;
+		if (PieGPIOCall(keyController, kPieGPIOGetValue, (void *)(uintptr_t)OSReadBigInt32(keyCells, 4), &pin,
+		    NULL) != kIOReturnSuccess) {
+			return 0;
+		}
+		if ((pin != 0) == keyActiveLow) {
+			return 1;
+		}
+	}
+	return 0;
+}
+
+/*
+ * The key masked as far as a slot allows, its line released unless its
+ * controller has gone, KEY_POWER up and its device removed. A gone
+ * controller is let go, and one published since is used; otherwise the
+ * key stays off until stop.
+ */
+void
+RK817::keyDrop(const char *why, bool gone)
+{
+	IOLog("RK817: power key off: %s\n", why);
+	bool held = keyArmed && mach_absolute_time() >= keyArmedAt;
+	clock_interval_to_deadline(KEY_RUN_MS, kMillisecondScale, &keyRunEnd);
+	if (keyTouched) {
+		struct RK817KeyOp mask = { PMIC_INT_MSK0, true, 0xff, NULL };
+		if (keyRun(&mask, 1) == 1) {
+			keyTouched = false;
+		}
+	}
+	keyMaskGiven = false;
+	keyBits = 0;
+	if (keyLine && !gone) {
+		PieGPIOCall(keyController, kPieGPIORelease, (void *)KEY_CONSUMER, NULL, NULL);
+	}
+	keyLine = false;
+	keyArmed = false;
+	keyGiveUp = 0;
+	if (keyDev != NULL) {
+		if (keyDown) {
+			keyReport(false);
+		}
+		evdev_free(keyDev);
+		keyDev = NULL;
+	}
+	keyDown = keyShown = false;
+	if (!gone) {
+		keyFailed = true;
+		if (held) {
+			keyRearmS = 0;
+		}
+		keyRearmS = keyRearmS == 0 ? KEY_REARM_S : keyRearmS * 2;
+		if (keyRearmS > KEY_REARM_MAX_S) {
+			keyRearmS = KEY_REARM_MAX_S;
+		}
+		clock_interval_to_deadline(keyRearmS, kSecondScale, &keyRearmAt);
+		IOLockLock(lock);
+		if (!keyStopping) {
+			if (keyTouched) {
+				keyLater();
+			} else {
+				keyAt(keyRearmAt);
+			}
+		}
+		IOLockUnlock(lock);
+		return;
+	}
+	IOLockLock(lock);
+	IOService *old = keyController, *stale = NULL;
+	keyController = keyPending;
+	keyPending = NULL;
+	keyFresh = keyController != NULL;
+	if (keyController != NULL && keyController->isInactive()) {
+		stale = keyController;
+		keyController = NULL;
+	}
+	keyDetach = false;
+	keyFailed = false;
+	keyRearmS = 0;
+	if ((keyController != NULL || keyTouched) && !keyStopping) {
+		keyKick();
+	}
+	IOLockUnlock(lock);
+	OSSafeReleaseNULL(stale);
+	OSSafeReleaseNULL(old);
+}
+
+/*
+ * The key work ended: no notices taken, slot waits woken and the running
+ * call waited for; again as halt, restart and stop come.
+ */
+void
+RK817::keyQuiesce(void)
+{
+	IOLockLock(lock);
+	keyStopping = true;
+	IOLockWakeup(lock, &stopping, false);
+	IONotifier *published = keyNotifier, *gone = keyGoneNotifier;
+	keyNotifier = keyGoneNotifier = NULL;
+	IOLockUnlock(lock);
+	if (published != NULL) {
+		published->remove();
+	}
+	if (gone != NULL) {
+		gone->remove();
+	}
+	if (keyCall != NULL) {
+		thread_call_cancel_wait(keyCall);
+	}
+}
+
+/* At stop, after keyQuiesce and once the threads have ended. */
+void
+RK817::keyFinish(void)
+{
+	if (keyLine && keyController != NULL) {
+		PieGPIOCall(keyController, kPieGPIORelease, (void *)KEY_CONSUMER, NULL, NULL);
+		keyLine = false;
+	}
+	if (keyCall != NULL) {
+		if (sKeySink.lock != NULL) {
+			IOSimpleLockLock(sKeySink.lock);
+			if (sKeySink.call == keyCall) {
+				sKeySink.call = NULL;
+			}
+			IOSimpleLockUnlock(sKeySink.lock);
+		}
+		thread_call_cancel_wait(keyCall);
+		thread_call_free(keyCall);
+		keyCall = NULL;
+	}
+	IOLockLock(lock);
+	bool off = switchesOff();
+	if (keyTouched && off && write(PMIC_INT_MSK0, 0xff) == kIOReturnSuccess) {
+		keyTouched = false;
+	}
+	IOLockUnlock(lock);
+	if (keyTouched) {
+		IOLog("RK817: the power key is left unmasked%s\n", off ? "" : " while BOOST may be on");
+	}
+	if (keyDev != NULL) {
+		if (keyDown) {
+			keyReport(false);
+		}
+		evdev_free(keyDev);
+		keyDev = NULL;
+	}
+	OSSafeReleaseNULL(keyPending);
+	OSSafeReleaseNULL(keyController);
 }
 
 IOReturn
@@ -991,13 +1617,14 @@ RK817::switchesKnown(void)
  * for two one-byte transfers at most, while BOOST reads on, the last check
  * read no USB power and no switch is unknown, once LDO_SLOT_MS have passed
  * since the last such slot began, waited for with the lock let go;
- * SLOT_NONE otherwise, and once stop has begun.
+ * SLOT_NONE otherwise, once stop has begun, and for key work, which gives
+ * keyEnd, once it is ending or keyEnd has passed.
  */
 int
-RK817::ldoSlot(void)
+RK817::ldoSlot(uint64_t keyEnd)
 {
 	for (;;) {
-		if (stopping) {
+		if (stopping || (keyEnd != 0 && (keyStopping || mach_absolute_time() >= keyEnd))) {
 			return SLOT_NONE;
 		}
 		if (switchesOff()) {
@@ -1010,7 +1637,8 @@ RK817::ldoSlot(void)
 			clock_interval_to_deadline(LDO_SLOT_MS, kMillisecondScale, &ldoSlotNext);
 			return SLOT_BOOST;
 		}
-		IOLockSleepDeadline(lock, &stopping, ldoSlotNext, THREAD_UNINT);
+		IOLockSleepDeadline(lock, &stopping, keyEnd != 0 && keyEnd < ldoSlotNext ? keyEnd : ldoSlotNext,
+		    THREAD_UNINT);
 	}
 }
 
@@ -1322,7 +1950,8 @@ RK817::start(IOService *provider)
 		unfollow(": nothing follows the charger's USB power");
 	}
 	bool found = batteryFound(provider);
-	if (following != 0 || found) {
+	keyStart(provider);
+	if (following != 0 || found || keyNotifier != NULL) {
 		haltNotifier = registerPrioritySleepWakeInterest(&RK817::haltRestart, this);
 		if (haltNotifier == NULL) {
 			IOLog("RK817: no notice of halt or restart; its threads run on through them%s\n",
@@ -1379,8 +2008,10 @@ RK817::haltRestart(void *target, void *refCon, UInt32 messageType, IOService *pr
 	(void)size;
 	if (messageType == kIOMessageSystemWillPowerOff) {
 		((RK817 *)target)->endThreads(": the system is halting");
+		((RK817 *)target)->keyQuiesce();
 	} else if (messageType == kIOMessageSystemWillRestart) {
 		((RK817 *)target)->endThreads(": the system is restarting");
+		((RK817 *)target)->keyQuiesce();
 	}
 	return kIOReturnSuccess;
 }
@@ -1404,6 +2035,7 @@ bool
 RK817::powerOff(void)
 {
 	endThreads(": the system is halting");
+	keyQuiesce();
 	IOLockLock(lock);
 	for (unsigned i = 0; i < SWITCHES; i++) {
 		const struct RK817Switch *sw = &rk817Switches[i];
@@ -1460,6 +2092,7 @@ RK817::powerOffHandler(void *arg)
 void
 RK817::stop(IOService *provider)
 {
+	keyQuiesce();
 	if (powerOffSet) {
 		rpi_set_power_off(NULL, NULL);
 		powerOffSet = false;
@@ -1469,6 +2102,7 @@ RK817::stop(IOService *provider)
 		haltNotifier = NULL;
 	}
 	endThreads(": its driver has stopped");
+	keyFinish();
 	super::stop(provider);
 }
 

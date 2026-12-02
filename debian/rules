@@ -59,7 +59,7 @@ install:
 	set -e; for soc in $(SOCS); do \
 		SOC=$$(echo $$soc | tr a-z A-Z); \
 		PIE_REPRO_OBJROOT=$(KB)/$$soc/obj $(XNU_MAKE) KERNEL_CONFIGS=DEVELOPMENT MACHINE_CONFIGS=$$SOC BUILD_DSYM=0 \
-			INCFLAGS_EXTERN="-I$(T)/src/piecrypto/include -I$(T)/xnu/EXTERNAL_HEADERS" \
+			INCFLAGS_EXTERN="-I$(T)/src/piecrypto/include -I$(T)/xnu/EXTERNAL_HEADERS -I$(CURDIR)/kexts/GPIO/include" \
 			OBJROOT=$(KB)/$$soc/obj SYMROOT=$(KB)/$$soc/sym DSTROOT=$(KB)/$$soc/dst \
 			KERNEL_BUILD_OBJROOT=/usr/src/pie/obj/DEVELOPMENT_ARM64_$$SOC; \
 	done
