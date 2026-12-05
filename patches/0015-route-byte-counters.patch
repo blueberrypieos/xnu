@@ -1,0 +1,27 @@
+Description: Preserve 64-bit interface byte totals when rounding
+ Routing interface dumps round byte totals to 1 KiB for ordinary programs.
+ The rounding macro narrows both response formats to 32 bits.
+ Keep the destination width so the 64-bit response survives 4 GiB.
+Author: Maxwell
+Forwarded: not-needed
+Last-Update: 2026-11-24
+
+--- a/xnu/bsd/net/rtsock.c
++++ b/xnu/bsd/net/rtsock.c
+@@ -25,6 +25,7 @@
+  *
+  * @APPLE_OSREFERENCE_LICENSE_HEADER_END@
+  */
++/* Modified 2026-11-24: Preserve 64-bit interface byte totals when rounding (APSL 2.0 section 2.2(b)). */
+ /*
+  * Copyright (c) 1988, 1991, 1993
+  *	The Regents of the University of California.  All rights reserved.
+@@ -174,7 +175,7 @@
+ 
+ /* Align x to 1024 (only power of 2) assuming x is positive */
+ #define ALIGN_BYTES(x) do {                                             \
+-	x = (uint32_t)P2ALIGN(x, 1024);                         \
++	x = (__typeof__(x))P2ALIGN(x, 1024);                         \
+ } while(0)
+ 
+ #define ROUNDUP32(a)                                                    \
