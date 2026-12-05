@@ -104,7 +104,9 @@ PieGPIOSetLine(const uint8_t *cells, bool value, const char *consumer, uint64_t 
 
 /*
  * Applies a device's pinctrl-0: each configuration node it names, given
- * to the controller that is its parent node.
+ * to the controller that is its parent node. Rockchip functions 1..7
+ * reserve peripheral pins until PieGPIOReleaseAll returns them to GPIO
+ * input with their earlier bias. Set route selectors in the consumer.
  */
 static inline IOReturn
 PieGPIOApplyPinctrl(IORegistryEntry *device, const char *consumer, uint64_t waitNs)

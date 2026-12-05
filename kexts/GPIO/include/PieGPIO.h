@@ -37,11 +37,19 @@
  *   bias and drive strength it names), kPieGPIORequestEdges (a
  *   PieGPIOKernelEdges *: the line an input whose edges call the driver
  *   back, on the controller's work loop) and kPieGPIORelease (consumer
- *   name: the lines it holds are free again, left as they are, and their
- *   edges no longer call it). A line set by any of the first, third and
- *   fourth is the consumer's until it releases it: used, with that
- *   consumer, to everyone else. <PieGPIOKernel.h> has
- *   helpers for drivers that find the controller from the device tree.
+ *   name: the lines it holds are free again and their edges no longer
+ *   call it). A released Rockchip pin that a consumer gave a peripheral
+ *   function returns to GPIO input with its earlier bias, even if the
+ *   consumer set it back to GPIO first. Other released lines keep their
+ *   configuration. Rockchip peripheral pins refuse GPIO values, direction
+ *   and edges. Route selectors are the consumer's responsibility.
+ *   Peripheral functions are available only through the kernel platform
+ *   function. A line set by any of the first, third and fourth is the
+ *   consumer's until it releases it: used, with that consumer, to
+ *   everyone else. On Rockchip, a line the kernel reserves for itself
+ *   while a consumer holds it stays reserved after the release.
+ *   <PieGPIOKernel.h> has helpers for drivers that find the controller
+ *   from the device tree.
  *   Levels there are the pins'; values on a connection are logical (an
  *   active-low line reads 1 when its pin is low), as libgpiod's are.
  */

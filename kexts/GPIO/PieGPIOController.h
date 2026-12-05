@@ -43,6 +43,7 @@ public:
 		PieGPIORequestUserClient *owner;        /* retained while it holds the line */
 		char consumer[kPieGPIONameSize];
 		bool reserved;                          /* the kernel's (IOGPIOReservedLines, a regulator, a platform function) */
+		bool fixedReservation;
 		bool immutable;                         /* unavailable to claims, reconfiguration and release */
 		bool peripheral;                        /* given a peripheral's function by kPieGPIOSetPinctrl */
 		bool stable;                            /* a debounced line's last steady logical value */
@@ -93,6 +94,7 @@ protected:
 	virtual unsigned hwInterruptCount(void) { return 0; }
 	/* Make the line a GPIO (from a peripheral's function), as it is requested or driven. */
 	virtual void hwClaim(unsigned line) { (void)line; }
+	virtual bool hwCanUseGPIO(unsigned line) { (void)line; return true; }
 	virtual void hwSetOutput(unsigned line, bool output) = 0;
 	virtual bool hwIsOutput(unsigned line) = 0;
 	virtual bool hwRead(unsigned line) = 0;
@@ -173,7 +175,7 @@ private:
 	void refreshReservations(void);
 	bool mayRequest(task_t task);
 	IOReturn setPinctrl(IORegistryEntry *config, const char *consumer);
-	IOReturn releaseConsumer(const char *consumer);
+	virtual IOReturn releaseConsumer(const char *consumer);
 	IOReturn requestKernelEdges(const PieGPIOKernelEdges *e);
 	void kernelEdge(unsigned line);
 

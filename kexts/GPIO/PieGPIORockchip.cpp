@@ -11,10 +11,14 @@
  * kPieGPIOSetPinctrl accepts rockchip,pins quads. Their pcfg nodes may
  * specify bias-disable, bias-pull-up, bias-pull-down, drive-strength
  * levels 0..5, input-enable, output-low and output-high. Configured lines
- * stay the consumer's until kPieGPIORelease. Reapplying pinctrl for the
- * same consumer preserves the line's edge request and callback.
- * Only function 0, GPIO, is supported. Peripheral functions need route
- * selectors and return kIOReturnUnsupported before changing any registers.
+ * stay the consumer's until kPieGPIORelease. Reapplying GPIO pinctrl for
+ * the same consumer preserves the line's edge request and callback.
+ * Functions 1..7 select peripherals. Their lines refuse GPIO I/O and
+ * edges until configured as GPIO again or released. Peripheral functions
+ * refuse output-low and output-high. Route selectors, including GRF
+ * IOFUNC_SEL m0/m1 bits, must be set by the consumer.
+ * Releasing a peripheral line returns it to function 0 as a GPIO input
+ * with the bias saved before its first peripheral configuration.
  * Pins already muxed to peripherals at start stay unavailable to callers.
  * Line info labels them "boot-peripheral".
  * Phandles of group containers also name this pin controller for the
@@ -35,8 +39,9 @@ class PieGPIORockchipBank;
 struct PieRKPinSetting {
 	unsigned bank, pin, function;
 	uint8_t bias;
+	uint8_t savedPull;
 	int drive, output;
-	bool input;
+	bool input, first;
 };
 
 class PieGPIORockchip : public IOService
@@ -104,6 +109,8 @@ class PieGPIORockchipBank : public PieGPIOController
 	IOFilterInterruptEventSource *fInterrupt;
 	unsigned fBank;
 	uint32_t fArmed;
+	uint32_t fRestore;
+	uint8_t fSavedPull[32];
 	bool fStarted, fLive, fStopped;
 	char fLabel[16];
 	_Atomic uint64_t fStamp;
@@ -130,6 +137,9 @@ protected:
 	virtual bool hwStart(IOService *provider) APPLE_KEXT_OVERRIDE;
 	virtual void hwClaim(unsigned pin) APPLE_KEXT_OVERRIDE
 	{ if (!fLines[pin].immutable) { hwSetFunction(pin, 0); } }
+	virtual bool hwCanUseGPIO(unsigned pin) APPLE_KEXT_OVERRIDE
+	{ return !fLines[pin].peripheral || (fRestore & (1U << pin)) == 0; }
+	virtual IOReturn releaseConsumer(const char *consumer) APPLE_KEXT_OVERRIDE;
 	virtual void hwSetOutput(unsigned pin, bool output) APPLE_KEXT_OVERRIDE
 	{ if (!fLines[pin].immutable) { writeBit(RK_GPIO_DDR, pin, output); } }
 	virtual bool hwIsOutput(unsigned pin) APPLE_KEXT_OVERRIDE
@@ -161,7 +171,9 @@ public:
 	bool started(void) const { return fStarted; }
 	void quiesce(void);
 	bool available(unsigned pin, const char *consumer) const;
-	void reserve(unsigned pin, const char *consumer);
+	IOReturn prepare(PieRKPinSetting *setting, const char *consumer);
+	IOReturn releaseLine(unsigned pin);
+	void reserve(const PieRKPinSetting *setting, const char *consumer);
 	IOReturn configure(const PieRKPinSetting *setting);
 };
 
@@ -373,12 +385,13 @@ PieGPIORockchip::callPlatformFunction(const OSSymbol *name, bool wait, void *p1,
 		if (p1 == NULL) { return kIOReturnBadArgument; }
 		return fGate != NULL ? fGate->runActionBlock(^IOReturn {
 			if (!fReady) { return kIOReturnNotReady; }
+			IOReturn ret = kIOReturnSuccess;
 			for (unsigned i = 0; i < fBanks->getCount(); i++) {
 				IOService *bank = (IOService *)fBanks->getObject(i);
-				IOReturn ret = bank->callPlatformFunction(name, false, p1, NULL, NULL, NULL);
-				if (ret != kIOReturnSuccess) { return ret; }
+				IOReturn result = bank->callPlatformFunction(name, false, p1, NULL, NULL, NULL);
+				if (ret == kIOReturnSuccess) { ret = result; }
 			}
-			return kIOReturnSuccess;
+			return ret;
 		}) : kIOReturnNotReady;
 	}
 	return IOService::callPlatformFunction(name, wait, p1, p2, p3, p4);
@@ -443,7 +456,8 @@ PieGPIORockchip::setPinctrl(IORegistryEntry *config, const char *consumer)
 			s->pin = OSReadBigInt32(q, off + 4);
 			s->function = OSReadBigInt32(q, off + 8);
 			if (s->bank >= 5 || s->pin >= 32) { ret = kIOReturnBadArgument; break; }
-			if (s->function != 0) { ret = kIOReturnUnsupported; break; }
+			PieRKPadField mux = PieRKIOMUX(s->bank, s->pin);
+			if (s->function > (mux.mask >> mux.shift)) { ret = kIOReturnUnsupported; break; }
 			for (unsigned j = 0; j < count; j++) {
 				if (pins[j].bank == s->bank && pins[j].pin == s->pin) { ret = kIOReturnBadArgument; break; }
 			}
@@ -466,12 +480,21 @@ PieGPIORockchip::setPinctrl(IORegistryEntry *config, const char *consumer)
 			for (unsigned i = 0; i < count; i++) {
 				PieGPIORockchipBank *bank = fByNumber[pins[i].bank];
 				if (bank == NULL) { return kIOReturnNotReady; }
-				if (!bank->available(pins[i].pin, consumer)) { return kIOReturnBusy; }
+				IOReturn result = bank->prepare(&pins[i], consumer);
+				if (result != kIOReturnSuccess) { return result; }
 			}
-			for (unsigned i = 0; i < count; i++) { fByNumber[pins[i].bank]->reserve(pins[i].pin, consumer); }
+			for (unsigned i = 0; i < count; i++) {
+				if (!fByNumber[pins[i].bank]->available(pins[i].pin, consumer)) { return kIOReturnBusy; }
+			}
+			for (unsigned i = 0; i < count; i++) { fByNumber[pins[i].bank]->reserve(&pins[i], consumer); }
 			for (unsigned i = 0; i < count; i++) {
 				IOReturn result = fByNumber[pins[i].bank]->configure(&pins[i]);
-				if (result != kIOReturnSuccess) { return result; }
+				if (result != kIOReturnSuccess) {
+					for (unsigned j = 0; j < count; j++) {
+						if (pins[j].first) { fByNumber[pins[j].bank]->releaseLine(pins[j].pin); }
+					}
+					return result;
+				}
 			}
 			return kIOReturnSuccess;
 		}) : kIOReturnNotReady;
@@ -590,14 +613,14 @@ PieGPIORockchipBank::stop(IOService *provider)
 	fParent->unpublishBank(fBank, this);
 	quiesce();
 	IOReturn ret = gated(^IOReturn {
+		refreshReservations();
 		for (unsigned pin = 0; pin < fLineCount; pin++) {
 			if (fLines[pin].immutable) { continue; }
 			if (fLines[pin].owner != NULL) { releaseLines(fLines[pin].owner); }
-			fLines[pin].kernelFn = NULL;
-			fLines[pin].kernelRefcon = NULL;
-			fLines[pin].debounceDeadline = 0;
-			fLines[pin].reserved = fLines[pin].peripheral = false;
-			fLines[pin].consumer[0] = '\0';
+			IOReturn result = releaseLine(pin);
+			if (result != kIOReturnSuccess) {
+				IOLog("%s: pin %u release failed: 0x%x\n", getName(), pin, result);
+			}
 		}
 		if (fChipClients != NULL) { fChipClients->flushCollection(); }
 		fStopped = true;
@@ -700,29 +723,65 @@ bool
 PieGPIORockchipBank::available(unsigned pin, const char *consumer) const
 {
 	const Line &l = fLines[pin];
-	return !l.immutable && l.owner == NULL && (!l.reserved || strncmp(l.consumer, consumer, sizeof(l.consumer)) == 0);
+	return !l.immutable && !l.fixedReservation && l.owner == NULL &&
+	       (!l.reserved || strncmp(l.consumer, consumer, sizeof(l.consumer)) == 0);
+}
+
+IOReturn
+PieGPIORockchipBank::prepare(PieRKPinSetting *s, const char *consumer)
+{
+	if (!fLive || fRegs == NULL) { return kIOReturnNotReady; }
+	refreshReservations();
+	if (!available(s->pin, consumer)) { return kIOReturnBusy; }
+	if (s->bias != 0 && PieRKPullValue(fBank, s->pin, s->bias) < 0) { return kIOReturnUnsupported; }
+	s->first = !fLines[s->pin].reserved;
+	s->savedPull = 0;
+	uint32_t probe;
+	IOReturn reach = pie_rk_read(padUnit(), PieRKIOMUX(fBank, s->pin).offset, &probe);
+	if (reach == kIOReturnSuccess && s->drive >= 0) {
+		reach = pie_rk_read(padUnit(), PieRKDrive(fBank, s->pin).offset, &probe);
+	}
+	if (reach == kIOReturnSuccess && s->bias != 0 && PieRKHasPull(fBank, s->pin)) {
+		reach = pie_rk_read(padUnit(), PieRKPull(fBank, s->pin).offset, &probe);
+	}
+	if (reach != kIOReturnSuccess) { return reach; }
+	if (s->function != 0 && (fRestore & (1U << s->pin)) == 0 && PieRKHasPull(fBank, s->pin)) {
+		PieRKPadField pull = PieRKPull(fBank, s->pin);
+		uint32_t value;
+		IOReturn ret = pie_rk_read(padUnit(), pull.offset, &value);
+		if (ret != kIOReturnSuccess) { return ret; }
+		s->savedPull = (uint8_t)((value & pull.mask) >> pull.shift);
+	}
+	return kIOReturnSuccess;
 }
 
 void
-PieGPIORockchipBank::reserve(unsigned pin, const char *consumer)
+PieGPIORockchipBank::reserve(const PieRKPinSetting *s, const char *consumer)
 {
-	Line &l = fLines[pin];
-	if (l.immutable || l.reserved) { return; }
-	hwSetEdges(pin, false, false);
-	l.kernelFn = NULL;
-	l.kernelRefcon = NULL;
-	l.debounceDeadline = 0;
-	l.reserved = true;
-	l.peripheral = true;
-	strlcpy(l.consumer, consumer, sizeof(l.consumer));
-	postInfo(pin, kPieGPIOLineRequested);
+	Line &l = fLines[s->pin];
+	if (s->first || s->function != 0) {
+		hwSetEdges(s->pin, false, false);
+		l.kernelFn = NULL;
+		l.kernelRefcon = NULL;
+		l.debounceDeadline = 0;
+	}
+	uint32_t bit = 1U << s->pin;
+	if (s->function != 0 && (fRestore & bit) == 0) {
+		fSavedPull[s->pin] = s->savedPull;
+		fRestore |= bit;
+	}
+	if (s->first) {
+		l.reserved = true;
+		strlcpy(l.consumer, consumer, sizeof(l.consumer));
+	}
 }
 
 IOReturn
 PieGPIORockchipBank::configure(const PieRKPinSetting *s)
 {
-	if (fLines[s->pin].immutable) { return kIOReturnBusy; }
+	if (fLines[s->pin].immutable || fLines[s->pin].fixedReservation) { return kIOReturnBusy; }
 	IOReturn ret = kIOReturnSuccess;
+	if (s->function != 0) { hwSetOutput(s->pin, false); }
 	if (s->bias != 0 && !hwSetBias(s->pin, s->bias)) { return kIOReturnIOError; }
 	if (s->drive >= 0) {
 		ret = padWrite(PieRKDrive(fBank, s->pin), (1U << (s->drive + 1)) - 1);
@@ -731,10 +790,56 @@ PieGPIORockchipBank::configure(const PieRKPinSetting *s)
 	if (s->output >= 0) {
 		hwWrite(s->pin, s->output != 0);
 		hwSetOutput(s->pin, true);
-	} else if (s->input) {
+	} else if (s->input && s->function == 0) {
 		hwSetOutput(s->pin, false);
 	}
 	ret = padWrite(PieRKIOMUX(fBank, s->pin), s->function);
-	if (ret == kIOReturnSuccess) { fLines[s->pin].peripheral = true; }
+	if (ret == kIOReturnSuccess) {
+		fLines[s->pin].peripheral = s->function != 0;
+		postInfo(s->pin, s->first ? kPieGPIOLineRequested : kPieGPIOLineConfigChanged);
+	}
 	return ret;
+}
+
+IOReturn
+PieGPIORockchipBank::releaseLine(unsigned pin)
+{
+	Line &l = fLines[pin];
+	if (l.immutable || !l.reserved || l.owner != NULL) { return kIOReturnSuccess; }
+	uint32_t bit = 1U << pin;
+	if (l.kernelFn != NULL || (!l.fixedReservation && (fRestore & bit) != 0)) { hwSetEdges(pin, false, false); }
+	l.kernelFn = NULL;
+	l.kernelRefcon = NULL;
+	l.debounceDeadline = 0;
+	if (l.fixedReservation) { return kIOReturnSuccess; }
+	if ((fRestore & bit) != 0) {
+		if (fRegs == NULL) { return kIOReturnNotReady; }
+		hwSetOutput(pin, false);
+		if (PieRKHasPull(fBank, pin)) {
+			IOReturn ret = padWrite(PieRKPull(fBank, pin), fSavedPull[pin]);
+			if (ret != kIOReturnSuccess) { return ret; }
+		}
+		IOReturn ret = padWrite(PieRKIOMUX(fBank, pin), 0);
+		if (ret != kIOReturnSuccess) { return ret; }
+		fRestore &= ~bit;
+	}
+	l.reserved = l.peripheral = false;
+	l.consumer[0] = '\0';
+	postInfo(pin, kPieGPIOLineReleased);
+	return kIOReturnSuccess;
+}
+
+IOReturn
+PieGPIORockchipBank::releaseConsumer(const char *consumer)
+{
+	return gated(^IOReturn {
+		IOReturn ret = kIOReturnSuccess;
+		refreshReservations();
+		for (unsigned pin = 0; pin < fLineCount; pin++) {
+			if (strncmp(fLines[pin].consumer, consumer, sizeof(fLines[pin].consumer)) != 0) { continue; }
+			IOReturn result = releaseLine(pin);
+			if (ret == kIOReturnSuccess) { ret = result; }
+		}
+		return ret;
+	});
 }

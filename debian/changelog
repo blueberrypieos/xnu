@@ -14,6 +14,12 @@ xnu (12377.121.6+pie16) blueberry-pie-os; urgency=medium
     capacity and internal resistance for when the device tree loses them.
     The Flip's low-battery halt starts off until its gauge has been
     checked on the device.
+  * piegpio sets a Rockchip pin's peripheral function for a kernel driver
+    that asks for it. The line then cannot be used as a GPIO. Releasing
+    it restores the GPIO function and the earlier pull. The Miyoo Flip's
+    stick UART needs this.
+  * On Rockchip, lines the kernel keeps for itself stay reserved when a
+    driver releases its lines.
 
  -- Maxwell <maxwell@blueberrypieos.com>  Thu, 03 Dec 2026 07:00:00 +0000
 
