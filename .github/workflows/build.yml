@@ -40,7 +40,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: blueberrypieos/workflows
-          ref: dd7eae65af433bb38342a14d72d8e39ab060cb08 # v6
+          ref: 653b8d896aea739d5b13e3b9581122f765c657aa # v8
           path: .workflows
           persist-credentials: false
 
@@ -142,7 +142,7 @@ jobs:
       id-token: write
       attestations: write
       artifact-metadata: write
-    uses: blueberrypieos/workflows/.github/workflows/attest.yml@dd7eae65af433bb38342a14d72d8e39ab060cb08 # v6
+    uses: blueberrypieos/workflows/.github/workflows/attest.yml@653b8d896aea739d5b13e3b9581122f765c657aa # v8
     with:
       artifact: ${{ needs.binary.outputs.artifact }}
 
@@ -151,6 +151,6 @@ jobs:
     if: github.event_name == 'push' && github.ref_type == 'tag'
     permissions:
       contents: write
-    uses: blueberrypieos/workflows/.github/workflows/release.yml@dd7eae65af433bb38342a14d72d8e39ab060cb08 # v6
+    uses: blueberrypieos/workflows/.github/workflows/release.yml@653b8d896aea739d5b13e3b9581122f765c657aa # v8
     with:
       artifact: ${{ needs.binary.outputs.artifact }}
