@@ -1,3 +1,18 @@
+xnu (12377.121.6+pie16) blueberry-pie-os; urgency=medium
+
+  * The RK3566's EHCI0 host works. Its PHY is usb2phy1's otg-port.
+  * An RK3566 EHCI host turns on its port's 5 V supply when the device
+    tree gives it as an always-on 5 V fixed regulator on a GPIO line. The
+    Miyoo Flip's top USB-C port needs this.
+  * piegpio keeps the enable line of every always-on fixed regulator in the
+    device tree for the kernel from the start.
+  * piegpio reads the lines the kernel reserves again before each request,
+    line query and write. A line a driver reserves after piegpio has
+    started is not handed out, and its earlier owner can no longer drive
+    it.
+
+ -- Maxwell <maxwell@blueberrypieos.com>  Thu, 03 Dec 2026 07:00:00 +0000
+
 xnu (12377.121.6+pie15) blueberry-pie-os; urgency=medium
 
   * The RK817 power key is an evdev device, "RK817 Power Key", sending

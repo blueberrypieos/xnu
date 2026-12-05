@@ -42,7 +42,7 @@ public:
 	struct Line {
 		PieGPIORequestUserClient *owner;        /* retained while it holds the line */
 		char consumer[kPieGPIONameSize];
-		bool reserved;                          /* the kernel's (IOGPIOReservedLines, a platform function) */
+		bool reserved;                          /* the kernel's (IOGPIOReservedLines, a regulator, a platform function) */
 		bool immutable;                         /* unavailable to claims, reconfiguration and release */
 		bool peripheral;                        /* given a peripheral's function by kPieGPIOSetPinctrl */
 		bool stable;                            /* a debounced line's last steady logical value */
@@ -130,9 +130,9 @@ protected:
 	virtual bool hwSetDrive(unsigned line, uint32_t mA) { (void)line; (void)mA; return false; }
 
 	/*
-	 * For start: the device tree node whose properties are the chip's
-	 * (gpio-line-names, phandle, IOGPIOReservedLines), its number, label,
-	 * and its lines' first index in the node's.
+	 * The device tree node whose properties are the chip's (gpio-line-names,
+	 * phandle, IOGPIOReservedLines, read at start and on each refresh), its
+	 * number, label, and its lines' first index in the node's.
 	 */
 	virtual IORegistryEntry *dtNode(void) { return getProvider(); }
 	virtual unsigned chipNumber(void);
@@ -167,7 +167,10 @@ private:
 	void postInfo(unsigned line, uint32_t type);
 	void edge(unsigned line, bool rising, uint64_t monotonicNs, uint64_t realtimeNs);
 	void armDebounce(void);
-	void readProperties(void);
+	bool readProperties(void);
+	bool reserveRegulators(uint32_t handle);
+	uint64_t importReservations(void);
+	void refreshReservations(void);
 	bool mayRequest(task_t task);
 	IOReturn setPinctrl(IORegistryEntry *config, const char *consumer);
 	IOReturn releaseConsumer(const char *consumer);

@@ -17,7 +17,7 @@
  */
 enum {
 	USB2PHY0_BASE = 0xfe8a0000, USB2PHY1_BASE = 0xfe8b0000,
-	GRF_CON1 = 0x04, GRF_CON2 = 0x08, GRF_STATUS = 0xc0,
+	GRF_CON0 = 0x00, GRF_CON1 = 0x04, GRF_CON2 = 0x08, GRF_STATUS = 0xc0,
 	CON_UTMI_GRF = 1U << 0, CON_NOT_SUSPENDED = 1U << 1,
 	CON2_480M_OFF_IN_SUSPEND = 1U << 4,
 	PORT_HOST = RK_USB2PHY_HOST_PORT, PORT_STATUS_SHIFT = 12,
@@ -48,14 +48,15 @@ RKUSB2PHY::portStatus(unsigned port)
 
 /*
  * The PHY's reference clock, GRF clock and resets come up and its 480 MHz
- * clock stays on, the first time. The host-port then goes to its
- * controller's UTMI, out of suspend. otg-ports are not supported yet.
+ * clock stays on, the first time. The port then goes to its controller's
+ * UTMI, out of suspend. Every host-port is supported, and usb2phy1's
+ * otg-port, which feeds only the EHCI0 and OHCI0 hosts.
  */
 IOReturn
 RKUSB2PHY::enablePort(unsigned port)
 {
 	static const char *const lines[] = { "SE0", "D+ high", "D- high", "SE1" };
-	if (port != PORT_HOST) {
+	if (port != PORT_HOST && !(port == RK_USB2PHY_OTG_PORT && index == 1)) {
 		return kIOReturnUnsupported;
 	}
 	IOLockLock(lock);
@@ -69,12 +70,14 @@ RKUSB2PHY::enablePort(unsigned port)
 		RKWriteMasked(grfMap, GRF_CON2, CON2_480M_OFF_IN_SUSPEND, 0);
 		up = true;
 	}
-	if (!hostUp) {
-		RKWriteMasked(grfMap, GRF_CON1, CON_UTMI_GRF | CON_NOT_SUSPENDED, CON_NOT_SUSPENDED);
+	if (!portUp[port]) {
+		RKWriteMasked(grfMap, port == PORT_HOST ? GRF_CON1 : GRF_CON0, CON_UTMI_GRF | CON_NOT_SUSPENDED,
+		    CON_NOT_SUSPENDED);
 		IODelay(2000);
-		hostUp = true;
-		uint32_t st = portStatus(PORT_HOST);
-		IOLog("RKUSB2PHY: usb2phy%u host port enabled: VBUS %s, line state %s%s\n", index,
+		portUp[port] = true;
+		uint32_t st = portStatus(port);
+		IOLog("RKUSB2PHY: usb2phy%u %s port enabled: VBUS %s, line state %s%s\n", index,
+		    port == PORT_HOST ? "host" : "otg",
 		    (st & STATUS_VBUS_VALID) ? "valid" : "not valid", lines[(st >> STATUS_LINE_SHIFT) & 3],
 		    (st & STATUS_DISCONNECT) ? ", disconnected" : "");
 	}

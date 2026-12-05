@@ -12,7 +12,7 @@
 
 /*
  * An RK3568 USB 2 PHY. Its two ports are 0, the otg-port, and 1, the
- * host-port. The controller driver that uses a host-port enables it with
+ * host-port. The controller driver that uses a port enables it with
  * enablePort, which brings the PHY up the first time; portStatus gives the
  * port's VBUS valid, line state and host disconnect as bits 2, 5-4 and 7.
  */
@@ -25,7 +25,7 @@ class RKUSB2PHY : public IOService
 	IOMemoryMap *grfMap, *cru, *pmucru;
 	IOLock *lock;
 	unsigned index;
-	bool up, hostUp;
+	bool up, portUp[2];
 
 public:
 	virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
