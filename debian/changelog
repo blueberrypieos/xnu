@@ -10,6 +10,10 @@ xnu (12377.121.6+pie16) blueberry-pie-os; urgency=medium
     line query and write. A line a driver reserves after piegpio has
     started is not handed out, and its earlier owner can no longer drive
     it.
+  * The RK817 battery gauge has the Miyoo Flip's sense resistor, design
+    capacity and internal resistance for when the device tree loses them.
+    The Flip's low-battery halt starts off until its gauge has been
+    checked on the device.
 
  -- Maxwell <maxwell@blueberrypieos.com>  Thu, 03 Dec 2026 07:00:00 +0000
 

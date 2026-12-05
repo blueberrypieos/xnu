@@ -1133,14 +1133,37 @@ RK817::follow(void *arg, wait_result_t wr)
 }
 
 /*
- * The RG353V's device tree values, for while pieboot drops property names of
- * 32 characters or more: rockchip,resistor-sense-micro-ohms, and the
+ * Each board's device tree values, for while pieboot drops property names
+ * of 32 characters or more: rockchip,resistor-sense-micro-ohms, and the
  * battery's charge-full-design-microamp-hours and
- * factory-internal-resistance-micro-ohms.
+ * factory-internal-resistance-micro-ohms. halt: the gauge's voltage and
+ * current scales were checked on the board, so the low-battery halt starts on.
  */
-enum {
-	RG353V_SENSE_MICRO_OHM = 10000, RG353V_DESIGN_MICRO_AH = 3151000, RG353V_RESISTANCE_MICRO_OHM = 117000,
+struct BoardBattery {
+	const char *keys, *name;
+	uint32_t senseMicroOhm, designMicroAh, resistanceMicroOhm;
+	bool halt;
 };
+
+static const BoardBattery boardBatteries[] = {
+	{ "'anbernic,rg353v'", "RG353V", 10000, 3151000, 117000, true },
+	{ "'miyoo,flip-v2'", "Miyoo Flip V2", 10000, 3000000, 100000, false },
+};
+
+/* The board's entry in boardBatteries, or NULL. */
+static const BoardBattery *
+boardBattery(void)
+{
+	IORegistryEntry *root = IORegistryEntry::fromPath("/", gIODTPlane);
+	const BoardBattery *found = NULL;
+	for (unsigned i = 0; root != NULL && found == NULL && i < sizeof(boardBatteries) / sizeof(boardBatteries[0]); i++) {
+		if (IODTMatchNubWithKeys(root, boardBatteries[i].keys)) {
+			found = &boardBatteries[i];
+		}
+	}
+	OSSafeReleaseNULL(root);
+	return found;
+}
 
 static bool
 onRG353V(void)
@@ -1319,15 +1342,19 @@ RK817::batteryFound(IOService *provider)
 	bool sense = cell != NULL && dtNumber(charger, "rockchip,resistor-sense-micro-ohms", &senseMicroOhm);
 	bool design = cell != NULL && dtNumber(cell, "charge-full-design-microamp-hours", &designMicroAh);
 	bool resistance = cell != NULL && dtNumber(cell, "factory-internal-resistance-micro-ohms", &resistanceMicroOhm);
-	if (cell != NULL && (!sense || !design || !resistance) && onRG353V()) {
-		IOLog("RK817: the battery's sense resistor, design capacity or internal resistance is not in the device "
-		    "tree, whose loader drops property names of 32 characters or more; the RG353V's are used\n");
-		senseMicroOhm = sense ? senseMicroOhm : RG353V_SENSE_MICRO_OHM;
-		designMicroAh = design ? designMicroAh : RG353V_DESIGN_MICRO_AH;
-		resistanceMicroOhm = resistance ? resistanceMicroOhm : RG353V_RESISTANCE_MICRO_OHM;
+	const BoardBattery *board = cell != NULL ? boardBattery() : NULL;
+	if (board != NULL && (!sense || !design || !resistance)) {
+		IOLog("RK817: battery values missing from the device tree; the %s's are used\n", board->name);
+		senseMicroOhm = sense ? senseMicroOhm : board->senseMicroOhm;
+		designMicroAh = design ? designMicroAh : board->designMicroAh;
+		resistanceMicroOhm = resistance ? resistanceMicroOhm : board->resistanceMicroOhm;
 		sense = design = true;
 	}
 	bool found = cell != NULL && sense && senseMicroOhm != 0 && design;
+	if (found && board != NULL && !board->halt) {
+		sHaltPercent = 0;
+		IOLog("RK817: the low-battery halt is off on the %s; hw.battery.halt_percent turns it on\n", board->name);
+	}
 	if (found) {
 		OSData *table = OSDynamicCast(OSData, cell->getProperty("ocv-capacity-table-0"));
 		const uint32_t *c = table != NULL ? (const uint32_t *)table->getBytesNoCopy() : NULL;
