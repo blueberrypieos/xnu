@@ -1,0 +1,144 @@
+Description: Preserve fractional timer frequencies in uptime conversion
+Author: The Blueberry Pie OS Authors
+Forwarded: not-needed
+Last-Update: 2026-11-29
+
+--- a/xnu/osfmk/arm/rtclock.c
++++ b/xnu/osfmk/arm/rtclock.c
+@@ -1,62 +1,63 @@
+ /*
+  * Copyright (c) 2007-2021 Apple Inc. All rights reserved.
+  *
+  * @APPLE_OSREFERENCE_LICENSE_HEADER_START@
+  *
+  * This file contains Original Code and/or Modifications of Original Code
+  * as defined in and that are subject to the Apple Public Source License
+  * Version 2.0 (the 'License'). You may not use this file except in
+  * compliance with the License. The rights granted to you under the License
+  * may not be used to create, or enable the creation or redistribution of,
+  * unlawful or unlicensed copies of an Apple operating system, or to
+  * circumvent, violate, or enable the circumvention or violation of, any
+  * terms of an Apple operating system software license agreement.
+  *
+  * Please obtain a copy of the License at
+  * http://www.opensource.apple.com/apsl/ and read it before using this file.
+  *
+  * The Original Code and all software distributed under the License are
+  * distributed on an 'AS IS' basis, WITHOUT WARRANTY OF ANY KIND, EITHER
+  * EXPRESS OR IMPLIED, AND APPLE HEREBY DISCLAIMS ALL SUCH WARRANTIES,
+  * INCLUDING WITHOUT LIMITATION, ANY WARRANTIES OF MERCHANTABILITY,
+  * FITNESS FOR A PARTICULAR PURPOSE, QUIET ENJOYMENT OR NON-INFRINGEMENT.
+  * Please see the License for the specific language governing rights and
+  * limitations under the License.
+  *
+  * @APPLE_OSREFERENCE_LICENSE_HEADER_END@
+  */
++/* Modified 2026-11-29: Preserve fractional timer frequencies in uptime conversion (APSL 2.0 section 2.2(b)). */
+ /*
+  * @OSF_COPYRIGHT@
+  */
+ /*
+  * @APPLE_FREE_COPYRIGHT@
+  */
+ /*
+  * File: arm/rtclock.c
+  * Purpose: Routines for handling the machine dependent
+  *   real-time clock.
+  */
+ 
+ #include <mach/mach_types.h>
+ 
+ #include <kern/clock.h>
+ #include <kern/thread.h>
+ #include <kern/macro_help.h>
+ #include <kern/spl.h>
+ #include <kern/timer_queue.h>
+ 
+ #include <kern/host_notify.h>
+ 
+ #include <machine/commpage.h>
+ #include <machine/machine_routines.h>
+ #include <machine/config.h>
+ #include <arm/exception.h>
+ #include <arm/cpu_data_internal.h>
+ #if __arm64__
+ #include <arm64/proc_reg.h>
+ #else
+ #error Unsupported arch
+ #endif
+ #include <arm/rtclock.h>
+ 
+ #include <IOKit/IOPlatformExpert.h>
+@@ -436,71 +437,71 @@
+ /*
+  *	Clear decrementer Idle Pop
+  */
+ void
+ ClearIdlePop(
+ 	boolean_t wfi)
+ {
+ 	cpu_data_t * cdp;
+ 
+ 	cdp = getCpuDatap();
+ 	cdp->cpu_idle_pop = 0x0ULL;
+ 
+ 	/*
+ 	 * Don't update the HW timer if there's a pending
+ 	 * interrupt (we can lose interrupt assertion);
+ 	 * we want to take the interrupt right now and update
+ 	 * the deadline from the handler).
+ 	 *
+ 	 * ARM64_TODO: consider this more carefully.
+ 	 */
+ 	if (!(wfi && ml_get_timer_pending())) {
+ 		setPop(cdp->rtcPop);
+ 	}
+ }
+ 
+ void
+ absolutetime_to_microtime(uint64_t       abstime,
+     clock_sec_t *  secs,
+     clock_usec_t * microsecs)
+ {
+ 	uint64_t t64;
+ 
+ 	*secs = t64 = abstime / rtclock_sec_divisor;
+ 	abstime -= (t64 * rtclock_sec_divisor);
+ 
+-	*microsecs = (uint32_t)(abstime / rtclock_usec_divisor);
++	*microsecs = (uint32_t)((abstime * USEC_PER_SEC) / rtclock_sec_divisor);
+ }
+ 
+ void
+ absolutetime_to_nanoseconds(uint64_t   abstime,
+     uint64_t * result)
+ {
+ 	uint64_t        t64;
+ 
+ 	*result = (t64 = abstime / rtclock_sec_divisor) * NSEC_PER_SEC;
+ 	abstime -= (t64 * rtclock_sec_divisor);
+ 	*result += (abstime * NSEC_PER_SEC) / rtclock_sec_divisor;
+ }
+ 
+ void
+ nanoseconds_to_absolutetime(uint64_t   nanosecs,
+     uint64_t * result)
+ {
+ 	uint64_t        t64;
+ 
+ 	*result = (t64 = nanosecs / NSEC_PER_SEC) * rtclock_sec_divisor;
+ 	nanosecs -= (t64 * NSEC_PER_SEC);
+ 	*result += (nanosecs * rtclock_sec_divisor) / NSEC_PER_SEC;
+ }
+ 
+ void
+ nanotime_to_absolutetime(clock_sec_t  secs,
+     clock_nsec_t nanosecs,
+     uint64_t *   result)
+ {
+ 	*result = ((uint64_t) secs * rtclock_sec_divisor) +
+ 	    ((uint64_t) nanosecs * rtclock_sec_divisor) / NSEC_PER_SEC;
+ }
+ 
+ void
+ clock_interval_to_absolutetime_interval(uint32_t   interval,

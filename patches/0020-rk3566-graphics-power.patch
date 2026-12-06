@@ -1,0 +1,45 @@
+Description: Manage RK3566 graphics power and the qualified GPU clock
+Author: The Blueberry Pie OS Authors
+Forwarded: not-needed
+Last-Update: 2026-12-06
+
+--- a/xnu/iokit/conf/files.arm64
++++ b/xnu/iokit/conf/files.arm64
+@@ -5,6 +5,7 @@
+ # Modified 2026-11-24: SDIO on the RG353V internal wireless slot (APSL 2.0 section 2.2(b)).
+ # Modified 2026-11-29: RK3566 thermal observations (APSL 2.0 section 2.2(b)).
+ # Modified 2026-12-06: Publish checked boot display descriptions (APSL 2.0 section 2.2(b)).
++# Modified 2026-12-06: Manage RK3566 graphics domains and clocks (APSL 2.0 section 2.2(b)).
+ # Portions Copyright (c) Apple Inc. All rights reserved.
+ #
+ # This file contains Original Code and/or Modifications of Original Code
+@@ -42,6 +43,7 @@
+ iokit/Drivers/sdmmc/PIESDIO.cpp				optional config_rpi
+ iokit/Drivers/rockchip/RKDWMMC.cpp				optional config_rpi
+ iokit/Drivers/rockchip/RKDWMMSDIO.cpp				optional config_rpi
++iokit/Drivers/rockchip/RKGraphicsPlatform.cpp			optional config_rpi
+ iokit/Drivers/rockchip/RKSoC.cpp				optional config_rpi
+ iokit/Drivers/rockchip/RKI2C.cpp				optional config_rpi
+ iokit/Drivers/rockchip/RK817.cpp				optional config_rpi
+--- a/xnu/iokit/KernelConfigTables.cpp
++++ b/xnu/iokit/KernelConfigTables.cpp
+@@ -32,6 +32,7 @@
+ /* Modified 2026-11-20: SDIO on the Raspberry Pi 4 and 5 (APSL 2.0 section 2.2(b)). */
+ /* Modified 2026-11-24: SDIO on the RG353V internal wireless slot (APSL 2.0 section 2.2(b)). */
+ /* Modified 2026-11-29: RK3566 thermal observations (APSL 2.0 section 2.2(b)). */
++/* Modified 2026-12-06: Manage RK3566 graphics domains and clocks (APSL 2.0 section 2.2(b)). */
+ /*
+  * NOTICE: This file was modified by SPARTA, Inc. in 2005 to introduce
+  * support for mandatory and extensible security protections.  This notice
+@@ -101,6 +102,11 @@
+     "     'IOClass'         = RK817;"
+     "     'IOProviderClass' = IOPlatformDevice;"
+     "     'IONameMatch'     = 'rockchip,rk817';"
++    "   },"
++    "   {"
++    "     'IOClass'         = RKGraphicsPlatform;"
++    "     'IOProviderClass' = IOPlatformDevice;"
++    "     'IONameMatch'     = 'rockchip,rk3568-pmu';"
+     "   },"
+     "   {"
+     "     'IOClass'         = RKTSADC;"

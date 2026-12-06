@@ -7347,7 +7347,9 @@ Copyright: 2016, 2020 Vladimir Kondratyev <wulf@FreeBSD.org>
  2015-2016 Ulf Brosziewski
 License: BSD-2-Clause AND ISC
 
-Files: xnu-overlay/SETUP/kextsymboltool/deterministic.py
+Files: debian/*
+ kexts/*
+ xnu-overlay/SETUP/kextsymboltool/deterministic.py
  xnu-overlay/bsd/kern/kern_devmmap.c
  xnu-overlay/bsd/kern/kern_previous_panic.c
  xnu-overlay/bsd/pthread/pthread_builtin.c
@@ -7356,7 +7358,6 @@ Files: xnu-overlay/SETUP/kextsymboltool/deterministic.py
  xnu-overlay/config/PIE.exports
  xnu-overlay/config/System.kext/PlugIns/PIE.kext/*
  xnu-overlay/config/kernel-source-notice.txt
- debian/*
  xnu-overlay/iokit/Drivers/nvme/*
  xnu-overlay/iokit/Drivers/rockchip/*
  xnu-overlay/iokit/Drivers/rpi/*
@@ -7368,6 +7369,8 @@ Files: xnu-overlay/SETUP/kextsymboltool/deterministic.py
  xnu-overlay/osfmk/arm64/amcc_rorgn_common.c
  xnu-overlay/osfmk/arm64/ppl/*
  xnu-overlay/osfmk/arm64/tunables/*
+ xnu-overlay/osfmk/console/pie_console_copy.inc
+ xnu-overlay/osfmk/console/pie_console_copy_internal.h
  xnu-overlay/osfmk/kern/pie_cpu.c
  xnu-overlay/pexpert/arm/pe_gicv2.c
  xnu-overlay/pexpert/arm/pe_gicv3.c
@@ -7377,7 +7380,6 @@ Files: xnu-overlay/SETUP/kextsymboltool/deterministic.py
  xnu-overlay/pexpert/pexpert/arm64/cortex_arm64_common.h
  xnu-overlay/pexpert/pexpert/arm64/pie_gic.h
  xnu-overlay/tools/filter_kernel_exports.py
- kexts/*
 Copyright: 2026 The Blueberry Pie OS Authors
 License: BSD-2-Clause
 
@@ -11846,3 +11848,30 @@ Files: patches/0015-route-byte-counters.patch
 Copyright: 1988, 1991, 1993, The Regents of the University of California.
   2000-2024, Apple Inc.
 License: LicenseRef-APSL-2.0-OS-reference AND BSD-4-Clause-UC
+
+Files: patches/0016-console-copy-claims.patch
+Copyright: 2000-2020 Apple Inc.
+ 1988 University of Utah
+ 1990, 1993 The Regents of the University of California
+License: LicenseRef-APSL-2.0-OS-reference AND BSD-4-Clause-UC
+
+Files: patches/0017-arm-uptime-fractional-frequency.patch
+Copyright: 2007-2021 Apple Inc.
+License: LicenseRef-APSL-2.0-OS-reference
+
+Files: patches/0018-rk3566-platform-observations.patch
+ patches/0019-boot-display-handoff.patch
+ patches/0020-rk3566-graphics-power.patch
+Copyright: 2026 The Blueberry Pie OS Authors
+ Apple Inc.
+License: APSL-2.0
+
+Files: xnu-overlay/iokit/Drivers/rockchip/RK3568Thermal.h
+Copyright: 2017 Mark Kettenis <kettenis@openbsd.org>
+License: ISC
+
+Files: xnu-overlay/iokit/Drivers/rockchip/RK3568ThermalInit.h
+ xnu-overlay/iokit/Drivers/rockchip/RKTSADC.cpp
+Copyright: 2017 Mark Kettenis <kettenis@openbsd.org>
+ 2026 The Blueberry Pie OS Authors
+License: ISC

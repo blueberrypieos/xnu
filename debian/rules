@@ -121,6 +121,9 @@ install:
 		$(KSDK)/System/Library/Frameworks/Kernel.framework/Versions/A/PrivateHeaders/pie/
 	install -m 444 kexts/DMA/include/PIEDMA.h kexts/DMA/include/PIEDMAKernel.h \
 		$(KSDK)/System/Library/Frameworks/Kernel.framework/Versions/A/PrivateHeaders/pie/
+	install -m 444 xnu-overlay/iokit/Drivers/rockchip/PieRegulator.h \
+		xnu-overlay/iokit/Drivers/rockchip/PieThermal.h \
+		$(KSDK)/System/Library/Frameworks/Kernel.framework/Versions/A/PrivateHeaders/pie/
 	debian/sdk-delta.sh $(SDK) $(KSDK) $(ROOT)
 
 .PHONY: install

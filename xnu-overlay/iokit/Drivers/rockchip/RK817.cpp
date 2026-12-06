@@ -22,6 +22,9 @@
 #include "RKI2C.h"
 #include "RKSoC.h"
 #include "../../../bsd/dev/evdev/evdev.h"
+#include "PieRegulator.h"
+#include "RK817Buck.h"
+#include "RK817Votes.h"
 
 /* RK817 registers. */
 enum {
@@ -34,6 +37,7 @@ enum {
 	ADC_CONFIG0_GG_EN = 1U << 7, ADC_CONFIG0_BAT_VOL = 1U << 3, ADC_CONFIG0_BAT_CUR = 1U << 2,
 	CHRG_STS_BAT_EXISTS = 1U << 7, CHRG_STS_USB_EXISTS = 1U << 1, SYS_STS_PLUG_IN = 1U << 6,
 	POWER_EN_BOOST = 1,
+	PMIC_POWER_EN0 = 0xb1, PMIC_BUCK2_ON_VSEL = 0xbe, BUCK2_ENABLED = 1U << 1,
 	PMIC_POWER_EN1 = 0xb2, PMIC_LDO1_ON_VSEL = 0xcc, LDOS = 9, LDO_ALL = (1U << LDOS) - 1,
 	PMIC_INT_STS0 = 0xf8, PMIC_INT_MSK0 = 0xf9, PMIC_INT_STS1 = 0xfa, PMIC_INT_MSK1 = 0xfb, PMIC_INT_STS2 = 0xfc,
 	PMIC_INT_MSK2 = 0xfd, PMIC_GPIO_INT_CONFIG = 0xfe, INT_REGS = 7,
@@ -250,6 +254,10 @@ class RK817 : public RKRegulators
 	uint64_t blindUntil;
 	int lastUsb;
 	uint64_t ldoSlotNext;
+	struct RK817VoteTable buckVotes;
+	IOService *buckClients[RK817_VOTES_MAX];
+	uint64_t buckBaselineObserved;
+    IORegistryEntry *buckVoteNode;
 
 	RK817Battery *battery;
 	uint32_t senseMicroOhm, resistanceMicroOhm, designMicroAh;
@@ -295,6 +303,10 @@ class RK817 : public RKRegulators
 	static void keyEdge(void *refcon, uint32_t line, bool rising);
 	static void keyWork(thread_call_param_t p0, thread_call_param_t p1);
 	unsigned ldo(IORegistryEntry *node);
+	bool isBuck2(IORegistryEntry *node);
+	IOReturn readBuck2(uint32_t *microvolt);
+	IOReturn voteBuck2(IORegistryEntry *node, const struct PieRegulatorVoteRequest *request,
+	    IOService *client, struct PieRegulatorVoteResult *result);
 	bool switchesOff(void);
 	bool switchesKnown(void);
 	int ldoSlot(uint64_t keyEnd = 0);
@@ -332,6 +344,8 @@ public:
 	virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
 	virtual void stop(IOService *provider) APPLE_KEXT_OVERRIDE;
 	virtual void free(void) APPLE_KEXT_OVERRIDE;
+	virtual IOReturn callPlatformFunction(const OSSymbol *name, bool wait, void *node, void *microvolt,
+	    void *reserved1, void *reserved2) APPLE_KEXT_OVERRIDE;
 	virtual IOReturn setVoltage(IORegistryEntry *node, uint32_t microvolt) APPLE_KEXT_OVERRIDE;
 	virtual IOReturn getVoltage(IORegistryEntry *node, uint32_t *microvolt) APPLE_KEXT_OVERRIDE;
 };
@@ -1720,6 +1734,163 @@ RK817::firstRefusal(unsigned n, uint8_t why)
 	return first;
 }
 
+bool
+RK817::isBuck2(IORegistryEntry *node)
+{
+	IORegistryEntry *group = node != NULL ? node->copyParentEntry(gIODTPlane) : NULL;
+	IORegistryEntry *pmic = group != NULL ? group->copyParentEntry(gIODTPlane) : NULL;
+	const char *name = node != NULL ? node->getName(gIODTPlane) : NULL;
+	const char *groupName = group != NULL ? group->getName(gIODTPlane) : NULL;
+	bool matches = pmic == getProvider() && pmic != NULL && groupName != NULL &&
+	    strcmp(groupName, "regulators") == 0 && name != NULL && strcmp(name, "DCDC_REG2") == 0;
+	OSSafeReleaseNULL(pmic);
+	OSSafeReleaseNULL(group);
+	return matches;
+}
+
+IOReturn
+RK817::readBuck2(uint32_t *microvolt)
+{
+	IOLockLock(lock);
+	IOReturn ret = kIOReturnSuccess;
+	uint8_t enabled = 0, selector = 0;
+	if (stopping) {
+		ret = kIOReturnOffline;
+	} else if (ldoSlot() == SLOT_NONE) {
+		ret = stopping ? kIOReturnOffline : kIOReturnBusy;
+	} else if (read(PMIC_POWER_EN0, &enabled) != kIOReturnSuccess ||
+	    read(PMIC_BUCK2_ON_VSEL, &selector) != kIOReturnSuccess) {
+		ret = kIOReturnBusy;
+	}
+	if (ret == kIOReturnSuccess && (enabled & BUCK2_ENABLED) != 0) {
+		*microvolt = RK817BuckMicrovolt(selector);
+	}
+	IOLockUnlock(lock);
+	return ret;
+}
+
+static uint64_t
+regulatorNanoseconds(void)
+{
+    uint64_t value;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &value);
+    return value;
+}
+
+IOReturn
+RK817::voteBuck2(IORegistryEntry *node, const struct PieRegulatorVoteRequest *input,
+    IOService *client, struct PieRegulatorVoteResult *out)
+{
+    if (input == NULL || out == NULL || client == NULL || node == NULL)
+        return kIOReturnBadArgument;
+    struct PieRegulatorVoteRequest request;
+    bcopy(input, &request, sizeof(request));
+    if (!RK817VoteRequestValid(&request)) return kIOReturnBadArgument;
+    if (!(request.operation == kPieRegulatorVoteRelease && node == buckVoteNode) && !isBuck2(node))
+        return kIOReturnBadArgument;
+    uint32_t minimum, maximum;
+    if (!dtNumber(node, "regulator-min-microvolt", &minimum) ||
+        !dtNumber(node, "regulator-max-microvolt", &maximum) || minimum == 0 || maximum < minimum)
+        return kIOReturnNotReady;
+    if ((request.operation == kPieRegulatorVoteCreate || request.operation == kPieRegulatorVoteUpdate) &&
+        (request.minimum_microvolt < minimum || request.maximum_microvolt > maximum ||
+        request.maximum_microvolt < request.minimum_microvolt)) return kIOReturnBadArgument;
+    struct PieRegulatorVoteResult result = {};
+    result.version = kPieRegulatorVoteVersion;
+    result.size = sizeof(result);
+    result.flags = kPieRegulatorVoteFixedBaseline;
+    IOReturn ret = kIOReturnSuccess;
+    IOService *released = NULL;
+    unsigned slot = RK817_VOTES_MAX;
+    IOLockLock(lock);
+    if (stopping && request.operation != kPieRegulatorVoteRelease) ret = kIOReturnOffline;
+    uint8_t enabled = 0, selector = 0;
+    if (ret == kIOReturnSuccess && request.operation != kPieRegulatorVoteRelease) {
+        if (ldoSlot() == SLOT_NONE || read(PMIC_POWER_EN0, &enabled) != kIOReturnSuccess ||
+            read(PMIC_BUCK2_ON_VSEL, &selector) != kIOReturnSuccess) {
+            ret = stopping ? kIOReturnOffline : kIOReturnBusy;
+        } else {
+            result.observed_ns = regulatorNanoseconds();
+            result.current_microvolt = (enabled & BUCK2_ENABLED) != 0 ? RK817BuckMicrovolt(selector) : 0;
+            bool first = buckVotes.baseline == 0;
+            RK817VoteObserve(&buckVotes, result.current_microvolt, minimum, maximum);
+            if (first && buckVotes.baseline != 0) {
+                buckBaselineObserved = result.observed_ns;
+                buckVoteNode = node;
+                buckVoteNode->retain();
+            }
+            result.flags |= kPieRegulatorVoteReadback;
+            if (buckVotes.faulted) ret = kIOReturnNotReady;
+        }
+    }
+    for (unsigned i = 0; i < RK817_VOTES_MAX; ++i) {
+        if (buckClients[i] != NULL && buckClients[i]->isInactive())
+            buckVotes.entries[i].orphaned = true;
+        if (request.token != 0 && buckVotes.entries[i].token == request.token) slot = i;
+    }
+    if (slot != RK817_VOTES_MAX && buckClients[slot] != client) slot = RK817_VOTES_MAX;
+    if (ret == kIOReturnSuccess && request.token != 0 && slot == RK817_VOTES_MAX) {
+        ret = kIOReturnNotFound;
+        slot = RK817_VOTES_MAX;
+    }
+    if (ret == kIOReturnSuccess && request.token != 0 &&
+        request.generation != buckVotes.entries[slot].generation) ret = kIOReturnNotPermitted;
+    if (ret == kIOReturnSuccess && request.operation != kPieRegulatorVoteRelease && client->isInactive())
+        ret = kIOReturnOffline;
+    if (ret == kIOReturnSuccess && request.operation != kPieRegulatorVoteObserve) {
+        enum RK817VoteStatus status = RK817VoteChange(&buckVotes, &slot, &request);
+        if (status == RK817VoteBadArgument) ret = kIOReturnBadArgument;
+        else if (status == RK817VoteNotFound) ret = kIOReturnNotFound;
+        else if (status == RK817VoteConflict) ret = kIOReturnNoPower;
+        else if (status == RK817VoteNoSpace) ret = kIOReturnNoResources;
+        else if (status == RK817VoteStale) ret = kIOReturnNotPermitted;
+        else if (request.operation == kPieRegulatorVoteCreate) {
+            client->retain();
+            buckClients[slot] = client;
+        } else if (request.operation == kPieRegulatorVoteRelease) {
+            released = buckClients[slot];
+            buckClients[slot] = NULL;
+            slot = RK817_VOTES_MAX;
+        }
+    }
+    result.baseline_microvolt = buckVotes.baseline;
+    result.minimum_microvolt = buckVotes.baseline;
+    result.maximum_microvolt = buckVotes.baseline;
+    result.baseline_observed_ns = buckBaselineObserved;
+    if (buckVotes.faulted) result.flags |= kPieRegulatorVoteFaulted;
+    for (unsigned i = 0; i < RK817_VOTES_MAX; ++i) {
+        if (buckVotes.entries[i].token == 0) continue;
+        ++result.active_votes;
+        if (buckVotes.entries[i].orphaned) ++result.orphaned_votes;
+    }
+    if (slot != RK817_VOTES_MAX) {
+        result.token = buckVotes.entries[slot].token;
+        result.generation = buckVotes.entries[slot].generation;
+        if (buckVotes.entries[slot].orphaned) result.flags |= kPieRegulatorVoteOrphaned;
+    }
+    bcopy(&result, out, sizeof(result));
+    IOLockUnlock(lock);
+    OSSafeReleaseNULL(released);
+    return ret;
+}
+
+IOReturn
+RK817::callPlatformFunction(const OSSymbol *name, bool wait, void *node, void *microvolt,
+    void *reserved1, void *reserved2)
+{
+    if (name != NULL && name->isEqualTo(kPieRegulatorVote)) {
+        return voteBuck2(static_cast<IORegistryEntry *>(node),
+            static_cast<const struct PieRegulatorVoteRequest *>(microvolt),
+            static_cast<IOService *>(reserved1), static_cast<struct PieRegulatorVoteResult *>(reserved2));
+    }
+	if (name != NULL && name->isEqualTo(kPieRegulatorGetVoltage)) {
+		if (node == NULL || microvolt == NULL || reserved1 != NULL || reserved2 != NULL)
+			return kIOReturnBadArgument;
+		return getVoltage(static_cast<IORegistryEntry *>(node), static_cast<uint32_t *>(microvolt));
+	}
+	return super::callPlatformFunction(name, wait, node, microvolt, reserved1, reserved2);
+}
+
 /*
  * The LDOs' registers are read at start and kept, and getVoltage answers
  * from them. setVoltage writes and reads back. A call's transfers, and
@@ -1739,6 +1910,9 @@ RK817::firstRefusal(unsigned n, uint8_t why)
 IOReturn
 RK817::getVoltage(IORegistryEntry *node, uint32_t *microvolt)
 {
+	if (microvolt == NULL) return kIOReturnBadArgument;
+	*microvolt = 0;
+	if (isBuck2(node)) return readBuck2(microvolt);
 	unsigned n = ldo(node);
 	if (n == 0) {
 		return kIOReturnUnsupported;
@@ -2136,6 +2310,8 @@ RK817::stop(IOService *provider)
 void
 RK817::free(void)
 {
+    for (unsigned i = 0; i < RK817_VOTES_MAX; ++i) OSSafeReleaseNULL(buckClients[i]);
+    OSSafeReleaseNULL(buckVoteNode);
 	OSSafeReleaseNULL(battery);
 	OSSafeReleaseNULL(bus);
 	if (lock != NULL) {

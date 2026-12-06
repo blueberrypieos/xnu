@@ -1,0 +1,45 @@
+Description: RK3566 thermal observations and shared supply clients
+ Match the RK3568 temperature sensor and include its bounded reader.
+Author: The Blueberry Pie OS Authors
+Forwarded: not-needed
+Last-Update: 2026-11-29
+--- a/xnu/iokit/KernelConfigTables.cpp
++++ b/xnu/iokit/KernelConfigTables.cpp
+@@ -31,6 +31,7 @@
+ /* Modified 2026-11-19: Rockchip RK3566 I2C, PMIC, USB 2 PHY and EHCI drivers (APSL 2.0 section 2.2(b)). */
+ /* Modified 2026-11-20: SDIO on the Raspberry Pi 4 and 5 (APSL 2.0 section 2.2(b)). */
+ /* Modified 2026-11-24: SDIO on the RG353V internal wireless slot (APSL 2.0 section 2.2(b)). */
++/* Modified 2026-11-29: RK3566 thermal observations (APSL 2.0 section 2.2(b)). */
+ /*
+  * NOTICE: This file was modified by SPARTA, Inc. in 2005 to introduce
+  * support for mandatory and extensible security protections.  This notice
+@@ -100,6 +101,11 @@
+     "     'IOClass'         = RK817;"
+     "     'IOProviderClass' = IOPlatformDevice;"
+     "     'IONameMatch'     = 'rockchip,rk817';"
++    "   },"
++    "   {"
++    "     'IOClass'         = RKTSADC;"
++    "     'IOProviderClass' = IOPlatformDevice;"
++    "     'IONameMatch'     = 'rockchip,rk3568-tsadc';"
+     "   },"
+     "   {"
+     "     'IOClass'         = RKUSB2PHY;"
+--- a/xnu/iokit/conf/files.arm64
++++ b/xnu/iokit/conf/files.arm64
+@@ -3,6 +3,7 @@
+ # Modified 2026-11-19: Rockchip RK3566 I2C, PMIC, USB 2 PHY and EHCI drivers (APSL 2.0 section 2.2(b)).
+ # Modified 2026-11-20: SDIO on the Raspberry Pi 4 and 5 (APSL 2.0 section 2.2(b)).
+ # Modified 2026-11-24: SDIO on the RG353V internal wireless slot (APSL 2.0 section 2.2(b)).
++# Modified 2026-11-29: RK3566 thermal observations (APSL 2.0 section 2.2(b)).
+ # Portions Copyright (c) Apple Inc. All rights reserved.
+ #
+ # This file contains Original Code and/or Modifications of Original Code
+@@ -43,6 +44,7 @@
+ iokit/Drivers/rockchip/RKSoC.cpp				optional config_rpi
+ iokit/Drivers/rockchip/RKI2C.cpp				optional config_rpi
+ iokit/Drivers/rockchip/RK817.cpp				optional config_rpi
++iokit/Drivers/rockchip/RKTSADC.cpp				optional config_rpi
+ iokit/Drivers/rockchip/RKUSB2PHY.cpp				optional config_rpi
+ iokit/Drivers/rockchip/RKEHCI.cpp				optional config_rpi
+ iokit/Drivers/rpi/RPiPCIe.cpp					optional config_rpi

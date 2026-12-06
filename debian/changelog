@@ -25,6 +25,20 @@ xnu (12377.121.6+pie16) blueberry-pie-os; urgency=medium
     programs a write. A failed transfer stops the card, waits until it is
     ready and is tried again, three tries in all. A card that pauses for
     more than 2 s no longer stops all storage I/O until a restart.
+  * Kernel modules can claim the text console for synchronous framebuffer
+    copies. Native display ownership and console retargeting exclude copies.
+    Binding generations reject stale requests. Verified native restoration
+    makes copying available again.
+  * Uptime conversion preserves fractional timer frequencies.
+  * The RK3566 reports bounded thermal readings. Shared BUCK2 supply votes
+    retain the firmware voltage and reject incompatible clients.
+  * Kernel modules can query the captured boot display configuration.
+    The RK3566 checks access, routing, timing and framebuffer storage.
+    Unestablished fields stay unknown. Query headers select a version and size.
+    Checked RK3566 outputs include a stable boot recovery register image.
+  * RK3566 graphics clients share power references and a qualified GPU clock.
+    Unexpected power or clock changes retain faults and resources. Suspend
+    admission excludes active references and observes its caller's lifetime.
 
  -- Maxwell <maxwell@blueberrypieos.com>  Thu, 03 Dec 2026 07:00:00 +0000
 

@@ -9,6 +9,7 @@
 #include <os/atomic_private.h>
 
 #include "RPiPlatform.h"
+#include "BootDisplayInternal.h"
 
 extern "C" {
 #include <pexpert/pexpert.h>
@@ -153,6 +154,13 @@ RPiPlatformExpert::start(IOService *provider)
 
 	registerService();
 	return true;
+}
+
+bool
+RPiPlatformExpert::configure(IOService *provider)
+{
+	PIEBootDisplayInitialize();
+	return super::configure(provider);
 }
 
 enum { FW_GET_RTC_REG = 0x00030087, FW_SET_RTC_REG = 0x00038087, RTC_TIME = 0 };

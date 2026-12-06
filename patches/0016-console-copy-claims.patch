@@ -1,0 +1,1145 @@
+Description: Serialize console storage for synchronous boot-display copies
+Author: The Blueberry Pie OS Authors
+Forwarded: not-needed
+Last-Update: 2026-12-06
+
+--- a/xnu/osfmk/console/video_console.c
++++ b/xnu/osfmk/console/video_console.c
+@@ -1,250 +1,260 @@
+ /*
+  * Copyright (c) 2000-2020 Apple Inc. All rights reserved.
+  *
+  * @APPLE_OSREFERENCE_LICENSE_HEADER_START@
+  *
+  * This file contains Original Code and/or Modifications of Original Code
+  * as defined in and that are subject to the Apple Public Source License
+  * Version 2.0 (the 'License'). You may not use this file except in
+  * compliance with the License. The rights granted to you under the License
+  * may not be used to create, or enable the creation or redistribution of,
+  * unlawful or unlicensed copies of an Apple operating system, or to
+  * circumvent, violate, or enable the circumvention or violation of, any
+  * terms of an Apple operating system software license agreement.
+  *
+  * Please obtain a copy of the License at
+  * http://www.opensource.apple.com/apsl/ and read it before using this file.
+  *
+  * The Original Code and all software distributed under the License are
+  * distributed on an 'AS IS' basis, WITHOUT WARRANTY OF ANY KIND, EITHER
+  * EXPRESS OR IMPLIED, AND APPLE HEREBY DISCLAIMS ALL SUCH WARRANTIES,
+  * INCLUDING WITHOUT LIMITATION, ANY WARRANTIES OF MERCHANTABILITY,
+  * FITNESS FOR A PARTICULAR PURPOSE, QUIET ENJOYMENT OR NON-INFRINGEMENT.
+  * Please see the License for the specific language governing rights and
+  * limitations under the License.
+  *
+  * @APPLE_OSREFERENCE_LICENSE_HEADER_END@
+  */
+ /* Modified 2026-11-01: Raspberry Pi 4 and 5 support (APSL 2.0 section 2.2(b)). */
++/* Modified 2026-11-29: Serialize console storage and boot-display copying (APSL 2.0 section 2.2(b)). */
++/* Modified 2026-12-06: Invalidate generations on console retargeting (APSL 2.0 section 2.2(b)). */
++/* Modified 2026-12-06: Serialize screen controls with console copies (APSL 2.0 section 2.2(b)). */
+ /*
+  * @OSF_FREE_COPYRIGHT@
+  *
+  */
+ /*
+  * @APPLE_FREE_COPYRIGHT@
+  */
+ /*
+  *	NetBSD: ite.c,v 1.16 1995/07/17 01:24:34 briggs Exp
+  *
+  * Copyright (c) 1988 University of Utah.
+  * Copyright (c) 1990, 1993
+  *	The Regents of the University of California.  All rights reserved.
+  *
+  * This code is derived from software contributed to Berkeley by
+  * the Systems Programming Group of the University of Utah Computer
+  * Science Department.
+  *
+  * Redistribution and use in source and binary forms, with or without
+  * modification, are permitted provided that the following conditions
+  * are met:
+  * 1. Redistributions of source code must retain the above copyright
+  *    notice, this list of conditions and the following disclaimer.
+  * 2. Redistributions in binary form must reproduce the above copyright
+  *    notice, this list of conditions and the following disclaimer in the
+  *    documentation and/or other materials provided with the distribution.
+  * 3. All advertising materials mentioning features or use of this software
+  *    must display the following acknowledgement:
+  *	This product includes software developed by the University of
+  *	California, Berkeley and its contributors.
+  * 4. Neither the name of the University nor the names of its contributors
+  *    may be used to endorse or promote products derived from this software
+  *    without specific prior written permission.
+  *
+  * THIS SOFTWARE IS PROVIDED BY THE REGENTS AND CONTRIBUTORS ``AS IS'' AND
+  * ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+  * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+  * ARE DISCLAIMED.  IN NO EVENT SHALL THE REGENTS OR CONTRIBUTORS BE LIABLE
+  * FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+  * DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS
+  * OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
+  * HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
+  * LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY
+  * OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
+  * SUCH DAMAGE.
+  *
+  * from: Utah $Hdr: ite.c 1.28 92/12/20$
+  *
+  *	@(#)ite.c	8.2 (Berkeley) 1/12/94
+  */
+ 
+ /*
+  * ite.c
+  *
+  * The ite module handles the system console; that is, stuff printed
+  * by the kernel and by user programs while "desktop" and X aren't
+  * running.  Some (very small) parts are based on hp300's 4.4 ite.c,
+  * hence the above copyright.
+  *
+  *   -- Brad and Lawrence, June 26th, 1994
+  *
+  */
+ 
+ #include <console/video_console.h>
+ #include <console/serial_protos.h>
+ 
+ #include <kern/kern_types.h>
+ #include <kern/kalloc.h>
+ #include <kern/debug.h>
+ #include <kern/thread_call.h>
+ 
+ #include <vm/pmap.h>
+ #include <vm/vm_kern_xnu.h>
+ #include <machine/machine_cpu.h>
+ 
+ #include <pexpert/pexpert.h>
+ #include <sys/kdebug.h>
++#if CONFIG_RPI
++#include <sys/errno.h>
++#include "../../iokit/pie/console.h"
++#endif
+ 
+ #include "iso_font.c"
+ #if defined(XNU_TARGET_OS_OSX)
+ #include "progress_meter_data.c"
+ #endif
+ 
+ #include "sys/msgbuf.h"
+ 
+ /*
+  * Generic Console (Front-End)
+  * ---------------------------
+  */
+ 
+ struct vc_info vinfo;
+ 
+ void noroot_icon_test(void);
+ 
+ 
+ extern int       disableConsoleOutput;
+ static boolean_t gc_enabled     = FALSE;
+ static boolean_t gc_initialized = FALSE;
+ static boolean_t vm_initialized = FALSE;
+ 
+ static struct {
+ 	void (*initialize)(struct vc_info * info);
+ 	void (*enable)(boolean_t enable);
+ 	void (*paint_char)(unsigned int xx, unsigned int yy, unsigned char ch,
+ 	    int attrs, unsigned char ch_previous,
+ 	    int attrs_previous);
+ 	void (*clear_screen)(unsigned int xx, unsigned int yy, unsigned int top,
+ 	    unsigned int bottom, int which);
+ 	void (*scroll_down)(int num, unsigned int top, unsigned int bottom);
+ 	void (*scroll_up)(int num, unsigned int top, unsigned int bottom);
+ 	void (*hide_cursor)(unsigned int xx, unsigned int yy);
+ 	void (*show_cursor)(unsigned int xx, unsigned int yy);
+ 	void (*update_color)(int color, boolean_t fore);
+ } gc_ops;
+ 
+ #if CONFIG_RPI
+ static bool pie_graphics;
+ static void gc_ops_mute(void);
+ static bool vc_rgb565;
+ #endif
+ 
+ static unsigned char *gc_buffer_attributes;
+ static unsigned char *gc_buffer_characters;
+ static unsigned char *gc_buffer_colorcodes;
+ static unsigned char *gc_buffer_tab_stops;
+ static uint32_t gc_buffer_columns;
+ static uint32_t gc_buffer_rows;
+ static uint32_t gc_buffer_size;
+ 
+ 
+ LCK_GRP_DECLARE(vconsole_lck_grp, "vconsole");
+ static lck_ticket_t vcputc_lock;
++#if CONFIG_RPI
++#include "pie_console_copy_internal.h"
++#endif
+ 
+ 
+ #define VCPUTC_LOCK_INIT()                              \
+ MACRO_BEGIN                                             \
+ 	lck_ticket_init(&vcputc_lock, &vconsole_lck_grp);   \
+ MACRO_END
+ 
+ #define VCPUTC_LOCK_LOCK()                              \
+ MACRO_BEGIN                                             \
+ 	lck_ticket_lock(&vcputc_lock, &vconsole_lck_grp);   \
+ MACRO_END
+ 
+ #define VCPUTC_LOCK_UNLOCK()                            \
+ MACRO_BEGIN                                             \
+ 	lck_ticket_unlock(&vcputc_lock);                    \
+ MACRO_END
+ 
+ 
+ /*
+  # Attribute codes:
+  # 00=none 01=bold 04=underscore 05=blink 07=reverse 08=concealed
+  # Text color codes:
+  # 30=black 31=red 32=green 33=yellow 34=blue 35=magenta 36=cyan 37=white
+  # Background color codes:
+  # 40=black 41=red 42=green 43=yellow 44=blue 45=magenta 46=cyan 47=white
+  */
+ 
+ #define ATTR_NONE       0
+ #define ATTR_BOLD       1
+ #define ATTR_UNDER      2
+ #define ATTR_REVERSE    4
+ 
+ #define COLOR_BACKGROUND 0
+ #define COLOR_FOREGROUND 7
+ 
+ #define COLOR_CODE_GET(code, fore)        (((code) & ((fore) ? 0xF0 : 0x0F))            >> ((fore) ? 4 : 0))
+ #define COLOR_CODE_SET(code, color, fore) (((code) & ((fore) ? 0x0F : 0xF0)) | ((color) << ((fore) ? 4 : 0)))
+ 
+ static unsigned char gc_color_code;
+ 
+ /* VT100 state: */
+ #define MAXPARS 16
+ static unsigned int gc_x, gc_y, gc_savex, gc_savey;
+ static unsigned int gc_par[MAXPARS], gc_numpars, gc_hanging_cursor, gc_attr, gc_saveattr;
+ 
+ /* VT100 scroll region */
+ static unsigned int gc_scrreg_top, gc_scrreg_bottom;
+ 
+ enum vt100state_e {
+ 	ESnormal,               /* Nothing yet                             */
+ 	ESesc,                  /* Got ESC                                 */
+ 	ESsquare,               /* Got ESC [				   */
+ 	ESgetpars,              /* About to get or getting the parameters  */
+ 	ESgotpars,              /* Finished getting the parameters         */
+ 	ESfunckey,              /* Function key                            */
+ 	EShash,                 /* DEC-specific stuff (screen align, etc.) */
+ 	ESsetG0,                /* Specify the G0 character set            */
+ 	ESsetG1,                /* Specify the G1 character set            */
+ 	ESask,
+ 	EScharsize,
+ 	ESignore                /* Ignore this sequence                    */
+ } gc_vt100state = ESnormal;
+ 
+ 
+ enum{
+ 	/* secs */
+ 	kProgressAcquireDelay   = 0,
+ 	kProgressReacquireDelay = (12 * 60 * 60),     /* 12 hrs, ie. disabled unless overridden
+ 	                                               * by kVCAcquireImmediate */
+ };
+ 
+ static int8_t vc_rotate_matr[4][2][2] = {
+ 	{ {  1, 0 },
+ 	  {  0, 1 } },
+ 	{ {  0, 1 },
+ 	  { -1, 0 } },
+ 	{ { -1, 0 },
+ 	  {  0, -1 } },
+ 	{ {  0, -1 },
+ 	  {  1, 0 } }
+ };
+ 
+ static int gc_wrap_mode = 1, gc_relative_origin = 0;
+ static int gc_charset_select = 0, gc_save_charset_s = 0;
+ static int gc_charset[2] = { 0, 0 };
+ static int gc_charset_save[2] = { 0, 0 };
+ 
+ static void gc_clear_line(unsigned int xx, unsigned int yy, int which);
+ static void gc_clear_screen(unsigned int xx, unsigned int yy, int top,
+     unsigned int bottom, int which);
+@@ -2797,180 +2807,187 @@
+ 			vc_blit_rect( x, y, 0,
+ 			    width, height, width, height, width, width,
+ 			    data, vc_saveunder,
+ 			    kDataAlpha
+ 			    | (vc_progress_angle & kDataRotate)
+ 			    | (vc_needsave ? kSave : 0));
+ 			vc_needsave = FALSE;
+ 
+ 			clock_deadline_for_periodic_event(vc_progress_interval, mach_absolute_time(), &vc_progress_deadline);
+ 			thread_call_enter_delayed(&vc_progress_call, vc_progress_deadline);
+ 		}while (FALSE);
+ 	}
+ 
+ #if SCHED_HYGIENE_DEBUG
+ 	abandon_preemption_disable_measurement();
+ #endif /* SCHED_HYGIENE_DEBUG */
+ 
+ 	simple_unlock(&vc_progress_lock);
+ }
+ 
+ /*
+  * Generic Console (Front-End): Master Control
+  * -------------------------------------------
+  */
+ 
+ #if defined (__i386__) || defined (__x86_64__)
+ #include <pexpert/i386/boot.h>
+ #endif
+ 
+ static boolean_t gc_acquired      = FALSE;
+ static boolean_t gc_graphics_boot = FALSE;
+ static boolean_t gc_desire_text   = FALSE;
+ static boolean_t gc_paused_progress;
+ 
+ static vm_offset_t  lastVideoVirt    = 0;
+ static vm_size_t    lastVideoMapSize = 0;
+ static boolean_t    lastVideoMapKmap = FALSE;
+ 
+ static void
+ gc_pause( boolean_t pause, boolean_t graphics_now )
+ {
+ 	VCPUTC_LOCK_LOCK();
+ 
+ 	disableConsoleOutput = (pause && !console_is_serial());
+ 	gc_enabled           = (!pause && !graphics_now);
+ 
+ 	VCPUTC_LOCK_UNLOCK();
+ 
+ 	simple_lock(&vc_progress_lock, LCK_GRP_NULL);
+ 
+ 	if (pause) {
+ 		gc_paused_progress = vc_progress_enable;
+ 		vc_progress_enable = FALSE;
+ 	} else {
+ 		vc_progress_enable = gc_paused_progress;
+ 	}
+ 
+ 	if (vc_progress_enable) {
+ #if defined(XNU_TARGET_OS_OSX)
+ 		if (1 & vc_progress_withmeter) {
+ 			thread_call_enter_delayed(&vc_progressmeter_call, vc_progressmeter_deadline);
+ 		} else
+ #endif /* defined(XNU_TARGET_OS_OSX) */
+ 		thread_call_enter_delayed(&vc_progress_call, vc_progress_deadline);
+ 	}
+ 
+ 	simple_unlock(&vc_progress_lock);
+ }
+ 
+ static void
+ vc_initialize(__unused struct vc_info * vinfo_p)
+ {
+ 	vinfo.v_rows = vinfo.v_height / ISO_CHAR_HEIGHT;
+ 	vinfo.v_columns = vinfo.v_width / ISO_CHAR_WIDTH;
+ 	vinfo.v_rowscanbytes = ((vinfo.v_depth + 7) / 8) * vinfo.v_width;
+ 	vc_uiscale = vinfo.v_scale;
+ 	if (vc_uiscale > kMaxProgressData) {
+ 		vc_uiscale = kMaxProgressData;
+ 	} else if (!vc_uiscale) {
+ 		vc_uiscale = 1;
+ 	}
+ }
+ 
+ void
+ initialize_screen(PE_Video * boot_vinfo, unsigned int op)
+ {
+ 	unsigned int newMapSize = 0;
+ 	vm_offset_t newVideoVirt = 0;
+ 	boolean_t graphics_now;
+ 	uint32_t delay;
++#if CONFIG_RPI
++	bool copy_locked;
++
++	if (!pie_console_copy_storage_begin(boot_vinfo != NULL, &copy_locked)) {
++		return;
++	}
++#endif
+ 
+ 	if (boot_vinfo) {
+ 		struct vc_info new_vinfo = vinfo;
+ 		boolean_t makeMapping = FALSE;
+ 
+ 		/*
+ 		 *	Copy parameters
+ 		 */
+ 		if (kPEBaseAddressChange != op) {
+ 			new_vinfo.v_width    = (unsigned int)boot_vinfo->v_width;
+ 			new_vinfo.v_height   = (unsigned int)boot_vinfo->v_height;
+ 			new_vinfo.v_depth    = (unsigned int)boot_vinfo->v_depth;
+ 			new_vinfo.v_rowbytes = (unsigned int)boot_vinfo->v_rowBytes;
+ 			if (kernel_map == VM_MAP_NULL) {
+ 				// only booter supplies HW rotation
+ 				new_vinfo.v_rotate   = (unsigned int)boot_vinfo->v_rotate;
+ 			}
+ #if defined(__i386__) || defined(__x86_64__)
+ 			new_vinfo.v_type     = (unsigned int)boot_vinfo->v_display;
+ #else
+ 			new_vinfo.v_type = 0;
+ #endif
+ 			unsigned int scale   = (unsigned int)boot_vinfo->v_scale;
+ 			if (scale == kPEScaleFactor1x) {
+ 				new_vinfo.v_scale = kPEScaleFactor1x;
+ 			} else if (scale == kPEScaleFactor2x) {
+ 				new_vinfo.v_scale = kPEScaleFactor2x;
+ 			}
+ 			else { /* Scale factor not set, default to 1x */
+ 				new_vinfo.v_scale = kPEScaleFactor1x;
+ 			}
+ 		}
+ 		new_vinfo.v_name[0]  = 0;
+ 		new_vinfo.v_physaddr = 0;
+ 
+ 		/*
+ 		 *  Check if we are have to map the framebuffer
+ 		 *  If VM is up, we are given a virtual address, unless b0 is set to indicate physical.
+ 		 */
+ 		newVideoVirt = boot_vinfo->v_baseAddr;
+ 		makeMapping = (kernel_map == VM_MAP_NULL) || (0 != (1 & newVideoVirt));
+ 		if (makeMapping) {
+ 			newVideoVirt = 0;
+ 			new_vinfo.v_physaddr = boot_vinfo->v_baseAddr & ~3UL;           /* Get the physical address */
+ #ifndef __LP64__
+ 			new_vinfo.v_physaddr |= (((uint64_t) boot_vinfo->v_baseAddrHigh) << 32);
+ #endif
+ 			kprintf("initialize_screen: b=%08llX, w=%08X, h=%08X, r=%08X, d=%08X\n",                  /* (BRINGUP) */
+ 			    new_vinfo.v_physaddr, new_vinfo.v_width, new_vinfo.v_height, new_vinfo.v_rowbytes, new_vinfo.v_type);       /* (BRINGUP) */
+ 		}
+ 
+ 		if (!newVideoVirt && !new_vinfo.v_physaddr) {                                                   /* Check to see if we have a framebuffer */
+ 			kprintf("initialize_screen: No video - forcing serial mode\n");         /* (BRINGUP) */
+ 			new_vinfo.v_depth = 0;                                          /* vc routines are nop */
+ 			(void)switch_to_serial_console();                               /* Switch into serial mode */
+ 			gc_graphics_boot = FALSE;                                       /* Say we are not in graphics mode */
+ 			disableConsoleOutput = FALSE;                                   /* Allow printfs to happen */
+ 			gc_acquired = TRUE;
+ 		} else {
+ 			if (makeMapping) {
+ #if HAS_UCNORMAL_MEM || APPLEVIRTUALPLATFORM
+ 				/*
+ 				 * Framebuffers would normally use VM_WIMG_RT, which
+ 				 * io_map doesn't support.  However this buffer is set up
+ 				 * by the bootloader and doesn't require D$ cleaning, so
+ 				 * VM_WIMG_RT and VM_WIMG_WCOMB are functionally
+ 				 * equivalent.
+ 				 */
+ 				unsigned int flags = VM_WIMG_WCOMB;
+ #elif CONFIG_RPI
+ 				unsigned int flags = VM_WIMG_WCOMB;
+ #else
+ 				unsigned int flags = VM_WIMG_IO;
+ #endif
+ 				if (boot_vinfo->v_length != 0) {
+ 					newMapSize = (unsigned int) round_page(boot_vinfo->v_length);
+ 				} else {
+ 					newMapSize = (unsigned int) round_page(new_vinfo.v_height * new_vinfo.v_rowbytes);                      /* Remember size */
+ 				}
+ 				newVideoVirt = ml_io_map_unmappable((vm_map_offset_t)new_vinfo.v_physaddr, newMapSize, flags);   /* Allocate address space for framebuffer */
+ 			}
+ 			new_vinfo.v_baseaddr = newVideoVirt + boot_vinfo->v_offset;                     /* Set the new framebuffer address */
+ 		}
+ 
+ #if defined(__x86_64__)
+ 		// Adjust the video buffer pointer to point to where it is in high virtual (above the hole)
+ 		new_vinfo.v_baseaddr |= (VM_MIN_KERNEL_ADDRESS & ~LOW_4GB_MASK);
+ #endif
+ 
+ 		/* Update the vinfo structure atomically with respect to the vc_progress task if running */
+@@ -3025,6 +3042,11 @@
+ 	}
+ 
+ 	graphics_now = gc_graphics_boot && !gc_desire_text;
++#if CONFIG_RPI
++	if (pie_console_copy_owner != NULL && pie_console_copy_owner->graphics) {
++		graphics_now = FALSE;
++	}
++#endif
+ 	switch (op) {
+ 	case kPEGraphicsMode:
+ 		gc_graphics_boot = TRUE;
+@@ -3057,180 +3079,183 @@
+ 			vc_progress_white = FALSE;
+ 		}
+ 
+ #if !defined(XNU_TARGET_OS_BRIDGE)
+ 		vc_progress_set( graphics_now, delay );
+ #endif /* !defined(XNU_TARGET_OS_BRIDGE) */
+ 		gc_enable( !graphics_now );
+ 		gc_acquired = TRUE;
+ 		gc_desire_text = FALSE;
+ 		break;
+ 
+ 	case kPEDisableScreen:
+ 		if (gc_acquired) {
+ 			gc_pause( TRUE, graphics_now );
+ 		}
+ 		break;
+ 
+ 	case kPEEnableScreen:
+ 		if (gc_acquired) {
+ 			gc_pause( FALSE, graphics_now );
+ 		}
+ 		break;
+ 
+ 	case kPETextScreen:
+ #if !CONFIG_RPI
+ 		if (console_is_serial()) {
+ 			break;
+ 		}
+ #endif
+ 
+ 		if (gc_acquired == FALSE) {
+ 			gc_desire_text = TRUE;
+ 			break;
+ 		}
+ 		if (gc_graphics_boot == FALSE) {
+ 			break;
+ 		}
+ 
+ 		vc_progress_set( FALSE, 0 );
+ #if defined(XNU_TARGET_OS_OSX)
+ 		vc_enable_progressmeter( FALSE );
+ #endif
+ 		gc_enable( TRUE );
+ 		break;
+ 
+ 	case kPEReleaseScreen:
+ 		gc_acquired = FALSE;
+ 		gc_desire_text = FALSE;
+ 		gc_enable( FALSE );
+ 		if (gc_graphics_boot == FALSE) {
+ 			break;
+ 		}
+ 
+ 		vc_progress_set( FALSE, 0 );
+ 		vc_acquire_delay = kProgressReacquireDelay;
+ 		vc_progress_white      = TRUE;
+ #if defined(XNU_TARGET_OS_OSX)
+ 		vc_enable_progressmeter(FALSE);
+ 		vc_progress_withmeter &= ~1;
+ #endif
+ 		vc_clut8 = NULL;
+ 		break;
+ 
+ 
+ #if defined(__x86_64__)
+ 	case kPERefreshBootGraphics:
+ 	{
+ 		boolean_t save;
+ 
+ 		if (kBootArgsFlagBlack & ((boot_args *) PE_state.bootArgs)->flags) {
+ 			break;
+ 		}
+ 
+ 		save = vc_progress_white;
+ 		vc_progress_white = (0 != (kBootArgsFlagBlackBg & ((boot_args *) PE_state.bootArgs)->flags));
+ 
+ 		internal_enable_progressmeter(kProgressMeterKernel);
+ 
+ 		simple_lock(&vc_progress_lock, LCK_GRP_NULL);
+ 
+ 		vc_progressmeter_drawn = 0;
+ 		internal_set_progressmeter(vc_progressmeter_range(vc_progressmeter_count >> 13));
+ 
+ 		simple_unlock(&vc_progress_lock);
+ 
+ 		internal_enable_progressmeter(kProgressMeterOff);
+ 		vc_progress_white = save;
+ 	}
+ #endif
+ 	}
++#if CONFIG_RPI
++	pie_console_copy_storage_end(copy_locked);
++#endif
+ }
+ 
+ void vcattach(void); /* XXX gcc 4 warning cleanup */
+ 
+ void
+ vcattach(void)
+ {
+ 	vm_initialized = TRUE;
+ 
+ #if defined(CONFIG_VC_PROGRESS_METER_SUPPORT)
+ 	const boot_args * bootargs  = (typeof(bootargs))PE_state.bootArgs;
+ 
+ 	PE_parse_boot_argn("meter", &vc_progress_withmeter, sizeof(vc_progress_withmeter));
+ 
+ #if defined(__x86_64__)
+ 	vc_progress_white = (0 != ((kBootArgsFlagBlackBg | kBootArgsFlagLoginUI)
+ 	    & bootargs->flags));
+ 	if (kBootArgsFlagInstallUI & bootargs->flags) {
+ 		vc_progress_meter_start = (bootargs->bootProgressMeterStart * kProgressMeterMax) / 65535;
+ 		vc_progress_meter_end   = (bootargs->bootProgressMeterEnd   * kProgressMeterMax) / 65535;
+ 	} else {
+ 		vc_progress_meter_start = 0;
+ 		vc_progress_meter_end   = kProgressMeterEnd;
+ 	}
+ #else
+ 	vc_progress_meter_start = 0;
+ 	vc_progress_meter_end   = kProgressMeterEnd;
+ #endif /* defined(__x86_64__ */
+ #endif /* defined(CONFIG_VC_PROGRESS_METER_SUPPORT) */
+ 	simple_lock_init(&vc_progress_lock, 0);
+ 
+ 	if (gc_graphics_boot == FALSE) {
+ 		long index;
+ 
+ 		if (gc_acquired) {
+ 			initialize_screen(NULL, kPEReleaseScreen);
+ 		}
+ 
+ 		initialize_screen(NULL, kPEAcquireScreen);
+ 
+ 		for (index = 0; index < msgbufp->msg_bufx; index++) {
+ 			if (msgbufp->msg_bufc[index] == '\0') {
+ 				continue;
+ 			}
+ 
+ 			vcputc( msgbufp->msg_bufc[index] );
+ 
+ 			if (msgbufp->msg_bufc[index] == '\n') {
+ 				vcputc( '\r' );
+ 			}
+ 		}
+ 	}
+ }
+ 
+ #if defined(XNU_TARGET_OS_OSX)
+ 
+ // redraw progress meter between pixels start, end, position at pos,
+ // options (including rotation) passed in flags
+ static void
+ vc_draw_progress_meter(unsigned int flags, int start, int end, int pos)
+ {
+ 	const unsigned char *data;
+ 	int i, width, bx, srcRow, backRow;
+ 	int rectX, rectY, rectW, rectH;
+ 	int endCapPos, endCapStart;
+ 	int barWidth  = kProgressBarWidth * vc_uiscale;
+ 	int barHeight = kProgressBarHeight * vc_uiscale;
+ 	int capWidth  = kProgressBarCapWidth * vc_uiscale;
+ 	// 1 rounded fill, 0 square end
+ 	int style = (0 == (2 & vc_progress_withmeter));
+ 	// 1 white, 0 greyed out
+ 	int onoff;
+ 
+ 	for (i = start; i < end; i += width) {
+ 		onoff       = (i < pos);
+ 		endCapPos   = ((style && onoff) ? pos : barWidth);
+ 		endCapStart = endCapPos - capWidth;
+ 		if (flags & kDataBack) { // restore back bits
+ 			width   = end;// loop done after this iteration
+ 			data    = NULL;
+ 			srcRow  = 0;
+ 		} else if (i < capWidth) { // drawing the left cap
+ 			width   = (end < capWidth) ? (end - i) : (capWidth - i);
+ 			data    = progressmeter_leftcap[vc_uiscale >= 2][onoff];
+ 			data    += i;
+ 			srcRow  = capWidth;
+ 		} else if (i < endCapStart) { // drawing the middle
+ 			width   = (end < endCapStart) ? (end - i) : (endCapStart - i);
+ 			data    = progressmeter_middle[vc_uiscale >= 2][onoff];
+ 			srcRow  = 1;
+@@ -3312,462 +3337,487 @@
+ 				vc_draw_progress_meter(kDataAlpha | kSave | flags, 0, (kProgressBarWidth * vc_uiscale), 0);
+ 				new_buffer = NULL;
+ 				vc_progressmeter_drawn = 0;
+ 			}
+ 			vc_progressmeter_enable = new_value;
+ 		} else if (vc_progressmeter_backbuffer) {
+ 			if (kProgressMeterUser == vc_progressmeter_enable) {
+ 				vc_draw_progress_meter(kDataBack | flags, 0, (kProgressBarWidth * vc_uiscale), vc_progressmeter_drawn);
+ 			} else {
+ 				stashBackbuffer = TRUE;
+ 			}
+ 			new_buffer = vc_progressmeter_backbuffer;
+ 			vc_progressmeter_backbuffer = NULL;
+ 			vc_progressmeter_enable = FALSE;
+ 		}
+ 	}
+ 
+ 	simple_unlock(&vc_progress_lock);
+ 
+ 	if (new_buffer) {
+ 		if (stashBackbuffer) {
+ 			IORecordProgressBackbuffer(new_buffer,
+ 			    (kProgressBarWidth * vc_uiscale)
+ 			    * (kProgressBarHeight * vc_uiscale)
+ 			    * sizeof(int),
+ 			    vc_progress_white);
+ 		}
+ 		kfree_data(new_buffer, (kProgressBarWidth * vc_uiscale) *
+ 		    (kProgressBarHeight * vc_uiscale) * sizeof(int));
+ 	}
+ }
+ 
+ static void
+ internal_set_progressmeter(int new_value)
+ {
+ 	int x1, x3;
+ 	int capRedraw;
+ 	// 1 rounded fill, 0 square end
+ 	int style = (0 == (2 & vc_progress_withmeter));
+ 	int flags = kDataAlpha | vinfo.v_rotate;
+ 
+ 	if ((new_value < 0) || (new_value > kProgressMeterMax)) {
+ 		return;
+ 	}
+ 
+ 	if (vc_progressmeter_enable) {
+ 		vc_progressmeter_value = new_value;
+ 
+ 		capRedraw = (style ? (kProgressBarCapWidth * vc_uiscale) : 0);
+ 		x3 = (((kProgressBarWidth * vc_uiscale) - 2 * capRedraw) * vc_progressmeter_value) / kProgressMeterMax;
+ 		x3 += (2 * capRedraw);
+ 
+ 		if (x3 > vc_progressmeter_drawn) {
+ 			x1 = capRedraw;
+ 			if (x1 > vc_progressmeter_drawn) {
+ 				x1 = vc_progressmeter_drawn;
+ 			}
+ 			vc_draw_progress_meter(flags, vc_progressmeter_drawn - x1, x3, x3);
+ 		} else {
+ 			vc_draw_progress_meter(flags, x3 - capRedraw, vc_progressmeter_drawn, x3);
+ 		}
+ 		vc_progressmeter_drawn = x3;
+ 	}
+ }
+ 
+ void
+ vc_enable_progressmeter(int new_value)
+ {
+ 	internal_enable_progressmeter(new_value ? kProgressMeterUser : kProgressMeterOff);
+ }
+ 
+ void
+ vc_set_progressmeter(int new_value)
+ {
+ 	simple_lock(&vc_progress_lock, LCK_GRP_NULL);
+ 
+ 	if (vc_progressmeter_enable) {
+ 		if (kProgressMeterKernel != vc_progressmeter_enable) {
+ 			internal_set_progressmeter(new_value);
+ 		}
+ 	} else {
+ 		vc_progressmeter_value = new_value;
+ 	}
+ 
+ 	simple_unlock(&vc_progress_lock);
+ }
+ 
+ #endif /* defined(XNU_TARGET_OS_OSX) */
+ 
+ #if CONFIG_RPI
+-#include <sys/errno.h>
+-#include "../../iokit/pie/console.h"
+-
+ extern vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, unsigned int flags);
+ extern void ml_io_unmap(vm_offset_t addr, vm_size_t sz);
+ 
+ static void
+ gc_null_paint_char(__unused unsigned int xx, __unused unsigned int yy, __unused unsigned char ch,
+     __unused int attrs, __unused unsigned char ch_previous, __unused int attrs_previous)
+ {
+ }
+ 
+ static void
+ gc_null_clear_screen(__unused unsigned int xx, __unused unsigned int yy, __unused unsigned int top,
+     __unused unsigned int bottom, __unused int which)
+ {
+ }
+ 
+ static void
+ gc_null_scroll(__unused int num, __unused unsigned int top, __unused unsigned int bottom)
+ {
+ }
+ 
+ static void
+ gc_null_cursor(__unused unsigned int xx, __unused unsigned int yy)
+ {
+ }
+ 
+ static struct {
+ 	void (*paint_char)(unsigned int, unsigned int, unsigned char, int, unsigned char, int);
+ 	void (*clear_screen)(unsigned int, unsigned int, unsigned int, unsigned int, int);
+ 	void (*scroll_down)(int, unsigned int, unsigned int);
+ 	void (*scroll_up)(int, unsigned int, unsigned int);
+ 	void (*hide_cursor)(unsigned int, unsigned int);
+ 	void (*show_cursor)(unsigned int, unsigned int);
+ } gc_ops_drawing;
+ 
+ static void
+ gc_ops_mute(void)
+ {
+ 	if (gc_ops.paint_char != gc_null_paint_char) {
+ 		gc_ops_drawing.paint_char   = gc_ops.paint_char;
+ 		gc_ops_drawing.clear_screen = gc_ops.clear_screen;
+ 		gc_ops_drawing.scroll_down  = gc_ops.scroll_down;
+ 		gc_ops_drawing.scroll_up    = gc_ops.scroll_up;
+ 		gc_ops_drawing.hide_cursor  = gc_ops.hide_cursor;
+ 		gc_ops_drawing.show_cursor  = gc_ops.show_cursor;
+ 	}
+ 	gc_ops.paint_char   = gc_null_paint_char;
+ 	gc_ops.clear_screen = gc_null_clear_screen;
+ 	gc_ops.scroll_down  = gc_null_scroll;
+ 	gc_ops.scroll_up    = gc_null_scroll;
+ 	gc_ops.hide_cursor  = gc_null_cursor;
+ 	gc_ops.show_cursor  = gc_null_cursor;
+ }
+ 
+ static void
+ gc_ops_unmute(void)
+ {
+ 	if (gc_ops.paint_char == gc_null_paint_char) {
+ 		gc_ops.paint_char   = gc_ops_drawing.paint_char;
+ 		gc_ops.clear_screen = gc_ops_drawing.clear_screen;
+ 		gc_ops.scroll_down  = gc_ops_drawing.scroll_down;
+ 		gc_ops.scroll_up    = gc_ops_drawing.scroll_up;
+ 		gc_ops.hide_cursor  = gc_ops_drawing.hide_cursor;
+ 		gc_ops.show_cursor  = gc_ops_drawing.show_cursor;
+ 	}
+ }
+ 
+ static void
+ gc_repaint(void)
+ {
+ 	unsigned char code = gc_color_code;
+ 	unsigned int x, y;
+ 	int painted = -1;
+ 
+ 	if (!vinfo.v_depth || gc_ops.paint_char == NULL || gc_ops.paint_char == gc_null_paint_char) {
+ 		return;
+ 	}
+ 	gc_ops.update_color(COLOR_BACKGROUND, FALSE);
+ 	gc_ops.clear_screen(0, 0, 0, vinfo.v_rows, 2);
+ 	for (y = 0; y < gc_buffer_rows && y < vinfo.v_rows; y++) {
+ 		for (x = 0; x < gc_buffer_columns && x < vinfo.v_columns; x++) {
+ 			uint32_t i = y * gc_buffer_columns + x;
+ 			unsigned char c = gc_buffer_colorcodes[i];
+ 			if (c != painted) {
+ 				gc_ops.update_color(COLOR_CODE_GET(c, TRUE), TRUE);
+ 				gc_ops.update_color(COLOR_CODE_GET(c, FALSE), FALSE);
+ 				painted = c;
+ 			}
+ 			gc_ops.paint_char(x, y, gc_buffer_characters[i], gc_buffer_attributes[i], 0, 0);
+ 		}
+ 	}
+ 	gc_ops.update_color(COLOR_CODE_GET(code, TRUE), TRUE);
+ 	gc_ops.update_color(COLOR_CODE_GET(code, FALSE), FALSE);
+ 	gc_color_code = code;
+ 	gc_show_cursor(gc_x, gc_y);
+ }
+ 
+ static uint32_t
+ vc_pixel_convert(uint32_t v, unsigned int from, unsigned int to)
+ {
+ 	uint32_t r, g, b;
+ 
+ 	if (from == to) {
+ 		return v;
+ 	}
+ 	if (from == 16) {
+ 		r = (v >> 11) & 0x1f;
+ 		g = (v >> 5) & 0x3f;
+ 		b = v & 0x1f;
+ 		return ((r << 3 | r >> 2) << 16) | ((g << 2 | g >> 4) << 8) | (b << 3 | b >> 2);
+ 	}
+ 	return ((v >> 8) & 0xf800) | ((v >> 5) & 0x07e0) | ((v >> 3) & 0x001f);
+ }
+ 
+ static void
+ vc_copy_screen(const struct vc_info *from)
+ {
+ 	unsigned int w = MIN(from->v_width, vinfo.v_width);
+ 	unsigned int h = MIN(from->v_height, vinfo.v_height);
+ 
+ 	if (from->v_baseaddr == 0 || (from->v_depth != 16 && from->v_depth != 32)) {
+ 		return;
+ 	}
+ 	for (unsigned int y = 0; y < h; y++) {
+ 		const volatile char *src = (const volatile char *)(from->v_baseaddr + y * from->v_rowbytes);
+ 		volatile char *dst = (volatile char *)(vinfo.v_baseaddr + y * vinfo.v_rowbytes);
+ 		for (unsigned int x = 0; x < w; x++) {
+ 			uint32_t v = from->v_depth == 16 ? ((const volatile uint16_t *)src)[x] :
+ 			    ((const volatile uint32_t *)src)[x];
+ 			v = vc_pixel_convert(v, from->v_depth, vinfo.v_depth);
+ 			if (vinfo.v_depth == 16) {
+ 				((volatile uint16_t *)dst)[x] = (uint16_t)v;
+ 			} else {
+ 				((volatile uint32_t *)dst)[x] = v;
+ 			}
+ 		}
+ 	}
+ }
+ 
+ static vm_offset_t pie_takeover_map;
+ static vm_size_t pie_takeover_map_size;
+ 
+ int
+ pie_console_takeover(const PE_Video *video, bool copy)
+ {
+ 	unsigned int depth, width, height, rowbytes, cols, rows, n;
+ 	vm_offset_t virt, map = 0, oldmap;
+ 	vm_size_t mapsize = 0, oldmapsize;
+ 	uint64_t phys = 0;
+ 	unsigned char *attrs, *chars, *codes, *tabs, *font;
+ 	unsigned int font_char_size, font_size;
++	bool copy_locked;
+ 	struct {
+ 		unsigned char *attrs, *chars, *codes, *tabs;
+ 		uint32_t cols, size;
+ 		unsigned char *font;
+ 		uint32_t font_size;
+ 	} old;
+ 
+ 	if (video == NULL || !gc_initialized || !vm_initialized) {
+ 		return EINVAL;
+ 	}
++	if (panic_active()) {
++		return EBUSY;
++	}
+ 	depth = (unsigned int)video->v_depth;
+ 	width = (unsigned int)video->v_width;
+ 	height = (unsigned int)video->v_height;
+ 	rowbytes = (unsigned int)video->v_rowBytes;
+ 	if ((depth != 16 && depth != 32) || width < ISO_CHAR_WIDTH || height < ISO_CHAR_HEIGHT ||
+ 	    rowbytes < width * (depth / 8) || video->v_baseAddr == 0) {
+ 		return EINVAL;
+ 	}
+ 
++	if (!pie_console_copy_storage_begin(true, &copy_locked)) {
++		return EBUSY;
++	}
+ 	if (video->v_baseAddr & 1) {
+ 		phys = video->v_baseAddr & ~3UL;
+ 		mapsize = video->v_length != 0 ? video->v_length : (vm_size_t)height * rowbytes;
+ 		mapsize += video->v_offset;
+ 		virt = ml_io_map_unmappable((vm_offset_t)phys, mapsize, VM_WIMG_WCOMB);
+ 		map = trunc_page(virt);
+ 		mapsize = round_page(mapsize + (phys & PAGE_MASK));
+ 	} else {
+ 		virt = video->v_baseAddr;
+ 	}
+ 
+ 	cols = width / ISO_CHAR_WIDTH;
+ 	rows = height / ISO_CHAR_HEIGHT;
+ 	n = cols * rows;
+ 	attrs = kalloc_data(n, Z_WAITOK);
+ 	chars = kalloc_data(n, Z_WAITOK);
+ 	codes = kalloc_data(n, Z_WAITOK);
+ 	tabs = kalloc_data(cols, Z_WAITOK);
+ 	font_char_size = ISO_CHAR_HEIGHT * ((depth / 8) * ISO_CHAR_WIDTH);
+ 	font_size = (ISO_CHAR_MAX - ISO_CHAR_MIN + 1) * font_char_size;
+ 	font = kalloc_data(font_size, Z_WAITOK);
+ 	if (attrs == NULL || chars == NULL || codes == NULL || tabs == NULL || font == NULL) {
+ 		kfree_data(attrs, n);
+ 		kfree_data(chars, n);
+ 		kfree_data(codes, n);
+ 		kfree_data(tabs, cols);
+ 		kfree_data(font, font_size);
+ 		if (map != 0) {
+ 			ml_io_unmap(map, mapsize);
+ 		}
++		pie_console_copy_storage_end(copy_locked);
+ 		return ENOMEM;
+ 	}
+ 	for (unsigned int c = ISO_CHAR_MIN; c <= ISO_CHAR_MAX; c++) {
+ 		vc_render_char((unsigned char)c, font + c * font_char_size, (short)depth);
+ 	}
+ 	memset(attrs, ATTR_NONE, n);
+ 	memset(chars, ' ', n);
+ 	memset(codes, COLOR_CODE_SET(0, COLOR_FOREGROUND, TRUE), n);
+ 	memset(tabs, 0, cols);
+ 
+ 	VCPUTC_LOCK_LOCK();
+ 	struct vc_info from = vinfo;
+ 
+ 	simple_lock(&vc_progress_lock, LCK_GRP_NULL);
+ 	vinfo.v_width = width;
+ 	vinfo.v_height = height;
+ 	vinfo.v_depth = depth;
+ 	vinfo.v_rowbytes = rowbytes;
+ 	vinfo.v_baseaddr = virt + video->v_offset;
+ 	vinfo.v_physaddr = phys;
+ 	vinfo.v_type = 0;
+ 	vc_initialize(&vinfo);
+ 	vc_rgb565 = (depth == 16);
+ 	simple_unlock(&vc_progress_lock);
+ 
+ 	old.font = vc_rendered_font;
+ 	old.font_size = vc_rendered_font_size;
+ 	vc_rendered_font = font;
+ 	vc_rendered_font_size = font_size;
+ 	vc_rendered_char_size = (int)font_char_size;
+ 	vc_rendered_font_depth = (short)depth;
+ 
+ 	old.attrs = gc_buffer_attributes;
+ 	old.chars = gc_buffer_characters;
+ 	old.codes = gc_buffer_colorcodes;
+ 	old.tabs = gc_buffer_tab_stops;
+ 	old.cols = gc_buffer_columns;
+ 	old.size = gc_buffer_size;
+ 	if (gc_buffer_size != 0) {
+ 		if (copy) {
+ 			unsigned int shift = gc_y >= rows ? gc_y - rows + 1 : 0;
+ 			unsigned int ncols = MIN(cols, gc_buffer_columns);
+ 			for (unsigned int r = 0; r < rows && r + shift < gc_buffer_rows; r++) {
+ 				uint32_t src = (r + shift) * gc_buffer_columns, dst = r * cols;
+ 				memcpy(attrs + dst, gc_buffer_attributes + src, ncols);
+ 				memcpy(chars + dst, gc_buffer_characters + src, ncols);
+ 				memcpy(codes + dst, gc_buffer_colorcodes + src, ncols);
+ 			}
+ 			gc_y -= shift;
+ 			gc_savey = gc_savey >= shift ? gc_savey - shift : 0;
+ 		} else {
+ 			gc_x = gc_y = 0;
+ 		}
+ 		gc_buffer_attributes = attrs;
+ 		gc_buffer_characters = chars;
+ 		gc_buffer_colorcodes = codes;
+ 		gc_buffer_tab_stops = tabs;
+ 		gc_buffer_columns = cols;
+ 		gc_buffer_rows = rows;
+ 		gc_buffer_size = n;
+ 		gc_reset_tabs();
+ 	} else {
+ 		old.attrs = attrs;
+ 		old.chars = chars;
+ 		old.codes = codes;
+ 		old.tabs = tabs;
+ 		old.cols = cols;
+ 		old.size = n;
+ 		if (!copy) {
+ 			gc_x = gc_y = 0;
+ 		}
+ 	}
+ 	gc_x = MIN(gc_x, cols - 1);
+ 	gc_y = MIN(gc_y, rows - 1);
+ 	gc_savex = MIN(gc_savex, cols - 1);
+ 	gc_savey = MIN(gc_savey, rows - 1);
+ 	gc_scrreg_top = 0;
+ 	gc_scrreg_bottom = rows;
+ 	gc_ops.update_color(COLOR_CODE_GET(gc_color_code, TRUE), TRUE);
+ 	gc_ops.update_color(COLOR_CODE_GET(gc_color_code, FALSE), FALSE);
+ 
+ 	if (!pie_graphics) {
+ 		if (gc_buffer_size != 0) {
+ 			gc_repaint();
+ 		} else if (copy) {
+ 			vc_copy_screen(&from);
+ 		} else if (gc_ops.clear_screen != NULL) {
+ 			gc_ops.update_color(COLOR_BACKGROUND, FALSE);
+ 			gc_ops.clear_screen(0, 0, 0, vinfo.v_rows, 2);
+ 			gc_ops.update_color(COLOR_CODE_GET(gc_color_code, FALSE), FALSE);
+ 		}
+ 	}
+ 
+ 	oldmap = pie_takeover_map;
+ 	oldmapsize = pie_takeover_map_size;
+ 	pie_takeover_map = map;
+ 	pie_takeover_map_size = mapsize;
+ 	VCPUTC_LOCK_UNLOCK();
+ 
+ 	kfree_data(old.attrs, old.size);
+ 	kfree_data(old.chars, old.size);
+ 	kfree_data(old.codes, old.size);
+ 	kfree_data(old.tabs, old.cols);
+ 	kfree_data(old.font, old.font_size);
+ 	if (oldmap != 0) {
+ 		ml_io_unmap(oldmap, oldmapsize);
+ 	}
++	pie_console_copy_storage_end(copy_locked);
+ 	return 0;
+ }
+ 
+-void
+-pie_console_set_graphics(bool graphics)
++static void
++pie_console_set_graphics_locked(bool graphics)
+ {
+ 	if (!gc_initialized) {
+ 		pie_graphics = graphics;
+ 		return;
+ 	}
+ 	VCPUTC_LOCK_LOCK();
+ 	if (graphics != pie_graphics) {
+ 		pie_graphics = graphics;
+ 		if (graphics) {
+ 			gc_ops_mute();
+ 		} else {
+ 			gc_ops_unmute();
+ 			if (gc_enabled && gc_buffer_size != 0) {
+ 				gc_repaint();
+ 			}
+ 		}
+ 	}
+ 	VCPUTC_LOCK_UNLOCK();
+ }
+ 
++void
++pie_console_set_graphics(bool graphics)
++{
++	if (!vm_initialized) {
++		pie_console_set_graphics_locked(graphics);
++		return;
++	}
++	if (panic_active()) {
++		return;
++	}
++	lck_mtx_lock(&pie_console_copy_mtx);
++	if (pie_console_copy_owner == NULL) {
++		pie_console_set_graphics_locked(graphics);
++	}
++	lck_mtx_unlock(&pie_console_copy_mtx);
++}
++
++#include "pie_console_copy.inc"
++
+ bool
+ pie_console_graphics(void)
+ {
+ 	return pie_graphics;
+ }
+ 
+ static pie_panic_display_fn_t pie_panic_display;
+ 
+ void
+ pie_panic_display_register(pie_panic_display_fn_t fn)
+ {
+ 	os_atomic_store(&pie_panic_display, fn, release);
+ }
+ 
+ void pie_console_panic(void);
+ void
+ pie_console_panic(void)
+ {
+ 	static bool entered;
+ 	pie_panic_display_fn_t fn;
+ 
+ 	if (entered) {
+ 		return;
+ 	}
+ 	entered = true;
+ 	fn = os_atomic_load(&pie_panic_display, acquire);
+ 	if (fn != NULL) {
+ 		fn();
+ 	}
+ 	if (pie_graphics) {
+ 		pie_graphics = false;
+ 		gc_ops_unmute();
+ 		if (gc_buffer_size != 0) {
+ 			gc_repaint();
+ 		}
+ 	}
+ }
+ #endif

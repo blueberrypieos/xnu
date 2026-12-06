@@ -1,0 +1,24 @@
+Description: Publish boot display handoff for graphics modules
+Author: The Blueberry Pie OS Authors
+Forwarded: not-needed
+Last-Update: 2026-12-06
+
+--- a/xnu/iokit/conf/files.arm64
++++ b/xnu/iokit/conf/files.arm64
+@@ -4,6 +4,7 @@
+ # Modified 2026-11-20: SDIO on the Raspberry Pi 4 and 5 (APSL 2.0 section 2.2(b)).
+ # Modified 2026-11-24: SDIO on the RG353V internal wireless slot (APSL 2.0 section 2.2(b)).
+ # Modified 2026-11-29: RK3566 thermal observations (APSL 2.0 section 2.2(b)).
++# Modified 2026-12-06: Publish checked boot display descriptions (APSL 2.0 section 2.2(b)).
+ # Portions Copyright (c) Apple Inc. All rights reserved.
+ #
+ # This file contains Original Code and/or Modifications of Original Code
+@@ -44,6 +45,8 @@
+ iokit/Drivers/rockchip/RKSoC.cpp				optional config_rpi
+ iokit/Drivers/rockchip/RKI2C.cpp				optional config_rpi
+ iokit/Drivers/rockchip/RK817.cpp				optional config_rpi
++iokit/Drivers/rockchip/RKBootDisplayObserver.cpp			optional config_rpi
++iokit/Drivers/rpi/BootDisplay.cpp					optional config_rpi
+ iokit/Drivers/rockchip/RKTSADC.cpp				optional config_rpi
+ iokit/Drivers/rockchip/RKUSB2PHY.cpp				optional config_rpi
+ iokit/Drivers/rockchip/RKEHCI.cpp				optional config_rpi

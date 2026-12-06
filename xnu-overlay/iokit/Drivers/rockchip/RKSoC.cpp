@@ -16,18 +16,18 @@
 #include "RKSoC.h"
 
 /*
- * The first register range of a device tree node, uncached. The device
- * memory array belongs to the node's property, and is used through a
- * reference from copyProperty. Without that property the node's first
- * reg entry is resolved here, through its parent, and nothing is written
- * to the node: only its nub's resources set the property.
+ * Map register range index without changing the node. The memory property
+ * is retained during lookup. Without it, resolve that reg tuple through
+ * the parent. The returned map owns the requested range, without padding.
  */
 IOMemoryMap *
-RKMapNode(IORegistryEntry *node)
+RKMapNodeRange(IORegistryEntry *node, unsigned index)
 {
+	if (node == NULL) return NULL;
 	OSObject *prop = node->copyProperty(gIODeviceMemoryKey);
 	OSArray *mem = OSDynamicCast(OSArray, prop);
-	IOMemoryDescriptor *range = mem != NULL ? OSDynamicCast(IOMemoryDescriptor, mem->getObject(0)) : NULL;
+	IOMemoryDescriptor *range = mem != NULL && index < mem->getCount() ?
+	    OSDynamicCast(IOMemoryDescriptor, mem->getObject(index)) : NULL;
 	IOMemoryMap *map = range != NULL ? range->map(kIOMapInhibitCache) : NULL;
 	if (prop == NULL) {
 		IORegistryEntry *parent = node->copyParentEntry(gIODTPlane);
@@ -36,11 +36,12 @@ RKMapNode(IORegistryEntry *node)
 		UInt32 sizeCells = 0, addressCells = 0;
 		IOPhysicalAddress phys = 0;
 		IOPhysicalLength len = 0;
-		if (parent != NULL) {
-			IODTGetCellCounts(parent, &sizeCells, &addressCells);
-		}
-		if (parent != NULL && reg != NULL && sizeCells != 0 && reg->getLength() >= 4 * (sizeCells + addressCells) &&
-		    IODTResolveAddressCell(parent, (UInt32 *)(uintptr_t)reg->getBytesNoCopy(), &phys, &len)) {
+		if (parent != NULL) IODTGetCellCounts(parent, &sizeCells, &addressCells);
+		uint64_t tupleBytes = ((uint64_t)sizeCells + addressCells) * 4;
+		if (parent != NULL && reg != NULL && sizeCells != 0 && addressCells != 0 &&
+		    tupleBytes <= reg->getLength() && index < reg->getLength() / tupleBytes &&
+		    IODTResolveAddressCell(parent, (UInt32 *)(uintptr_t)
+		    ((const uint8_t *)reg->getBytesNoCopy() + index * tupleBytes), &phys, &len)) {
 			IODeviceMemory *one = IODeviceMemory::withRange(phys, len);
 			map = one != NULL ? one->map(kIOMapInhibitCache) : NULL;
 			OSSafeReleaseNULL(one);
@@ -50,6 +51,13 @@ RKMapNode(IORegistryEntry *node)
 	}
 	OSSafeReleaseNULL(prop);
 	return map;
+}
+
+/* Map the first register range, uncached. The caller releases the map. */
+IOMemoryMap *
+RKMapNode(IORegistryEntry *node)
+{
+	return RKMapNodeRange(node, 0);
 }
 
 /*
@@ -356,6 +364,8 @@ pie_rk_read(unsigned unit, uint32_t offset, uint32_t *value)
 IOReturn
 pie_rk_update(unsigned unit, uint32_t offset, uint32_t mask, uint32_t value)
 {
+	if (mask <= 0xffff && unit == PIE_RK_CRU && ((offset == 0x118 && mask) ||
+	    (offset == 0x308 && (mask & 0x83d)))) return kIOReturnNotPermitted;
 	IOMemoryMap *map = NULL;
 	IOReturn ret = mask <= 0xffff ? RKUnitCheck(unit, offset, &map) : kIOReturnBadArgument;
 	if (ret == kIOReturnSuccess && mask != 0) {

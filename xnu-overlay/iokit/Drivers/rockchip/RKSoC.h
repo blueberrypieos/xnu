@@ -44,6 +44,7 @@ public:
 
 RKRegulators *RKFindRegulators(IORegistryEntry *node, uint32_t ms);
 IOMemoryMap *RKMapNode(IORegistryEntry *node);
+IOMemoryMap *RKMapNodeRange(IORegistryEntry *node, unsigned index);
 IOMemoryMap *RKMapCompatible(const char *compat);
 IOMemoryMap *RKMapPHandle(uint32_t phandle);
 IORegistryEntry *RKFindPHandle(IORegistryEntry *root, uint32_t phandle);
