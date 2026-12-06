@@ -86,6 +86,7 @@ enum {
 	CMD_CRC_CHECK       = 1U << 3,
 	CMD_INDEX_CHECK     = 1U << 4,
 	CMD_DATA            = 1U << 5,
+	CMD_ABORT           = 3U << 6,
 };
 
 enum {

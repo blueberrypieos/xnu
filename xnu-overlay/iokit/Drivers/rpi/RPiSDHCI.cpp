@@ -12,6 +12,7 @@
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOWorkLoop.h>
 #include <libkern/OSByteOrder.h>
+#include <mach/mach_time.h>
 #include <sys/errno.h>
 #include <sys/sysctl.h>
 
@@ -28,6 +29,12 @@
 #define ADMA_CHUNK      32768
 #define BASE_CLOCK_HZ   100000000
 #define POLL_USEC       50
+#define PROGRAMMING_MS  10000
+#define TRANSFER_TRIES  3
+/* R1 card status: out of range, address, block length, write protect, ECC, controller, general error. */
+#define CARD_ERRORS     0xE4380000U
+/* The same after a multi-block transfer, less out of range, which a transfer to the card's end sets. */
+#define STOP_ERRORS     0x64380000U
 
 class RPiSDHCI;
 static RPiSDHCI *gSDHCI;
@@ -50,6 +57,7 @@ class RPiSDHCI : public PIESDCard
 	uint32_t caps;
 	uint32_t baseClock;
 	bool slowWrites;
+	uint32_t cardErrors;
 
 	uint32_t rd(uint32_t off) { return regs[off / 4]; }
 	void
@@ -68,6 +76,9 @@ class RPiSDHCI : public PIESDCard
 	IOReturn command(uint32_t index, uint32_t arg, uint32_t flags, uint32_t xfer, uint32_t resp[4]);
 	IOReturn transferPIO(uint32_t index, uint32_t arg, uint32_t count, bool write);
 	IOReturn transferDMA(uint32_t index, uint32_t arg, uint32_t count, bool write);
+	uint32_t cardState(void);
+	uint32_t pollProgramming(void);
+	bool recover(void);
 	bool dmaSameAs(const uint8_t *reference, const char *what);
 	void setUpDMA(IOService *provider, const uint8_t *reference, uint32_t mode);
 	void setUpInterrupt(IOService *provider);
@@ -218,7 +229,7 @@ IOReturn
 RPiSDHCI::command(uint32_t index, uint32_t arg, uint32_t flags, uint32_t xfer, uint32_t resp[4])
 {
 	uint32_t inhibit = PRESENT_CMD_INHIBIT;
-	if ((flags & CMD_DATA) || (flags & 3) == CMD_RESP_48_BUSY) {
+	if (((flags & CMD_DATA) || (flags & 3) == CMD_RESP_48_BUSY) && (flags & CMD_ABORT) != CMD_ABORT) {
 		inhibit |= PRESENT_DAT_INHIBIT;
 	}
 	if (!waitFor(SDHCI_PRESENT_STATE, inhibit, 0, 100000)) {
@@ -232,6 +243,9 @@ RPiSDHCI::command(uint32_t index, uint32_t arg, uint32_t flags, uint32_t xfer, u
 	uint32_t st = waitStatus(INT_CMD_DONE, 1000000);
 	if (!(st & INT_CMD_DONE) || (st & INT_ERROR)) {
 		failed(st, RESET_CMD | RESET_DATA);
+		if (st & INT_ADMA_ERROR) {
+			return kIOReturnDMAError;
+		}
 		return (st == 0 || (st & (1U << 16))) ? kIOReturnTimeout : kIOReturnIOError;
 	}
 	wr(SDHCI_INT_STATUS, INT_CMD_DONE);
@@ -266,18 +280,114 @@ RPiSDHCI::sdCommand(uint32_t index, uint32_t arg, SDResponse type, uint32_t resp
 	return ret;
 }
 
+/*
+ * The card's state from CMD13: 4 transfer, 5 data, 6 receive, 7
+ * programming; ~0 if no answer. Error bits in its status are added to
+ * cardErrors.
+ */
+uint32_t
+RPiSDHCI::cardState(void)
+{
+	uint32_t resp[4];
+	if (command(13, sdRCA << 16, R1, 0, resp) != kIOReturnSuccess) {
+		return ~0U;
+	}
+	cardErrors |= resp[0] & CARD_ERRORS;
+	return (resp[0] >> 9) & 0xF;
+}
+
+/*
+ * The card's state from CMD13, polled while the card is in its
+ * programming state, for up to PROGRAMMING_MS.
+ */
+uint32_t
+RPiSDHCI::pollProgramming(void)
+{
+	uint64_t deadline;
+	clock_interval_to_deadline(PROGRAMMING_MS, kMillisecondScale, &deadline);
+	for (unsigned n = 0;; n++) {
+		uint32_t state = cardState();
+		if (state != 7 || mach_absolute_time() >= deadline) {
+			return state;
+		}
+		if (n < 20) {
+			IODelay(100);
+		} else {
+			IOSleep(1);
+		}
+	}
+}
+
+/*
+ * After a failed transfer: the command and data lines reset, the card left
+ * to finish programming, and stopped with CMD12 unless it is then in its
+ * transfer state, until CMD13 finds it in its transfer state. False if it
+ * does not get there in two tries.
+ */
+bool
+RPiSDHCI::recover(void)
+{
+	for (int tries = 0; tries < 2; tries++) {
+		resetLines(RESET_CMD | RESET_DATA);
+		wr(SDHCI_INT_STATUS, 0xFFFFFFFFU);
+		uint32_t state = cardState();
+		if (state == 7) {
+			state = pollProgramming();
+		}
+		if (state != 4 && state != 7) {
+			command(12, 0, R1B | CMD_ABORT, 0, NULL);
+			state = pollProgramming();
+		}
+		if (state == 4) {
+			return true;
+		}
+		IOLog("RPiSDHCI: recovery: card state %d\n", (int)state);
+	}
+	return false;
+}
+
+/*
+ * A transfer, then for a write the wait while the card programs it. A
+ * write fails too if the card's status, from CMD13 or its Auto CMD12,
+ * reports an error. A failed transfer is recovered and tried again, up to
+ * TRANSFER_TRIES times, until the system halts or restarts. An ADMA error
+ * leaves DMA out from then on.
+ */
 IOReturn
 RPiSDHCI::sdTransfer(uint32_t index, uint32_t arg, uint32_t count, bool write)
 {
-	if (dma != DMA_NONE) {
-		IOReturn ret = transferDMA(index, arg, count, write);
-		if (ret != kIOReturnIOError) {
+	uint64_t block = sdHighCapacity ? arg : arg / kSDBlockSize;
+	IOReturn ret = kIOReturnIOError;
+	for (int tries = 1; tries <= TRANSFER_TRIES; tries++) {
+		cardErrors = 0;
+		ret = dma != DMA_NONE ? transferDMA(index, arg, count, write) : transferPIO(index, arg, count, write);
+		if (ret == kIOReturnSuccess && write && pollProgramming() != 4) {
+			ret = kIOReturnTimeout;
+		}
+		if (count > 1) {
+			cardErrors &= STOP_ERRORS;
+		}
+		if (ret == kIOReturnSuccess && write && cardErrors != 0) {
+			IOLog("RPiSDHCI: card status 0x%08x after a write\n", cardErrors);
+			ret = kIOReturnIOError;
+		}
+		if (ret == kIOReturnSuccess) {
+			if (tries > 1) {
+				IOLog("RPiSDHCI: blocks %llu-%llu done at try %d\n", block, block + count - 1, tries);
+			}
 			return ret;
 		}
-		IOLog("RPiSDHCI: DMA failed; programmed I/O from now on\n");
-		dma = DMA_NONE;
+		IOLog("RPiSDHCI: %s of blocks %llu-%llu: 0x%x at try %d\n", write ? "write" : "read", block,
+		    block + count - 1, ret, tries);
+		if (ret == kIOReturnDMAError) {
+			IOLog("RPiSDHCI: DMA failed; programmed I/O from now on\n");
+			dma = DMA_NONE;
+		}
+		if (sdStopping() || !recover() || sdStopping()) {
+			break;
+		}
 	}
-	return transferPIO(index, arg, count, write);
+	return ret;
 }
 
 IOReturn
@@ -309,11 +419,11 @@ RPiSDHCI::transferDMA(uint32_t index, uint32_t arg, uint32_t count, bool write)
 	uint32_t resp[4];
 	IOReturn ret = command(index, arg, R1 | CMD_DATA, xfer, resp);
 	if (ret != kIOReturnSuccess) {
-		return ret == kIOReturnTimeout ? kIOReturnIOError : ret;
+		return ret;
 	}
 	uint32_t st;
 	for (;;) {
-		st = waitStatus(INT_XFER_DONE | INT_DMA, 2000000);
+		st = waitStatus(INT_XFER_DONE | INT_DMA, write ? PROGRAMMING_MS * 1000 : 2000000);
 		if ((st & INT_DMA) && !(st & (INT_XFER_DONE | INT_ERROR))) {
 			wr(SDHCI_INT_STATUS, INT_DMA);
 			wr(SDHCI_SDMA_ADDRESS, rd(SDHCI_SDMA_ADDRESS));
@@ -325,9 +435,12 @@ RPiSDHCI::transferDMA(uint32_t index, uint32_t arg, uint32_t count, bool write)
 		failed(st, RESET_CMD | RESET_DATA);
 		IOLog("RPiSDHCI: DMA %s of blocks %llu-%llu failed (status 0x%08x%s)\n", write ? "write" : "read",
 		    block, block + count - 1, st, (st & INT_ADMA_ERROR) ? ", ADMA error" : "");
-		return kIOReturnIOError;
+		return (st & INT_ADMA_ERROR) ? kIOReturnDMAError : kIOReturnIOError;
 	}
 	wr(SDHCI_INT_STATUS, INT_XFER_DONE | INT_DMA);
+	if (write && count > 1) {
+		cardErrors |= rd(SDHCI_RESPONSE + 12) & STOP_ERRORS;
+	}
 	if (!write) {
 		bounceMem->performOperation(kIOMemoryIncoherentIOFlush, 0, bytes);
 	}
@@ -352,7 +465,7 @@ RPiSDHCI::transferPIO(uint32_t index, uint32_t arg, uint32_t count, bool write)
 	uint32_t ready = write ? INT_WRITE_READY : INT_READ_READY;
 	uint32_t *p = sdBounce;
 	for (uint32_t b = 0; b < count; b++) {
-		uint32_t st = waitStatus(ready, 1000000);
+		uint32_t st = waitStatus(ready, write ? PROGRAMMING_MS * 1000 : 1000000);
 		if (!(st & ready) || (st & INT_ERROR)) {
 			failed(st, RESET_CMD | RESET_DATA);
 			IOLog("RPiSDHCI: %s of block %llu failed (status 0x%08x)\n",
@@ -368,7 +481,7 @@ RPiSDHCI::transferPIO(uint32_t index, uint32_t arg, uint32_t count, bool write)
 			}
 		}
 	}
-	uint32_t st = waitStatus(INT_XFER_DONE, 1000000);
+	uint32_t st = waitStatus(INT_XFER_DONE, write ? PROGRAMMING_MS * 1000 : 1000000);
 	if (!(st & INT_XFER_DONE) || (st & INT_ERROR)) {
 		failed(st, RESET_CMD | RESET_DATA);
 		IOLog("RPiSDHCI: %s of blocks %llu-%llu failed (status 0x%08x)\n",
@@ -376,6 +489,9 @@ RPiSDHCI::transferPIO(uint32_t index, uint32_t arg, uint32_t count, bool write)
 		return kIOReturnIOError;
 	}
 	wr(SDHCI_INT_STATUS, INT_XFER_DONE);
+	if (write && count > 1) {
+		cardErrors |= rd(SDHCI_RESPONSE + 12) & STOP_ERRORS;
+	}
 	return kIOReturnSuccess;
 }
 

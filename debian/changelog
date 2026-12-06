@@ -21,6 +21,10 @@ xnu (12377.121.6+pie16) blueberry-pie-os; urgency=medium
   * On Rockchip, lines the kernel keeps for itself stay reserved when a
     driver releases its lines.
   * Preserve 64-bit interface byte totals when routing dumps round them.
+  * The Raspberry Pi's SD card driver waits up to 10 s while the card
+    programs a write. A failed transfer stops the card, waits until it is
+    ready and is tried again, three tries in all. A card that pauses for
+    more than 2 s no longer stops all storage I/O until a restart.
 
  -- Maxwell <maxwell@blueberrypieos.com>  Thu, 03 Dec 2026 07:00:00 +0000
 
