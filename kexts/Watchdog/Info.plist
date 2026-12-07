@@ -36,6 +36,8 @@
 				<string>brcm,bcm2711-pm</string>
 				<string>brcm,bcm2712-pm</string>
 				<string>snps,dw-wdt</string>
+				<string>allwinner,sun50i-h616-wdt</string>
+				<string>allwinner,sun6i-a31-wdt</string>
 			</array>
 			<key>IOMatchCategory</key>
 			<string>PIEWatchdog</string>

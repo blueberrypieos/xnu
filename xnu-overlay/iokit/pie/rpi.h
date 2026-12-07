@@ -31,9 +31,19 @@ __BEGIN_DECLS
 /*
  * One property call to the VideoCore firmware (mailbox channel 8): tag,
  * with length bytes of request in data, answered in place. For drivers
- * that need the firmware after boot.
+ * that need the firmware after boot. Use RPiFirmwarePropertyResponse to
+ * require an answered tag.
  */
 IOReturn RPiFirmwareProperty(uint32_t tag, void *data, uint32_t length);
+
+/*
+ * The same call, with the tag's response bit in answered and its byte
+ * count in responseLength. A successful mailbox exchange need not answer
+ * the tag. The byte count is valid only when answered is true. Either
+ * output may be NULL; both are cleared on failure.
+ */
+IOReturn RPiFirmwarePropertyResponse(uint32_t tag, void *data, uint32_t length,
+    bool *answered, uint32_t *responseLength);
 
 /*
  * The address at which a device reaches CPU physical address pa by DMA,

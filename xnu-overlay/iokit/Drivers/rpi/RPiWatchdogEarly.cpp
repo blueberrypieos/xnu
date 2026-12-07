@@ -25,6 +25,8 @@ enum {
 	DW_CR = 0x00, DW_CR_EN = 0x01, DW_CR_RMOD = 0x02, DW_TORR = 0x04, DW_CRR = 0x0c, DW_CRR_RESTART = 0x76,
 	DW_REGS_SIZE = 0x18,
 	DW_TOP = 13, DW_TOP_HALT = 15,
+	SUN_CTRL = 0x10, SUN_CFG = 0x14, SUN_MODE = 0x18, SUN_REGS_SIZE = 0x1c,
+	SUN_RELOAD = (0xa57U << 1) | 1U, SUN_ENABLE = 1U, SUN_16S = 11U << 4,
 	FW_GET_FIRMWARE_REVISION = 0x00000001,
 	FW_VIDEOCORE_SINCE = 1546300800,
 };
@@ -49,6 +51,7 @@ static bool sStopped;
 static uint32_t sBootS;
 static uint64_t sBootDeadline;
 static bool sDW;
+static bool sSun6i;
 
 static void
 wr(unsigned off, uint32_t v)
@@ -59,6 +62,9 @@ wr(unsigned off, uint32_t v)
 static bool
 hardwareArmed(void)
 {
+	if (sSun6i) {
+		return (sRegs[SUN_MODE / 4] & SUN_ENABLE) != 0;
+	}
 	if (sDW) {
 		return sRegs[DW_CR / 4] & DW_CR_EN;
 	}
@@ -84,6 +90,12 @@ dwSet(uint32_t top)
 static void
 setCount(void)
 {
+	if (sSun6i) {
+		sRegs[SUN_CFG / 4] = (sRegs[SUN_CFG / 4] & ~3U) | 1U;
+		sRegs[SUN_MODE / 4] = (sRegs[SUN_MODE / 4] & ~0xf0U) | SUN_16S | SUN_ENABLE;
+		sRegs[SUN_CTRL / 4] = SUN_RELOAD;
+		return;
+	}
 	if (sDW) {
 		dwSet(DW_TOP);
 		return;
@@ -95,7 +107,7 @@ setCount(void)
 static uint32_t
 periodS(void)
 {
-	return sDW ? (uint32_t)((1ULL << (16 + DW_TOP)) / 24000000ULL) : kTimeoutS;
+	return sSun6i ? 16U : sDW ? (uint32_t)((1ULL << (16 + DW_TOP)) / 24000000ULL) : kTimeoutS;
 }
 
 static void
@@ -110,8 +122,12 @@ decide(void)
 {
 	if (sMap == NULL) {
 		sMap = sNub->mapDeviceMemoryWithIndex(0, kIOMapInhibitCache);
-		if (sMap == NULL || sMap->getLength() < (sDW ? DW_REGS_SIZE : PM_REGS_SIZE)) {
+		if (sMap == NULL || sMap->getLength() < (sSun6i ? SUN_REGS_SIZE : sDW ? DW_REGS_SIZE : PM_REGS_SIZE) ||
+		    (sSun6i && sMap->getPhysicalAddress() != 0x030090a0)) {
 			OSSafeReleaseNULL(sMap);
+			if (sSun6i && sTries == 0) {
+				IOLog("H700: early watchdog refuses register map\n");
+			}
 			if (++sTries < kFirmwareTries) {
 				return false;
 			}
@@ -123,6 +139,17 @@ decide(void)
 	/* One the boot loader armed, pieboot's fallback boot, must not run out while this waits. */
 	if (hardwareArmed()) {
 		setCount();
+	}
+	if (sSun6i) {
+		uint32_t bootArg = 1;
+		PE_parse_boot_argn("pie_watchdog", &bootArg, sizeof(bootArg));
+		if (bootArg == 0) {
+			sRegs[SUN_MODE / 4] &= ~SUN_ENABLE;
+			IOLog("H700: early watchdog disabled by boot arg\n");
+			return true;
+		}
+		sMayArm = true;
+		return true;
 	}
 	if (sDW) {
 		uint32_t bootArg = 1;
@@ -186,8 +213,13 @@ tick(thread_call_param_t, thread_call_param_t)
 		}
 		if (sMayArm) {
 			setCount();
-			IOLog("RPiWatchdog: armed by the kernel, %u s, set again every %u ms until PIEWatchdog "
-			    "takes it\n", periodS(), kPetMs);
+			if (sSun6i) {
+				if (sBootS != 0) { IOLog("H700: early watchdog %u s, boot deadline %u s\n", periodS(), sBootS); }
+				else { IOLog("H700: early watchdog armed %u s\n", periodS()); }
+			} else {
+				IOLog("RPiWatchdog: armed by the kernel, %u s, set again every %u ms until PIEWatchdog "
+				    "takes it\n", periodS(), kPetMs);
+			}
 			setOwner(kOwnerKernel);
 		} else {
 			setOwner(kOwnerNone);
@@ -212,6 +244,7 @@ rpi_watchdog_early_start(IOService *nub)
 	}
 	nub->retain();
 	sDW = IODTMatchNubWithKeys(nub, "'snps,dw-wdt'");
+	sSun6i = IODTMatchNubWithKeys(nub, "('allwinner,sun50i-h616-wdt', 'allwinner,sun6i-a31-wdt')");
 	sLock = IOLockAlloc();
 	sCall = thread_call_allocate_with_priority(tick, NULL, THREAD_CALL_PRIORITY_KERNEL_HIGH);
 	if (sLock == NULL || sCall == NULL) {
@@ -247,7 +280,9 @@ rpi_watchdog_early_start(IOService *nub)
 	if (sBootS != 0) {
 		/* From now, early in boot: after a reset the counter need not start at 0. */
 		clock_interval_to_deadline(sBootS, kSecondScale, &sBootDeadline);
-		IOLog("RPiWatchdog: pie_watchdog_boot: user space must check in within %u s of boot\n", sBootS);
+		if (!sSun6i) {
+			IOLog("RPiWatchdog: pie_watchdog_boot: user space must check in within %u s of boot\n", sBootS);
+		}
 	}
 	thread_call_enter(sCall);
 }
@@ -260,13 +295,31 @@ rpi_watchdog_halt(void)
 	}
 	os_atomic_store(&sStopped, true, relaxed);
 	volatile uint32_t *regs = os_atomic_load(&sRegs, acquire);
-	if (regs != NULL && sDW) {
+	if (regs != NULL && sSun6i) {
+		regs[SUN_MODE / 4] &= ~SUN_ENABLE;
+	} else if (regs != NULL && sDW) {
 		/* It cannot be disarmed: the longest count, 89 s, for the board to power off first. */
 		if (hardwareArmed()) {
 			dwSet(DW_TOP_HALT);
 		}
 	} else if (regs != NULL) {
 		wr(PM_RSTC, PM_RSTC_RESET);
+	}
+	if (sLock != NULL) {
+		IOLockUnlock(sLock);
+	}
+}
+
+void
+rpi_watchdog_restart(void)
+{
+	if (sLock != NULL) {
+		IOLockLock(sLock);
+	}
+	os_atomic_store(&sStopped, true, relaxed);
+	volatile uint32_t *regs = os_atomic_load(&sRegs, acquire);
+	if (regs != NULL && sSun6i && (regs[SUN_MODE / 4] & SUN_ENABLE) != 0) {
+		setCount();
 	}
 	if (sLock != NULL) {
 		IOLockUnlock(sLock);

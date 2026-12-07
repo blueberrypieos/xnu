@@ -16,7 +16,9 @@
 
 #include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOService.h>
+#include <kern/clock.h>
 #include <libkern/OSByteOrder.h>
+#include <mach/mach_time.h>
 
 #include "PieGPIO.h"
 
@@ -82,17 +84,61 @@ PieGPIOCopyNodeForPHandle(uint32_t phandle)
 	return found;
 }
 
+/* Three-cell controllers match both their shared phandle and their bank cell. */
+static inline IOService *
+PieGPIOCopyBankController(uint32_t phandle, uint32_t bank, uint64_t waitNs)
+{
+	OSDictionary *properties = OSDictionary::withCapacity(2);
+	OSNumber *handleValue = OSNumber::withNumber(phandle, 32);
+	OSNumber *bankValue = OSNumber::withNumber(bank, 32);
+	OSDictionary *match = IOService::serviceMatching(kPieGPIOControllerClass);
+	bool ok = properties != NULL && handleValue != NULL && bankValue != NULL && match != NULL &&
+	    properties->setObject(kPieGPIOBankPHandleKey, handleValue) &&
+	    properties->setObject(kPieGPIOBankKey, bankValue) && match->setObject("IOPropertyMatch", properties);
+	IOService *controller = ok ? IOService::waitForMatchingService(match, waitNs) : NULL;
+	OSSafeReleaseNULL(match);
+	OSSafeReleaseNULL(properties);
+	OSSafeReleaseNULL(handleValue);
+	OSSafeReleaseNULL(bankValue);
+	return controller;
+}
+
+/*
+ * cells includes the phandle followed by the DT controller's #gpio-cells.
+ * Two-cell controllers retain <phandle line flags>. Three-cell controllers
+ * use <phandle bank line flags>. The caller supplies a complete specifier.
+ */
+static inline IOService *
+PieGPIOCopyLineController(const uint8_t *cells, uint32_t *line, bool *activeLow, uint64_t waitNs)
+{
+	if (cells == NULL || line == NULL || activeLow == NULL) { return NULL; }
+	uint32_t handle = OSReadBigInt32(cells, 0);
+	uint64_t started = mach_absolute_time();
+	IOService *controller = PieGPIOCopyController(handle, waitNs);
+	if (controller == NULL) { return NULL; }
+	OSNumber *count = OSDynamicCast(OSNumber, controller->getProperty(kPieGPIOCellsKey));
+	uint32_t n = count != NULL ? count->unsigned32BitValue() : 2;
+	if (n != 2 && n != 3) { controller->release(); return NULL; }
+	*line = OSReadBigInt32(cells, n == 3 ? 8 : 4);
+	*activeLow = (OSReadBigInt32(cells, n == 3 ? 12 : 8) & 1) != 0;
+	if (n == 2) { return controller; }
+	controller->release();
+	uint64_t elapsed;
+	absolutetime_to_nanoseconds(mach_absolute_time() - started, &elapsed);
+	return PieGPIOCopyBankController(handle, OSReadBigInt32(cells, 4), waitNs > elapsed ? waitNs - elapsed : 0);
+}
+
 /*
  * Drives a line the way Linux's GPIO descriptors do: cells is a
- * <phandle line flags> triple (flags bit 0: active low), value the
+ * complete specifier described above (flags bit 0: active low), value the
  * logical level. The line stays the consumer's.
  */
 static inline IOReturn
 PieGPIOSetLine(const uint8_t *cells, bool value, const char *consumer, uint64_t waitNs)
 {
-	uint32_t phandle = OSReadBigInt32(cells, 0), line = OSReadBigInt32(cells, 4);
-	bool activeLow = OSReadBigInt32(cells, 8) & 1;
-	IOService *controller = PieGPIOCopyController(phandle, waitNs);
+	uint32_t line;
+	bool activeLow;
+	IOService *controller = PieGPIOCopyLineController(cells, &line, &activeLow, waitNs);
 	if (controller == NULL) {
 		return kIOReturnNoDevice;
 	}
@@ -134,7 +180,7 @@ PieGPIOApplyPinctrl(IORegistryEntry *device, const char *consumer, uint64_t wait
 }
 
 /*
- * Calls fn back for the line's edges (cells: <phandle line flags>, flags
+ * Calls fn back for the line's edges (cells as above, flags
  * bit 0 active low), logical rising and/or falling, until the consumer
  * releases it (PieGPIOReleaseAll). kIOReturnUnsupported if the
  * controller cannot see edges (no interrupt).
@@ -143,14 +189,14 @@ static inline IOReturn
 PieGPIORequestLineEdges(const uint8_t *cells, bool rising, bool falling, const char *consumer, PieGPIOEdgeFn fn,
     void *refcon, uint64_t waitNs)
 {
+	uint32_t line;
+	bool activeLow;
+	IOService *controller = PieGPIOCopyLineController(cells, &line, &activeLow, waitNs);
+	if (controller == NULL) { return kIOReturnNoDevice; }
 	PieGPIOKernelEdges e = {
-		.line = OSReadBigInt32(cells, 4), .activeLow = (OSReadBigInt32(cells, 8) & 1) != 0,
+		.line = line, .activeLow = activeLow,
 		.rising = rising, .falling = falling, .consumer = consumer, .fn = fn, .refcon = refcon,
 	};
-	IOService *controller = PieGPIOCopyController(OSReadBigInt32(cells, 0), waitNs);
-	if (controller == NULL) {
-		return kIOReturnNoDevice;
-	}
 	IOReturn ret = PieGPIOCall(controller, kPieGPIORequestEdges, &e, NULL, NULL);
 	controller->release();
 	return ret;
@@ -160,14 +206,17 @@ PieGPIORequestLineEdges(const uint8_t *cells, bool rising, bool falling, const c
 static inline IOReturn
 PieGPIOGetLine(const uint8_t *cells, bool *value, uint64_t waitNs)
 {
-	IOService *controller = PieGPIOCopyController(OSReadBigInt32(cells, 0), waitNs);
+	if (value == NULL) { return kIOReturnBadArgument; }
+	uint32_t line;
+	bool activeLow;
+	IOService *controller = PieGPIOCopyLineController(cells, &line, &activeLow, waitNs);
 	if (controller == NULL) {
 		return kIOReturnNoDevice;
 	}
 	uint32_t pin = 0;
-	IOReturn ret = PieGPIOCall(controller, kPieGPIOGetValue, (void *)(uintptr_t)OSReadBigInt32(cells, 4), &pin, NULL);
+	IOReturn ret = PieGPIOCall(controller, kPieGPIOGetValue, (void *)(uintptr_t)line, &pin, NULL);
 	controller->release();
-	*value = (pin != 0) != ((OSReadBigInt32(cells, 8) & 1) != 0);
+	if (ret == kIOReturnSuccess) { *value = (pin != 0) != activeLow; }
 	return ret;
 }
 

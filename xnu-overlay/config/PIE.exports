@@ -4,6 +4,7 @@ _RPiCPUAddress
 _RPiDMAAddress
 _RPiDTFindCompatible
 _RPiFirmwareProperty
+_RPiFirmwarePropertyResponse
 _RPiGPIOUpdate
 _cdevsw_set_mmap
 _pie_mmap_memory
@@ -103,3 +104,5 @@ _pie_rk_gpu_clock_range
 _pie_rk_graphics_suspend_query
 _pie_rk_graphics_suspend_begin
 _pie_rk_graphics_suspend_end
+_pie_sunxi_read
+_pie_sunxi_update

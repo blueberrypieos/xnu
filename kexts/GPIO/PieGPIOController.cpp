@@ -97,8 +97,10 @@ PieGPIOController::start(IOService *provider)
 		fInterrupts[fInterruptCount++] = src;
 	}
 	registerService();
-	IOLog("%s: %s [%s], %u lines\n", getName(),
-	    ((OSString *)getProperty(kPieGPIOChipNameKey))->getCStringNoCopy(), chipLabel(), fLineCount);
+	if (dtBank() < 0) {
+		IOLog("%s: %s [%s], %u lines\n", getName(),
+		    ((OSString *)getProperty(kPieGPIOChipNameKey))->getCStringNoCopy(), chipLabel(), fLineCount);
+	}
 	return true;
 }
 
@@ -195,7 +197,10 @@ PieGPIOController::readProperties(void)
 	if (phandle != NULL && phandle->getLength() == sizeof(uint32_t)) {
 		uint32_t handle = appleHandle ? OSReadLittleInt32(phandle->getBytesNoCopy(), 0) :
 		    OSReadBigInt32(phandle->getBytesNoCopy(), 0);
-		if (lineNamesFirst() == 0) {
+		if (dtBank() >= 0) {
+			setProperty(kPieGPIOBankPHandleKey, handle, 32);
+			setProperty(kPieGPIOBankKey, (uint32_t)dtBank(), 32);
+		} else if (lineNamesFirst() == 0) {
 			setProperty(kPieGPIOPHandleKey, handle, 32);
 		}
 		if (!reserveRegulators(handle)) {
@@ -245,13 +250,21 @@ PieGPIOController::reserveRegulators(uint32_t handle)
 			if (gpio == NULL) {
 				gpio = OSDynamicCast(OSData, e->getProperty("gpios"));
 			}
-			if (gpio == NULL || gpio->getLength() < 2 * sizeof(uint32_t) ||
+			unsigned cells = dtBank() >= 0 ? 3 : 2;
+			if (gpio == NULL || gpio->getLength() < cells * sizeof(uint32_t) ||
 			    e->getProperty("regulator-always-on") == NULL || !IODTCompareNubName(e, fixed, NULL) ||
-			    !nodeEnabled(e) || OSReadBigInt32(gpio->getBytesNoCopy(), 0) != handle) {
+			    !nodeEnabled(e) || OSReadBigInt32(gpio->getBytesNoCopy(), 0) != handle ||
+			    (dtBank() >= 0 && OSReadBigInt32(gpio->getBytesNoCopy(), sizeof(uint32_t)) != (uint32_t)dtBank())) {
 				continue;
 			}
-			uint32_t line = OSReadBigInt32(gpio->getBytesNoCopy(), sizeof(uint32_t));
-			if (line < lineNamesFirst() || (line -= lineNamesFirst()) >= fLineCount || fLines[line].immutable) {
+			uint32_t line = OSReadBigInt32(gpio->getBytesNoCopy(), (cells - 1) * sizeof(uint32_t));
+			if (dtBank() < 0) {
+				if (line < lineNamesFirst()) {
+					continue;
+				}
+				line -= lineNamesFirst();
+			}
+			if (line >= fLineCount || fLines[line].immutable) {
 				continue;
 			}
 			OSData *name = OSDynamicCast(OSData, e->getProperty("regulator-name"));
@@ -278,9 +291,9 @@ PieGPIOController::reserveRegulators(uint32_t handle)
  * The lines the kernel keeps for itself, from IOGPIOReservedLines on the
  * device tree node. Read at start and again before each request and line
  * information, as a kernel driver can reserve a line after piegpio has
- * started. A line the kernel already holds keeps its consumer, and is
- * kept for good like the others. Returns the lines that were not
- * reserved before.
+ * started. A line the kernel already holds keeps its consumer until it
+ * is released, and is kept for good like the others. Returns the lines
+ * that were not reserved before.
  */
 uint64_t
 PieGPIOController::importReservations(void)
@@ -301,7 +314,12 @@ PieGPIOController::importReservations(void)
 			continue;
 		}
 		if (l.reserved) {
-			l.fixedReservation = true;
+			if (!l.fixedReservation) {
+				l.fixedReservation = true;
+				l.keptHolder = true;
+				strlcpy(l.fixedConsumer, consumer != NULL ? consumer->getCStringNoCopy() : "kernel",
+				    sizeof(l.fixedConsumer));
+			}
 			continue;
 		}
 		if (line - lineNamesFirst() < 64) {
@@ -309,6 +327,7 @@ PieGPIOController::importReservations(void)
 		}
 		l.reserved = true;
 		l.fixedReservation = true;
+		l.keptHolder = false;
 		strlcpy(l.consumer, consumer != NULL ? consumer->getCStringNoCopy() : "kernel", sizeof(l.consumer));
 	}
 	OSSafeReleaseNULL(it);
@@ -1066,6 +1085,7 @@ IOReturn
 PieGPIOController::releaseConsumer(const char *consumer)
 {
 	return gated(^IOReturn {
+		refreshReservations();
 		for (unsigned line = 0; line < fLineCount; line++) {
 			Line &l = fLines[line];
 			if (!l.immutable && l.reserved && l.owner == NULL && strncmp(l.consumer, consumer, sizeof(l.consumer)) == 0) {
@@ -1073,6 +1093,14 @@ PieGPIOController::releaseConsumer(const char *consumer)
 					hwSetEdges(line, false, false);
 					l.kernelFn = NULL;
 					l.kernelRefcon = NULL;
+				}
+				if (l.fixedReservation) {
+					if (l.keptHolder) {
+						strlcpy(l.consumer, l.fixedConsumer, sizeof(l.consumer));
+						l.keptHolder = false;
+						postInfo(line, kPieGPIOLineConfigChanged);
+					}
+					continue;
 				}
 				l.reserved = false;
 				l.peripheral = false;

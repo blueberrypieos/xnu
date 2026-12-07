@@ -1,0 +1,46 @@
+Description: H700 USB0 high-speed host
+ Add USB0 PHY, clocks and host routing for the H700 host port.
+ Build the shared USB interface layer separately from XHCI.
+Author: The Blueberry Pie OS Authors
+Forwarded: not-needed
+Last-Update: 2026-12-07
+--- a/xnu/iokit/KernelConfigTables.cpp
++++ b/xnu/iokit/KernelConfigTables.cpp
+@@ -33,6 +33,7 @@
+ /* Modified 2026-11-24: SDIO on the RG353V internal wireless slot (APSL 2.0 section 2.2(b)). */
+ /* Modified 2026-11-29: RK3566 thermal observations (APSL 2.0 section 2.2(b)). */
+ /* Modified 2026-12-03: H700 platform support (APSL 2.0 section 2.2(b)). */
++/* Modified 2026-12-03: H700 USB host support (APSL 2.0 section 2.2(b)). */
+ /* Modified 2026-12-06: Manage RK3566 graphics domains and clocks (APSL 2.0 section 2.2(b)). */
+ /*
+  * NOTICE: This file was modified by SPARTA, Inc. in 2005 to introduce
+@@ -81,6 +82,11 @@ const char * gIOKernelConfigTables =
+     "     'IOProviderClass' = IOPlatformDevice;"
+     "     'IONameMatch'     = 'allwinner,sun50i-h616-mmc';"
+     "   },"
++    "   {"
++    "     'IOClass'         = H700EHCI;"
++    "     'IOProviderClass' = IOPlatformDevice;"
++    "     'IONameMatch'     = 'allwinner,sun50i-h616-ehci';"
++    "   },"
+ #endif
+ #if !CONFIG_H700
+     "   {"
+--- a/xnu/iokit/conf/files.arm64
++++ b/xnu/iokit/conf/files.arm64
+@@ -25,2 +25,3 @@
+ # Modified 2026-12-03: H700 platform support (APSL 2.0 section 2.2(b)).
++# Modified 2026-12-03: H700 USB host support (APSL 2.0 section 2.2(b)).
+ iokit/Families/IONVRAM/IONVRAMController.cpp				optional iokitcpp
+@@ -58,8 +59,10 @@ iokit/Drivers/rpi/RPiMIP.cpp					optional config_pie_hardware
+ iokit/Drivers/rpi/RP1.cpp					optional config_pie_hardware
+ iokit/Drivers/rpi/PIEBootUUID.cpp				optional config_rpi
+ iokit/Drivers/usb/XHCIController.cpp				optional config_pie_hardware
+-iokit/Drivers/usb/EHCIController.cpp				optional config_pie_hardware
++iokit/Drivers/usb/PIEUSB.cpp				optional config_rpi
++iokit/Drivers/usb/EHCIController.cpp				optional config_rpi
+ iokit/Drivers/usb/PIEUSBHID.cpp				optional config_pie_hardware
+ iokit/Drivers/usb/PIEUSBMassStorage.cpp			optional config_pie_hardware
+ iokit/Drivers/nvme/PIENVMe.cpp				optional config_pie_hardware
+ iokit/Drivers/allwinner/H700MMC.cpp             optional config_h700
++iokit/Drivers/allwinner/H700EHCI.cpp            optional config_h700

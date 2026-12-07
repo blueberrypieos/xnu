@@ -12,6 +12,7 @@
 #include <mach/mach_time.h>
 
 #include "../../pie/rockchip.h"
+#include "../../pie/sunxi.h"
 #include "../rpi/RPiPlatform.h"
 #include "RKSoC.h"
 
@@ -373,3 +374,6 @@ pie_rk_update(unsigned unit, uint32_t offset, uint32_t mask, uint32_t value)
 	}
 	return ret;
 }
+
+IOReturn pie_sunxi_read(unsigned, uint32_t, uint32_t *) { return kIOReturnNoDevice; }
+IOReturn pie_sunxi_update(unsigned, uint32_t, uint32_t, uint32_t) { return kIOReturnNoDevice; }

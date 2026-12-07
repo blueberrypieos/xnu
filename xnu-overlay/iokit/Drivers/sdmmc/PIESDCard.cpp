@@ -217,10 +217,12 @@ PIESDCard::sdStart(void)
 	IOLockLock(sdLock);
 	sdPresent = !sdStopping() && sdInitCard() && !sdStopping();
 	IOLockUnlock(sdLock);
+#if !defined(ARM64_BOARD_CONFIG_H700)
 	if (sdPresent) {
 		IOLog("%s: %s %s rev %s, %llu blocks (%llu MB)%s\n", getName(), sdVendor, sdProduct, sdRevision,
 		    sdBlocks, sdBlocks / 2048, sdHighCapacity ? ", high capacity" : "");
 	}
+#endif
 	return sdPresent;
 }
 

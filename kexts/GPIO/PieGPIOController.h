@@ -44,6 +44,8 @@ public:
 		char consumer[kPieGPIONameSize];
 		bool reserved;                          /* the kernel's (IOGPIOReservedLines, a regulator, a platform function) */
 		bool fixedReservation;
+		bool keptHolder;
+		char fixedConsumer[kPieGPIONameSize];
 		bool immutable;                         /* unavailable to claims, reconfiguration and release */
 		bool peripheral;                        /* given a peripheral's function by kPieGPIOSetPinctrl */
 		bool stable;                            /* a debounced line's last steady logical value */
@@ -137,6 +139,8 @@ protected:
 	 * number, label, and its lines' first index in the node's.
 	 */
 	virtual IORegistryEntry *dtNode(void) { return getProvider(); }
+	/* A bank cell relative to the DT controller; -1 for a two-cell controller. */
+	virtual int dtBank(void) { return -1; }
 	virtual unsigned chipNumber(void);
 	virtual const char *chipLabel(void) = 0;
 	virtual unsigned lineNamesFirst(void) { return 0; }
@@ -182,6 +186,7 @@ private:
 	friend class PieGPIOChipUserClient;
 	friend class PieGPIORequestUserClient;
 	friend class PieGPIORockchipBank;
+	friend class PieGPIOSunxiBank;
 };
 
 /* A process's view of the chip: line info, and its changes for the lines it watches. */

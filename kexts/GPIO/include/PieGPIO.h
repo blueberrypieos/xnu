@@ -65,6 +65,9 @@
 #define kPieGPIOLineCountKey            "IOGPIOLineCount"
 #define kPieGPIOLineNamesKey            "IOGPIOLineNames"
 #define kPieGPIOPHandleKey              "IOGPIOPHandle"
+#define kPieGPIOBankPHandleKey          "IOGPIOBankPHandle"
+#define kPieGPIOBankKey                 "IOGPIOBank"
+#define kPieGPIOCellsKey                "IOGPIOCells"
 
 #define kPieGPIOSetOutput               "PieGPIOSetOutput"
 #define kPieGPIOGetValue                "PieGPIOGetValue"

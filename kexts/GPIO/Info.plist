@@ -24,6 +24,22 @@
 	<string>1.0</string>
 	<key>IOKitPersonalities</key>
 	<dict>
+		<key>PieGPIOSunxi</key>
+		<dict>
+			<key>CFBundleIdentifier</key>
+			<string>com.blueberrypieos.iokit.piegpio</string>
+			<key>IOClass</key>
+			<string>PieGPIOSunxi</string>
+			<key>IOProviderClass</key>
+			<string>IOPlatformDevice</string>
+			<key>IONameMatch</key>
+			<array>
+				<string>allwinner,sun50i-h616-pinctrl</string>
+				<string>allwinner,sun50i-h616-r-pinctrl</string>
+			</array>
+			<key>GPIOGroupID</key>
+			<integer>98</integer>
+		</dict>
 		<key>PieGPIORockchip</key>
 		<dict>
 			<key>CFBundleIdentifier</key>

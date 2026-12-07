@@ -14,12 +14,27 @@ xnu (12377.121.6+pie16) blueberry-pie-os; urgency=medium
     capacity and internal resistance for when the device tree loses them.
     The Flip's low-battery halt starts off until its gauge has been
     checked on the device.
+  * The Raspberry Pi 5 and 500 power button is an input device, "Power
+    Button". With hw.powerbutton.action=key it sends KEY_POWER, for a
+    daemon to act on each press.
+  * hw.display.blank blanks the Raspberry Pi 4's screen through the
+    firmware, and 0 shows it again. Unloading the board driver restores
+    a screen it blanked. On the Pi 5, reads return 0 and writes fail
+    with ENODEV.
   * piegpio sets a Rockchip pin's peripheral function for a kernel driver
     that asks for it. The line then cannot be used as a GPIO. Releasing
     it restores the GPIO function and the earlier pull. The Miyoo Flip's
     stick UART needs this.
-  * On Rockchip, lines the kernel keeps for itself stay reserved when a
-    driver releases its lines.
+  * Lines the kernel keeps for itself stay reserved when a driver releases
+    its lines.
+  * On Rockchip, a kernel driver that holds a line when the kernel
+    reserves it can still configure and release it. Its release restores
+    a peripheral line's GPIO function and earlier pull, and the line stays
+    reserved under the kernel's name.
+  * A Rockchip pin request that fails part way puts every line back as it
+    was: function, pull, drive, direction, level and edges.
+  * An RK3566 EHCI host also finds its 5 V supply's line in a gpios
+    property.
   * Preserve 64-bit interface byte totals when routing dumps round them.
   * The Raspberry Pi's SD card driver waits up to 10 s while the card
     programs a write. A failed transfer stops the card, waits until it is
@@ -39,6 +54,47 @@ xnu (12377.121.6+pie16) blueberry-pie-os; urgency=medium
   * RK3566 graphics clients share power references and a qualified GPU clock.
     Unexpected power or clock changes retain faults and resources. Suspend
     admission excludes active references and observes its caller's lifetime.
+  * The bundle has an h700 kernel for Allwinner H700 boards, such as the
+    Anbernic RG40XX H. pieboot picks it by the allwinner,sun50i-h700,
+    sun50i-h616 or sun50i-h618 compatible.
+  * H700MMC drives the H700's first SD card slot, SMHC0, after U-Boot has
+    set it up. It moves data by PIO at 12 MHz on a 4-bit bus.
+  * The early watchdog and PIEWatchdog drive the H616 watchdog.
+  * H700EHCI drives the H700's EHCI0 host on PHY0, the board's USB-C port.
+    The loader turns on the port's 5 V supply.
+  * PIEUSBEthernet is built for the h700 kernel.
+  * Kernel drivers on the H700 read and change SoC registers through
+    pie_sunxi_read and pie_sunxi_update.
+  * piegpio drives the H700's PIO and R_PIO banks. It is now built for
+    every kernel.
+  * On the H700, a pin request cannot take a line the kernel keeps for
+    itself, unless its driver held the line first.
+  * The AXP717 PMIC on the H700's R_I2C bus reports the battery under
+    hw.battery and as a power source. Its power key is an evdev device,
+    "AXP717 Power Key", sending KEY_POWER. hw.battery.charger_state
+    reports 0 trickle, 1 precharge, 2 constant current, 3 constant voltage,
+    4 done or 5 off. Other state codes read as -1.
+  * The AXP717 charges at up to 1472 mA to 4.1 V. Its USB-C port is a sink
+    by default, with host power off. hw.battery.boost_allowed lets the
+    port power a device.
+  * H700SDIO drives SMHC1 for the RG40XX H's RTL8821CS WiFi. It runs bank G
+    at 1.8 V and the bus at 50 MHz in high speed mode, moves data by DMA
+    and takes the card interrupt.
+  * On the H700, a restart stops petting the watchdog, so a hung restart
+    still resets the board.
+  * The RG353V's WiFi SDIO host moves data by DMA. The boot argument
+    pie_sdio_pio=1 keeps it on PIO. A DMA failure switches it to PIO
+    until the next boot. Card errors leave DMA enabled. If DMA does not
+    stop, data transfers stay blocked and the DMA memory stays allocated.
+  * On the RG353V and the Miyoo Flip, the kernel turns off what nothing uses
+    once the boot has settled. It powers off unused domains and closes the
+    clock gates of disabled blocks. The GPU and display domains go off
+    through the graphics power references. The display domain stays on
+    while the captured boot display or a console uses it. The boot
+    argument pie_rkpower=0 keeps everything on.
+  * On the RK3566, the kernel tells the boot loader that the next reset is a
+    normal boot. A restart with the charger in no longer stops at the
+    charging screen.
 
  -- Maxwell <maxwell@blueberrypieos.com>  Thu, 03 Dec 2026 07:00:00 +0000
 

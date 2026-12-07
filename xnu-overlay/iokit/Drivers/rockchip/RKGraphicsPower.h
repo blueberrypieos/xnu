@@ -176,6 +176,41 @@ public:
         return Success;
     }
 
+    Error releaseBoot(unsigned domain) {
+        if (domain >= Domains) return BadArgument;
+        if (!kernelReferences[domain]) {
+            if (references[domain]) return Busy;
+            return !faulted[domain] && hardwareState(domain) == Off ? Success : NotReady;
+        }
+        if (suspendAdmitted || references[domain] != kernelReferences[domain]) return Busy;
+        if (faulted[domain]) return NotReady;
+        State current = hardwareState(domain);
+        if (current == Unknown) return NotReady;
+        uint32_t bit = domain == GPU ? 1U : 1U << 7;
+        uint32_t idle = domain == GPU ? 1U << 1 : 1U << 4;
+        if (current == On) {
+            write(PMU, 0x50, idle, idle);
+            if (!poll(PMU, 0x60, idle, idle) || !poll(PMU, 0x68, idle, idle)) {
+                write(PMU, 0x50, idle, 0);
+                if (!poll(PMU, 0x60, idle, 0) || !poll(PMU, 0x68, idle, 0) ||
+                    hardwareState(domain) != On) return failed(domain, Timeout);
+                return Timeout;
+            }
+            write(PMU, 0xa0, bit, bit);
+            if (!poll(PMU, 0x98, bit, bit)) {
+                write(PMU, 0xa0, bit, 0);
+                if (!poll(PMU, 0x98, bit, 0)) return failed(domain, Timeout);
+                write(PMU, 0x50, idle, 0);
+                if (!poll(PMU, 0x60, idle, 0) || !poll(PMU, 0x68, idle, 0) ||
+                    hardwareState(domain) != On) return failed(domain, Timeout);
+                return Timeout;
+            }
+            if (hardwareState(domain) != Off) return failed(domain, NotReady);
+        }
+        references[domain] = kernelReferences[domain] = 0;
+        return Success;
+    }
+
     Error clockGet(uint64_t *hz) {
         *hz = 0;
         if (checkOwnedClock() != Success) return NotReady;

@@ -8,6 +8,8 @@
 #include <IOKit/IONotifier.h>
 #include <libkern/OSByteOrder.h>
 #include <kern/clock.h>
+#include <pexpert/pexpert.h>
+#include "../../pie/display.h"
 #include "../../pie/rockchip.h"
 #include "../rpi/RPiPlatform.h"
 #include "PieRegulator.h"
@@ -45,6 +47,8 @@ class RKGraphicsPlatform : public IOService
     static void write(void *context, unsigned unit, uint32_t offset, uint32_t mask, uint32_t value);
     static bool poll(void *context, unsigned unit, uint32_t offset, uint32_t mask, uint32_t value);
     static rkgraphics::Error supplyVote(void *context, unsigned operation);
+    bool gatesOpen(unsigned reg, uint32_t mask);
+    bool displayOff(void);
     static IOReturn suspendMessage(void *target, void *ref, UInt32 message, IOService *provider,
         void *argument, vm_size_t size);
 public:
@@ -57,11 +61,20 @@ public:
     IOReturn suspendQuery(pie_rk_graphics_suspend_info_t *info);
     IOReturn suspendBegin(IOService *client);
     IOReturn suspendEnd(IOService *client);
+    IOReturn releaseBoot(unsigned domain);
 };
 
 #define super IOService
 OSDefineMetaClassAndStructors(RKGraphicsPlatform, IOService);
 static RKGraphicsPlatform *graphicsPlatform;
+
+enum {
+    VOP_VP_CTRL = 0xc00, VOP_VP_STRIDE = 0x100, VOP_VPS = 3, VOP_STANDBY = 1U << 31,
+    VOP_INT_CLR = 0xa4, VOP_INT_RAW = 0xac, VOP_INT_STRIDE = 0x10, VOP_HOLD_VALID = 1U << 6, VOP_HOLD_MS = 100,
+    DSI_PWR_UP = 0x04, DSI0_BASE = 0xfe060000, DSI1_BASE = 0xfe070000,
+    GATE_VO = 20, GATE_ACLK_VO = 1U << 0, GATE_HCLK_VO = 1U << 1, GATE_PCLK_VO = 1U << 2, GATE_HCLK_VOP = 1U << 9,
+    GATE_DCLK_VOP0 = 10, GATE_DSI = 21, GATE_PCLK_DSITX0 = 6,
+};
 
 uint32_t
 RKGraphicsPlatform::read(void *context, unsigned unit, uint32_t offset)
@@ -161,7 +174,7 @@ RKGraphicsPlatform::start(IOService *provider)
     lock = IOLockAlloc();
     cru = RKMapCompatible("rockchip,rk3568-cru");
     pmu = RKMapNode(provider);
-    if (!lock || !cru || cru->getLength() < 0x354 || !pmu || pmu->getLength() < 0xa4) return false;
+    if (!lock || !cru || cru->getLength() < 0x358 || !pmu || pmu->getLength() < 0xa4) return false;
     boards = RPiDTFindCompatible("anbernic,rg353v");
     qualified = boards && boards->getCount();
     OSSafeReleaseNULL(boards);
@@ -419,4 +432,101 @@ IOReturn pie_rk_graphics_suspend_end(IOService *client)
     if (!client) return kIOReturnBadArgument;
     RKGraphicsPlatform *platform = __atomic_load_n(&graphicsPlatform, __ATOMIC_ACQUIRE);
     return platform ? platform->suspendEnd(client) : kIOReturnNoDevice;
+}
+
+bool
+RKGraphicsPlatform::gatesOpen(unsigned reg, uint32_t mask)
+{
+    return (read(this, rkgraphics::CRU, RK_CRU_GATE(reg)) & mask) == 0;
+}
+
+bool
+RKGraphicsPlatform::displayOff(void)
+{
+    PE_Video video = {};
+    PE_current_console(&video);
+    pie_boot_display_t output = {};
+    output.version = PIE_BOOT_DISPLAY_VERSION;
+    output.size = sizeof(output);
+    if (video.v_baseAddr != 0 || pie_boot_display_get(0, &output) == 0) {
+        IOLog("RKGraphicsPlatform: VO stays on for the boot display\n");
+        return false;
+    }
+    OSArray *vops = RPiDTFindCompatible("rockchip,rk3566-vop");
+    if (vops == NULL || vops->getCount() == 0) {
+        OSSafeReleaseNULL(vops);
+        vops = RPiDTFindCompatible("rockchip,rk3568-vop");
+    }
+    IORegistryEntry *vop = vops != NULL ? OSDynamicCast(IORegistryEntry, vops->getObject(0)) : NULL;
+    bool stopped = false;
+    if (vop != NULL && gatesOpen(GATE_VO, GATE_ACLK_VO | GATE_HCLK_VO | GATE_HCLK_VOP)) {
+        IOMemoryMap *map = RKMapNode(vop);
+        if (map != NULL) {
+            volatile uint32_t *r = (volatile uint32_t *)map->getVirtualAddress();
+            uint32_t active = 0;
+            for (unsigned vp = 0; vp < VOP_VPS; vp++) {
+                uint32_t ctrl = (VOP_VP_CTRL + vp * VOP_VP_STRIDE) / 4, v = r[ctrl];
+                if ((v & VOP_STANDBY) != 0 || !gatesOpen(GATE_VO, 1U << (GATE_DCLK_VOP0 + vp))) continue;
+                active |= 1U << vp;
+                r[(VOP_INT_CLR + vp * VOP_INT_STRIDE) / 4] = VOP_HOLD_VALID << 16 | VOP_HOLD_VALID;
+                r[ctrl] = v | VOP_STANDBY;
+            }
+            for (unsigned ms = 0; active != 0 && ms < VOP_HOLD_MS; ms++) {
+                IOSleep(1);
+                for (unsigned vp = 0; vp < VOP_VPS; vp++) {
+                    if ((active & (1U << vp)) && (r[(VOP_INT_RAW + vp * VOP_INT_STRIDE) / 4] & VOP_HOLD_VALID)) {
+                        active &= ~(1U << vp);
+                    }
+                }
+            }
+            stopped = active == 0;
+            if (!stopped) IOLog("RKGraphicsPlatform: VOP ports 0x%x did not stop\n", active);
+        }
+        OSSafeReleaseNULL(map);
+    }
+    OSSafeReleaseNULL(vops);
+    if (!stopped) {
+        IOLog("RKGraphicsPlatform: VO stays on: the VOP could not be put in standby\n");
+        return false;
+    }
+    OSArray *dsis = RPiDTFindCompatible("rockchip,rk3568-mipi-dsi");
+    for (unsigned i = 0; dsis != NULL && i < dsis->getCount(); i++) {
+        IORegistryEntry *dsi = OSDynamicCast(IORegistryEntry, dsis->getObject(i));
+        IOMemoryMap *dm = dsi != NULL ? RKMapNode(dsi) : NULL;
+        IOPhysicalAddress base = dm != NULL ? dm->getPhysicalAddress() : 0;
+        unsigned n = base == DSI0_BASE ? 0 : base == DSI1_BASE ? 1 : 2;
+        if (n <= 1 && gatesOpen(GATE_VO, GATE_ACLK_VO | GATE_PCLK_VO) && gatesOpen(GATE_DSI, 1U << (GATE_PCLK_DSITX0 + n))) {
+            *(volatile uint32_t *)(dm->getVirtualAddress() + DSI_PWR_UP) = 0;
+        }
+        OSSafeReleaseNULL(dm);
+    }
+    OSSafeReleaseNULL(dsis);
+    return true;
+}
+
+IOReturn
+RKGraphicsPlatform::releaseBoot(unsigned id)
+{
+    if (id >= rkgraphics::Domains) return kIOReturnBadArgument;
+    IOLockLock(lock);
+    IOReturn error;
+    if (stopping) error = kIOReturnNotReady;
+    else if (!power->kernelReferences[id]) error = powerResult(power->releaseBoot(id));
+    else if (power->references[id] != power->kernelReferences[id] || power->suspendIsAdmitted()) error = kIOReturnBusy;
+    else if (power->faulted[id]) error = kIOReturnNotReady;
+    else {
+        rkgraphics::State current = power->hardwareState(id);
+        if (current == rkgraphics::Unknown) error = kIOReturnNotReady;
+        else if (id == rkgraphics::VO && current == rkgraphics::On && !displayOff()) error = kIOReturnBusy;
+        else error = powerResult(power->releaseBoot(id));
+    }
+    IOLockUnlock(lock);
+    return error;
+}
+
+IOReturn
+RKGraphicsReleaseBoot(unsigned domain)
+{
+    RKGraphicsPlatform *platform = __atomic_load_n(&graphicsPlatform, __ATOMIC_ACQUIRE);
+    return platform ? platform->releaseBoot(domain) : kIOReturnNoDevice;
 }

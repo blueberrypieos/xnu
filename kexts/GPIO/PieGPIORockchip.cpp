@@ -19,6 +19,11 @@
  * IOFUNC_SEL m0/m1 bits, must be set by the consumer.
  * Releasing a peripheral line returns it to function 0 as a GPIO input
  * with the bias saved before its first peripheral configuration.
+ * A request that fails part way puts every line back as it was.
+ * A line the kernel reserves while a consumer holds it stays that
+ * consumer's to configure until it is released, and stays reserved,
+ * under the kernel's name, after its release. Consumer names are
+ * shorter than kPieGPIONameSize.
  * Pins already muxed to peripherals at start stay unavailable to callers.
  * Line info labels them "boot-peripheral".
  * Phandles of group containers also name this pin controller for the
@@ -42,6 +47,10 @@ struct PieRKPinSetting {
 	uint8_t savedPull;
 	int drive, output;
 	bool input, first;
+	PieGPIOController::Line was;
+	uint32_t wasMux, wasPull, wasDrive;
+	bool wasOutput, wasHigh, wasRestore;
+	uint8_t wasSavedPull;
 };
 
 class PieGPIORockchip : public IOService
@@ -173,8 +182,10 @@ public:
 	bool available(unsigned pin, const char *consumer) const;
 	IOReturn prepare(PieRKPinSetting *setting, const char *consumer);
 	IOReturn releaseLine(unsigned pin);
+	IOReturn save(PieRKPinSetting *setting);
 	void reserve(const PieRKPinSetting *setting, const char *consumer);
-	IOReturn configure(const PieRKPinSetting *setting);
+	IOReturn configure(const PieRKPinSetting *setting, const char *consumer);
+	void rollback(const PieRKPinSetting *setting, bool touched, bool configured);
 };
 
 OSDefineMetaClassAndStructors(PieGPIORockchip, IOService);
@@ -425,7 +436,8 @@ pinSettings(IORegistryEntry *pcfg, PieRKPinSetting *s)
 IOReturn
 PieGPIORockchip::setPinctrl(IORegistryEntry *config, const char *consumer)
 {
-	if (config == NULL || !below(config, getProvider())) { return kIOReturnBadArgument; }
+	if (config == NULL || !below(config, getProvider()) ||
+	    strnlen(consumer, kPieGPIONameSize) >= kPieGPIONameSize) { return kIOReturnBadArgument; }
 	PieRKPinSetting *pins = IONew(PieRKPinSetting, 160);
 	if (pins == NULL) { return kIOReturnNoMemory; }
 	OSArray *groups = OSArray::withCapacity(4);
@@ -486,12 +498,16 @@ PieGPIORockchip::setPinctrl(IORegistryEntry *config, const char *consumer)
 			for (unsigned i = 0; i < count; i++) {
 				if (!fByNumber[pins[i].bank]->available(pins[i].pin, consumer)) { return kIOReturnBusy; }
 			}
+			for (unsigned i = 0; i < count; i++) {
+				IOReturn result = fByNumber[pins[i].bank]->save(&pins[i]);
+				if (result != kIOReturnSuccess) { return result; }
+			}
 			for (unsigned i = 0; i < count; i++) { fByNumber[pins[i].bank]->reserve(&pins[i], consumer); }
 			for (unsigned i = 0; i < count; i++) {
-				IOReturn result = fByNumber[pins[i].bank]->configure(&pins[i]);
+				IOReturn result = fByNumber[pins[i].bank]->configure(&pins[i], consumer);
 				if (result != kIOReturnSuccess) {
-					for (unsigned j = 0; j < count; j++) {
-						if (pins[j].first) { fByNumber[pins[j].bank]->releaseLine(pins[j].pin); }
+					for (unsigned j = count; j-- > 0;) {
+						fByNumber[pins[j].bank]->rollback(&pins[j], j <= i, j < i);
 					}
 					return result;
 				}
@@ -723,8 +739,9 @@ bool
 PieGPIORockchipBank::available(unsigned pin, const char *consumer) const
 {
 	const Line &l = fLines[pin];
-	return !l.immutable && !l.fixedReservation && l.owner == NULL &&
-	       (!l.reserved || strncmp(l.consumer, consumer, sizeof(l.consumer)) == 0);
+	return !l.immutable && l.owner == NULL &&
+	       (!l.reserved || (strncmp(l.consumer, consumer, sizeof(l.consumer)) == 0 &&
+	       (!l.fixedReservation || l.keptHolder)));
 }
 
 IOReturn
@@ -755,6 +772,62 @@ PieGPIORockchipBank::prepare(PieRKPinSetting *s, const char *consumer)
 	return kIOReturnSuccess;
 }
 
+static IOReturn
+padRead(unsigned unit, PieRKPadField field, uint32_t *value)
+{
+	IOReturn ret = pie_rk_read(unit, field.offset, value);
+	if (ret == kIOReturnSuccess) { *value = (*value & field.mask) >> field.shift; }
+	return ret;
+}
+
+IOReturn
+PieGPIORockchipBank::save(PieRKPinSetting *s)
+{
+	if (fRegs == NULL) { return kIOReturnNotReady; }
+	uint32_t bit = 1U << s->pin;
+	s->was = fLines[s->pin];
+	s->wasRestore = (fRestore & bit) != 0;
+	s->wasSavedPull = fSavedPull[s->pin];
+	s->wasOutput = hwIsOutput(s->pin);
+	s->wasHigh = (readReg(PieRKHalfOffset(RK_GPIO_DR, s->pin)) & PieRKHalfBit(s->pin)) != 0;
+	s->wasPull = s->wasDrive = 0;
+	IOReturn ret = padRead(padUnit(), PieRKIOMUX(fBank, s->pin), &s->wasMux);
+	if (ret == kIOReturnSuccess && s->drive >= 0) {
+		ret = padRead(padUnit(), PieRKDrive(fBank, s->pin), &s->wasDrive);
+	}
+	if (ret == kIOReturnSuccess && s->bias != 0 && PieRKHasPull(fBank, s->pin)) {
+		ret = padRead(padUnit(), PieRKPull(fBank, s->pin), &s->wasPull);
+	}
+	return ret;
+}
+
+void
+PieGPIORockchipBank::rollback(const PieRKPinSetting *s, bool touched, bool configured)
+{
+	Line &l = fLines[s->pin];
+	uint32_t bit = 1U << s->pin;
+	bool disarmed = s->first || s->function != 0;
+	if (touched) {
+		if (disarmed) { hwSetEdges(s->pin, false, false); }
+		hwWrite(s->pin, s->wasHigh);
+		hwSetOutput(s->pin, s->wasOutput);
+		IOReturn ret = kIOReturnSuccess, r;
+		if (s->bias != 0 && PieRKHasPull(fBank, s->pin) &&
+		    (r = padWrite(PieRKPull(fBank, s->pin), s->wasPull)) != kIOReturnSuccess) { ret = r; }
+		if (s->drive >= 0 && (r = padWrite(PieRKDrive(fBank, s->pin), s->wasDrive)) != kIOReturnSuccess) { ret = r; }
+		if ((r = padWrite(PieRKIOMUX(fBank, s->pin), s->wasMux)) != kIOReturnSuccess) { ret = r; }
+		if (ret != kIOReturnSuccess) { IOLog("%s: pin %u rollback failed: 0x%x\n", getName(), s->pin, ret); }
+	}
+	l = s->was;
+	fRestore = s->wasRestore ? fRestore | bit : fRestore & ~bit;
+	fSavedPull[s->pin] = s->wasSavedPull;
+	if (l.kernelFn != NULL && disarmed) {
+		hwSetEdges(s->pin, l.kernelActiveLow ? l.kernelFalling : l.kernelRising,
+		    l.kernelActiveLow ? l.kernelRising : l.kernelFalling);
+	}
+	if (configured) { postInfo(s->pin, s->first ? kPieGPIOLineReleased : kPieGPIOLineConfigChanged); }
+}
+
 void
 PieGPIORockchipBank::reserve(const PieRKPinSetting *s, const char *consumer)
 {
@@ -777,9 +850,11 @@ PieGPIORockchipBank::reserve(const PieRKPinSetting *s, const char *consumer)
 }
 
 IOReturn
-PieGPIORockchipBank::configure(const PieRKPinSetting *s)
+PieGPIORockchipBank::configure(const PieRKPinSetting *s, const char *consumer)
 {
-	if (fLines[s->pin].immutable || fLines[s->pin].fixedReservation) { return kIOReturnBusy; }
+	const Line &l = fLines[s->pin];
+	if (!l.reserved || strncmp(l.consumer, consumer, sizeof(l.consumer)) != 0 || l.immutable ||
+	    (l.fixedReservation && !l.keptHolder)) { return kIOReturnBusy; }
 	IOReturn ret = kIOReturnSuccess;
 	if (s->function != 0) { hwSetOutput(s->pin, false); }
 	if (s->bias != 0 && !hwSetBias(s->pin, s->bias)) { return kIOReturnIOError; }
@@ -807,12 +882,12 @@ PieGPIORockchipBank::releaseLine(unsigned pin)
 	Line &l = fLines[pin];
 	if (l.immutable || !l.reserved || l.owner != NULL) { return kIOReturnSuccess; }
 	uint32_t bit = 1U << pin;
-	if (l.kernelFn != NULL || (!l.fixedReservation && (fRestore & bit) != 0)) { hwSetEdges(pin, false, false); }
+	if (l.kernelFn != NULL || (fRestore & bit) != 0) { hwSetEdges(pin, false, false); }
 	l.kernelFn = NULL;
 	l.kernelRefcon = NULL;
 	l.debounceDeadline = 0;
-	if (l.fixedReservation) { return kIOReturnSuccess; }
-	if ((fRestore & bit) != 0) {
+	bool restored = (fRestore & bit) != 0;
+	if (restored) {
 		if (fRegs == NULL) { return kIOReturnNotReady; }
 		hwSetOutput(pin, false);
 		if (PieRKHasPull(fBank, pin)) {
@@ -822,6 +897,16 @@ PieGPIORockchipBank::releaseLine(unsigned pin)
 		IOReturn ret = padWrite(PieRKIOMUX(fBank, pin), 0);
 		if (ret != kIOReturnSuccess) { return ret; }
 		fRestore &= ~bit;
+		l.peripheral = false;
+	}
+	if (l.fixedReservation) {
+		if (l.keptHolder) {
+			strlcpy(l.consumer, l.fixedConsumer, sizeof(l.consumer));
+			l.keptHolder = false;
+			restored = true;
+		}
+		if (restored) { postInfo(pin, kPieGPIOLineConfigChanged); }
+		return kIOReturnSuccess;
 	}
 	l.reserved = l.peripheral = false;
 	l.consumer[0] = '\0';

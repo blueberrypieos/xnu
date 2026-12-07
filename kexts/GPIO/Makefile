@@ -15,7 +15,7 @@ PIETOOLCHAIN ?= /usr/lib/pietoolchain
 
 KEXT := piegpio
 KEXT_SOURCES := PieGPIOController.cpp PieGPIOUserClient.cpp PieGPIOBCM2711.cpp PieGPIORP1.cpp \
-	PieGPIOBrcmstb.cpp PieGPIORockchip.cpp
+	PieGPIOBrcmstb.cpp PieGPIORockchip.cpp PieGPIOSunxi.cpp
 KEXT_CXXFLAGS := -Wall -Wextra -Werror -Wno-inconsistent-missing-override -Wno-unused-parameter \
 	-I$(CURDIR)/include
 include $(PIETOOLCHAIN)/toolchain/kernel/kext.mk

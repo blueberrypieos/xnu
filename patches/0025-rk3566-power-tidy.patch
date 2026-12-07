@@ -1,0 +1,43 @@
+Description: RK3566 unused blocks off at boot
+ Add the RK3566 power tidy driver to the build and match it on the clock
+ unit.
+Author: The Blueberry Pie OS Authors
+Forwarded: not-needed
+Last-Update: 2026-12-07
+--- a/xnu/iokit/KernelConfigTables.cpp
++++ b/xnu/iokit/KernelConfigTables.cpp
+@@ -36,6 +36,7 @@
+ /* Modified 2026-12-03: H700 USB host support (APSL 2.0 section 2.2(b)). */
+ /* Modified 2026-12-04: H700 register access and PMIC support (APSL 2.0 section 2.2(b)). */
+ /* Modified 2026-12-04: H700 SMHC1 SDIO host (APSL 2.0 section 2.2(b)). */
++/* Modified 2026-12-05: RK3566 unused blocks off at boot (APSL 2.0 section 2.2(b)). */
+ /* Modified 2026-12-06: Manage RK3566 graphics domains and clocks (APSL 2.0 section 2.2(b)). */
+ /*
+  * NOTICE: This file was modified by SPARTA, Inc. in 2005 to introduce
+@@ -166,6 +167,12 @@ const char * gIOKernelConfigTables =
+     "     'IOProviderClass' = IOPlatformDevice;"
+     "     'IONameMatch'     = 'rockchip,rk3568-usb2phy';"
+     "   },"
++    "   {"
++    "     'IOClass'         = RKPowerTidy;"
++    "     'IOProviderClass' = IOPlatformDevice;"
++    "     'IONameMatch'     = 'rockchip,rk3568-cru';"
++    "     'IOMatchCategory' = RKPowerTidy;"
++    "   },"
+ #endif
+ #if !CONFIG_H700
+     "   {"
+--- a/xnu/iokit/conf/files.arm64
++++ b/xnu/iokit/conf/files.arm64
+@@ -28,2 +28,3 @@
+ # Modified 2026-12-04: H700 SMHC1 SDIO host (APSL 2.0 section 2.2(b)).
++# Modified 2026-12-05: RK3566 unused blocks off at boot (APSL 2.0 section 2.2(b)).
+ iokit/Families/IONVRAM/IONVRAMController.cpp				optional iokitcpp
+@@ -56,6 +57,7 @@ iokit/Drivers/rpi/BootDisplay.cpp					optional config_rpi
+ iokit/Drivers/rockchip/RKTSADC.cpp				optional config_pie_hardware
+ iokit/Drivers/rockchip/RKUSB2PHY.cpp				optional config_pie_hardware
+ iokit/Drivers/rockchip/RKEHCI.cpp				optional config_pie_hardware
++iokit/Drivers/rockchip/RKPowerTidy.cpp				optional config_pie_hardware
+ iokit/Drivers/rpi/RPiPCIe.cpp					optional config_pie_hardware
+ iokit/Drivers/rpi/RPiMIP.cpp					optional config_pie_hardware
+ iokit/Drivers/rpi/RP1.cpp					optional config_pie_hardware

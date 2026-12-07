@@ -79,11 +79,18 @@ protected:
 	virtual IOReturn sdioData(uint32_t arg, void *buf, uint32_t blksz, uint32_t nblk, bool write, uint32_t *r5) = 0;
 	virtual void sdioInterruptEnable(bool on) = 0;
 	virtual void sdioRecover(void) = 0;
+	/* Called once with the bus claimed after the first successful card initialization. */
+	virtual void sdioCardReady(uint16_t vendor, uint16_t device) { (void)vendor; (void)device; }
 
 	uint32_t sdioClock;
 
 	bool sdioStartBus(void);
 	void sdioStopBus(void);
+	/* Nonblocking stop request and idle query; timed drain retains function nubs on timeout. */
+	void sdioRequestStop(void);
+	bool sdioBusIdle(void);
+	bool sdioStopBus(uint32_t timeoutMS);
+	bool sdioTryInterrupt(void);
 	void sdioInterrupt(void);
 	bool sdioDead(void) { return dead; }
 
@@ -94,11 +101,12 @@ private:
 	IOLock *busLock;
 	thread_t busOwner;
 	IOLock *irqLock;
-	bool irqPending;
+	bool irqPending, irqClaimLogged;
 	bool resetPending;
 	uint8_t resetAsked;
 	bool stopping;
 	bool polling;
+	bool boundedShutdown, stopRequested;
 	int threadsRunning;
 	bool dead;
 	int recoveries;
@@ -127,6 +135,7 @@ private:
 	static void initThread(void *arg, wait_result_t wr);
 	static void irqThread(void *arg, wait_result_t wr);
 	void threadDone(void);
+	bool stoppingRequested(void);
 };
 
 #endif

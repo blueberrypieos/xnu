@@ -1,0 +1,45 @@
+Description: H700 register access, TWI and AXP717 power management
+ Enable the H700 SoC register interface, PMIC bus and power-key driver.
+Author: The Blueberry Pie OS Authors
+Forwarded: not-needed
+Last-Update: 2026-12-07
+--- a/xnu/iokit/KernelConfigTables.cpp
++++ b/xnu/iokit/KernelConfigTables.cpp
+@@ -34,6 +34,7 @@
+ /* Modified 2026-11-29: RK3566 thermal observations (APSL 2.0 section 2.2(b)). */
+ /* Modified 2026-12-03: H700 platform support (APSL 2.0 section 2.2(b)). */
+ /* Modified 2026-12-03: H700 USB host support (APSL 2.0 section 2.2(b)). */
++/* Modified 2026-12-04: H700 register access and PMIC support (APSL 2.0 section 2.2(b)). */
+ /* Modified 2026-12-06: Manage RK3566 graphics domains and clocks (APSL 2.0 section 2.2(b)). */
+ /*
+  * NOTICE: This file was modified by SPARTA, Inc. in 2005 to introduce
+@@ -87,6 +88,16 @@ const char * gIOKernelConfigTables =
+     "     'IOProviderClass' = IOPlatformDevice;"
+     "     'IONameMatch'     = 'allwinner,sun50i-h616-ehci';"
+     "   },"
++    "   {"
++    "     'IOClass'         = H700TWI;"
++    "     'IOProviderClass' = IOPlatformDevice;"
++    "     'IONameMatch'     = ('allwinner,sun50i-h616-i2c', 'allwinner,sun6i-a31-i2c');"
++    "   },"
++    "   {"
++    "     'IOClass'         = AXP717;"
++    "     'IOProviderClass' = IOPlatformDevice;"
++    "     'IONameMatch'     = 'x-powers,axp717';"
++    "   },"
+ #endif
+ #if !CONFIG_H700
+     "   {"
+--- a/xnu/iokit/conf/files.arm64
++++ b/xnu/iokit/conf/files.arm64
+@@ -26,2 +26,3 @@
+ # Modified 2026-12-03: H700 USB host support (APSL 2.0 section 2.2(b)).
++# Modified 2026-12-04: H700 register access and PMIC support (APSL 2.0 section 2.2(b)).
+ iokit/Families/IONVRAM/IONVRAMController.cpp				optional iokitcpp
+@@ -66,3 +67,6 @@ iokit/Drivers/usb/PIEUSBMassStorage.cpp			optional config_pie_hardware
+ iokit/Drivers/nvme/PIENVMe.cpp				optional config_pie_hardware
+ iokit/Drivers/allwinner/H700MMC.cpp             optional config_h700
+ iokit/Drivers/allwinner/H700EHCI.cpp            optional config_h700
++iokit/Drivers/allwinner/H700SoC.cpp             optional config_h700
++iokit/Drivers/allwinner/H700TWI.cpp             optional config_h700
++iokit/Drivers/allwinner/AXP717.cpp              optional config_h700

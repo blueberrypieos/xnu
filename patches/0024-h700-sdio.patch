@@ -1,0 +1,40 @@
+Description: H700 SMHC1 SDIO host
+ Enable the internal wireless slot through the shared SDIO bus.
+Author: The Blueberry Pie OS Authors
+Forwarded: not-needed
+Last-Update: 2026-12-07
+--- a/xnu/iokit/KernelConfigTables.cpp
++++ b/xnu/iokit/KernelConfigTables.cpp
+@@ -35,6 +35,7 @@
+ /* Modified 2026-12-03: H700 platform support (APSL 2.0 section 2.2(b)). */
+ /* Modified 2026-12-03: H700 USB host support (APSL 2.0 section 2.2(b)). */
+ /* Modified 2026-12-04: H700 register access and PMIC support (APSL 2.0 section 2.2(b)). */
++/* Modified 2026-12-04: H700 SMHC1 SDIO host (APSL 2.0 section 2.2(b)). */
+ /* Modified 2026-12-06: Manage RK3566 graphics domains and clocks (APSL 2.0 section 2.2(b)). */
+ /*
+  * NOTICE: This file was modified by SPARTA, Inc. in 2005 to introduce
+@@ -78,6 +79,12 @@ const char * gIOKernelConfigTables =
+     "     'IONameMatch'     = ('arm,psci-1.0', 'arm,psci-0.2', 'arm,psci');"
+     "   },"
+ #if CONFIG_H700
++    "   {"
++    "     'IOClass'         = H700SDIO;"
++    "     'IOProviderClass' = IOPlatformDevice;"
++    "     'IONameMatch'     = 'allwinner,sun50i-h616-mmc';"
++    "     'IOProbeScore'    = 100:32;"
++    "   },"
+     "   {"
+     "     'IOClass'         = H700MMC;"
+     "     'IOProviderClass' = IOPlatformDevice;"
+--- a/xnu/iokit/conf/files.arm64
++++ b/xnu/iokit/conf/files.arm64
+@@ -27,2 +27,3 @@
+ # Modified 2026-12-04: H700 register access and PMIC support (APSL 2.0 section 2.2(b)).
++# Modified 2026-12-04: H700 SMHC1 SDIO host (APSL 2.0 section 2.2(b)).
+ iokit/Families/IONVRAM/IONVRAMController.cpp				optional iokitcpp
+@@ -70,3 +71,5 @@ iokit/Drivers/allwinner/H700EHCI.cpp            optional config_h700
+ iokit/Drivers/allwinner/H700SoC.cpp             optional config_h700
+ iokit/Drivers/allwinner/H700TWI.cpp             optional config_h700
+ iokit/Drivers/allwinner/AXP717.cpp              optional config_h700
++iokit/Drivers/allwinner/H700SDIO.cpp            optional config_h700
++iokit/Drivers/sdmmc/PIESDIO.cpp                 optional config_h700

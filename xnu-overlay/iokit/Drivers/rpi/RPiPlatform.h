@@ -167,6 +167,7 @@ int64_t rpi_psci_call(uint64_t fn, uint64_t arg0, uint64_t arg1, uint64_t arg2);
 
 void rpi_watchdog_early_start(IOService *nub);
 void rpi_watchdog_halt(void);
+void rpi_watchdog_restart(void);
 void rpi_watchdog_panic(void);
 
 /*

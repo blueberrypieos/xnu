@@ -73,6 +73,9 @@ class EHCIController : public PIEUSBHost
 	bool portsChanged, stopping, threadRunning;
 	uint32_t portDevice[16];
 	uint32_t holdHub, holdPort;
+#if defined(ARM64_BOARD_CONFIG_H700)
+	bool portOverCurrent[16];
+#endif
 
 	uint32_t r32(uintptr_t base, uint32_t off) { return *(volatile uint32_t *)(base + off); }
 	void w32(uintptr_t base, uint32_t off, uint32_t v) { *(volatile uint32_t *)(base + off) = v; }

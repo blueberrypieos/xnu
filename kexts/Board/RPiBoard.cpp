@@ -2,8 +2,8 @@
  * SPDX-License-Identifier: BSD-2-Clause
  * Copyright (c) 2026 The Blueberry Pie OS Authors
  *
- * RPiBoard: the board's LEDs and its power button, as the device tree
- * describes them (Linux's gpio-leds and gpio-keys).
+ * RPiBoard: the board's LEDs, its power button and the Pi 4's display
+ * blank. GPIO wiring follows the device tree's gpio-leds and gpio-keys.
  *
  * The LEDs: the gpio-leds node's children whose names say act or pwr,
  * each on a GPIO line (gpios = <phandle line flags>, flags bit 0 active
@@ -30,8 +30,14 @@
  * calls back at its edges (kPieGPIORequestEdges); once the line has held
  * for the key's debounce-interval (at least 20 ms), a press does what
  * hw.powerbutton.action says: halt (the default: init, sent SIGUSR2,
- * shuts down as halt(8) does), log or none. hw.powerbutton: present,
- * action, presses, and test_press (root: 1 acts as a press does).
+ * shuts down as halt(8) does), log, none or key. The button is an input
+ * device ("Power Button"); with key, each press and release is reported
+ * as KEY_POWER, for a daemon to act on. hw.powerbutton: present, action,
+ * presses, and test_press (root: 1 acts as a press does).
+ *
+ * The display: hw.display.blank (root) blanks the Pi 4's firmware screen
+ * and unblanks it, through BLANK_SCREEN 0x00040002 {state}. Reads on the
+ * Pi 5 return 0; writes return ENODEV. Unloading restores a blanked screen.
  *
  * The firmware's expander is not QEMU's (its revision says): there the
  * expander's LEDs are left alone.
@@ -40,6 +46,7 @@
 #include <IOKit/IOCommandGate.h>
 #include <IOKit/IOKitKeysPrivate.h>
 #include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
 #include <IOKit/IOMessage.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOService.h>
@@ -54,6 +61,8 @@
 #include <sys/sysctl.h>
 
 #include <pie/rpi.h>
+#include <dev/evdev/evdev.h>
+#include <dev/evdev/input.h>
 
 #include "PieGPIOKernel.h"
 
@@ -62,7 +71,7 @@ enum {
 	FW_VIDEOCORE_SINCE = 1546300800,        /* 2019-01-01 UTC: older than any BCM2711 or BCM2712 firmware */
 	FW_GET_GPIO_STATE = 0x00030041, FW_SET_GPIO_STATE = 0x00038041,
 	FW_EXP_GPIO_BASE = 128,
-	KEY_POWER = 116,
+	FW_BLANK_SCREEN = 0x00040002,
 	TICK_MS = 50,
 	BUTTON_MIN_DEBOUNCE_MS = 20,
 	/* The BCM2711's GPIO (GPSET0/1, GPCLR0/1) and the BCM2712 GIO bank's DATA. */
@@ -72,8 +81,8 @@ enum {
 enum { TRIG_NONE, TRIG_ON, TRIG_DISK, TRIG_HEARTBEAT, TRIG_COUNT };
 static const char *const kTriggerNames[TRIG_COUNT] = { "none", "default-on", "disk", "heartbeat" };
 
-enum { ACTION_HALT, ACTION_LOG, ACTION_NONE, ACTION_COUNT };
-static const char *const kActionNames[ACTION_COUNT] = { "halt", "log", "none" };
+enum { ACTION_HALT, ACTION_LOG, ACTION_NONE, ACTION_KEY, ACTION_COUNT };
+static const char *const kActionNames[ACTION_COUNT] = { "halt", "log", "none", "key" };
 
 /* The heartbeat's pattern, in 50 ms ticks of a second: on, off, on, off. */
 static inline bool
@@ -117,18 +126,25 @@ public:
 	int setTrigger(unsigned i, int trigger);
 	int setAction(int action);
 	void press(const char *why);
+	void report(bool down);
+	int setBlank(bool blank);
+	bool blankSupported(void) const { return fBlankSupported; }
 
 	LED fLEDs[LED_COUNT];
 	bool fButton;
 	int fAction;
 	uint64_t fPresses;
 	IOCommandGate *fGate;
+	struct evdev_dev *fKeyDev;
+	bool fKeyShown, fBlank;
 
 private:
 	IOWorkLoop *fWorkLoop;
+	IOLock *fDisplayLock;
 	IOTimerEventSource *fTimer, *fButtonTimer;
 	IONotifier *fHaltNotifier;
 	bool fQEMU, fSysctls, fHalting, fPressed;
+	bool fBlankSupported;
 	bool fGateAdded, fTimerAdded, fButtonTimerAdded, fClaimed;
 	unsigned fPhase;
 	uint64_t fDiskOps;
@@ -254,14 +270,19 @@ RPiBoard::start(IOService *provider)
 	}
 	if (!OSCompareAndSwapPtr(NULL, this, &sBoard)) { return false; }
 	fClaimed = true;
+	IORegistryEntry *root = IORegistryEntry::fromPath("/", gIODTPlane);
+	fBlankSupported = root != NULL && dtString(root, "compatible", "brcm,bcm2711") &&
+	    !dtString(root, "compatible", "brcm,bcm2712");
+	OSSafeReleaseNULL(root);
 	uint32_t revision = 0;
 	fQEMU = RPiFirmwareProperty(FW_GET_FIRMWARE_REVISION, &revision, sizeof(revision)) != kIOReturnSuccess ||
 	    revision < FW_VIDEOCORE_SINCE;
+	fDisplayLock = IOLockAlloc();
 	fWorkLoop = IOWorkLoop::workLoop();
 	fGate = fWorkLoop != NULL ? IOCommandGate::commandGate(this) : NULL;
 	fTimer = fWorkLoop != NULL ? IOTimerEventSource::timerEventSource(this, timerFired) : NULL;
 	fButtonTimer = fWorkLoop != NULL ? IOTimerEventSource::timerEventSource(this, buttonTimerFired) : NULL;
-	if (fGate == NULL || fTimer == NULL || fButtonTimer == NULL) { return false; }
+	if (fDisplayLock == NULL || fGate == NULL || fTimer == NULL || fButtonTimer == NULL) { return false; }
 	if (fWorkLoop->addEventSource(fGate) != kIOReturnSuccess) { return false; }
 	fGateAdded = true;
 	if (fWorkLoop->addEventSource(fTimer) != kIOReturnSuccess) { return false; }
@@ -286,6 +307,8 @@ RPiBoard::start(IOService *provider)
 		fTimer->setTimeoutMS(TICK_MS);
 		return kIOReturnSuccess;
 	});
+	IOLog("RPiBoard: ACT %s, PWR %s, button %s\n", fLEDs[LED_ACT].present ? "ready" : "absent",
+	    fLEDs[LED_PWR].present ? "ready" : "absent", fButton ? "ready" : "absent");
 	return true;
 }
 
@@ -302,8 +325,21 @@ RPiBoard::cleanup(void)
 			return kIOReturnSuccess;
 		});
 	}
+	if (fGateAdded && fBlank && setBlank(false) != 0) {
+		IOLog("RPiBoard: display unblank failed\n");
+	}
 	/* Never hold our gate while waiting for the GPIO callback workloop. */
 	if (fButton) { PieGPIOReleaseAll("pwr_button"); fButton = false; }
+	if (fKeyDev != NULL) {
+		if (fGateAdded) {
+			fGate->runActionBlock(^IOReturn {
+				report(false);
+				return kIOReturnSuccess;
+			});
+		}
+		evdev_free(fKeyDev);
+		fKeyDev = NULL;
+	}
 	if (fGateAdded) {
 		/* An in-flight edge may have rearmed this timer before release finished. */
 		fGate->runActionBlock(^IOReturn {
@@ -342,6 +378,7 @@ RPiBoard::free(void)
 	OSSafeReleaseNULL(fButtonTimer);
 	OSSafeReleaseNULL(fGate);
 	OSSafeReleaseNULL(fWorkLoop);
+	if (fDisplayLock != NULL) { IOLockFree(fDisplayLock); fDisplayLock = NULL; }
 	super::free();
 }
 
@@ -359,7 +396,7 @@ RPiBoard::findLEDs(void)
 		int which = name == NULL ? -1 : contains(name, "act") ? LED_ACT : contains(name, "pwr") ? LED_PWR : -1;
 		if (which < 0 || fLEDs[which].present || gpios == NULL || gpios->getLength() < 12) {
 			if (name != NULL && which < 0) {
-				IOLog("RPiBoard: LED %s: neither act nor pwr, left alone\n", name);
+				IOLog("RPiBoard: LED %.24s: unknown name\n", name);
 			}
 			continue;
 		}
@@ -371,12 +408,11 @@ RPiBoard::findLEDs(void)
 		IORegistryEntry *gpio = PieGPIOCopyNodeForPHandle(OSReadBigInt32(l.cells, 0));
 		l.firmware = gpio != NULL && dtString(gpio, "compatible", "raspberrypi,firmware-gpio");
 		if (l.firmware && fQEMU) {
-			IOLog("RPiBoard: LED %s: on the firmware's GPIO expander, which QEMU's firmware is not; left alone\n",
-			    name);
+			IOLog("RPiBoard: LED %.24s: QEMU expander skipped\n", name);
 		} else if (l.firmware) {
 			l.present = true;
 		} else if ((l.controller = PieGPIOCopyController(OSReadBigInt32(l.cells, 0), kPieGPIOWaitNs)) == NULL) {
-			IOLog("RPiBoard: LED %s: no GPIO controller for it (piegpio not loaded?)\n", name);
+			IOLog("RPiBoard: LED %.24s: no GPIO controller\n", name);
 		} else {
 			l.present = true;
 		}
@@ -385,8 +421,6 @@ RPiBoard::findLEDs(void)
 			if (!l.set) { l.present = false; OSSafeReleaseNULL(l.controller); OSSafeReleaseNULL(gpio); continue; }
 			/* Panic writes are permitted only after the LED pin was claimed. */
 			if (which == LED_ACT && !l.firmware) { setUpPanic(l); }
-			IOLog("RPiBoard: LED %s: %s line %u%s, %s\n", name, l.firmware ? "the firmware's expander" : "GPIO",
-			    l.line, l.activeLow ? " (active low)" : "", kTriggerNames[l.trigger]);
 		}
 		OSSafeReleaseNULL(gpio);
 	}
@@ -413,7 +447,8 @@ RPiBoard::initialState(LED &l, IORegistryEntry *node)
 			}
 		}
 		if (!known) {
-			IOLog("RPiBoard: LED %s: trigger %.*s unknown here, none\n", l.consumer, (int)strnlen(s, t->getLength()), s);
+			size_t length = strnlen(s, t->getLength());
+			IOLog("RPiBoard: unknown trigger %.*s\n", (int)(length < 24 ? length : 24), s);
 		}
 	}
 	bool on = l.trigger == TRIG_ON || (l.trigger == TRIG_NONE && dtString(node, "default-state", "on"));
@@ -471,7 +506,7 @@ RPiBoard::drive(LED &l, bool on)
 	}
 	if (ret != kIOReturnSuccess) {
 		if (!l.set) {
-			IOLog("RPiBoard: LED %s: setting it failed: 0x%x\n", l.consumer, ret);
+			IOLog("RPiBoard: LED %.24s: write failed %x\n", l.consumer, ret);
 		}
 		return;
 	}
@@ -532,8 +567,6 @@ RPiBoard::setTrigger(unsigned i, int trigger)
 		}
 		return kIOReturnSuccess;
 	});
-	IOLog("RPiBoard: LED %s: trigger %s (hw.led.%s.trigger)\n", fLEDs[i].consumer, kTriggerNames[trigger],
-	    kLEDNames[i]);
 	return 0;
 }
 
@@ -657,7 +690,7 @@ RPiBoard::findButton(void)
 		IOReturn ret = PieGPIORequestLineEdges(fButtonCells, true, true, "pwr_button", buttonEdge, this,
 		    kPieGPIOWaitNs);
 		if (ret != kIOReturnSuccess) {
-			IOLog("RPiBoard: power button (line %u): its edges cannot be had: 0x%x\n",
+			IOLog("RPiBoard: button line %u: edges failed %x\n",
 			    OSReadBigInt32(fButtonCells, 4), ret);
 			continue;
 		}
@@ -665,8 +698,21 @@ RPiBoard::findButton(void)
 		bool v = false;
 		PieGPIOGetLine(fButtonCells, &v, 0);
 		fPressed = v;
-		IOLog("RPiBoard: power button: line %u, debounce %u ms, %s\n", OSReadBigInt32(fButtonCells, 4),
-		    fDebounceMs, kActionNames[fAction]);
+		fKeyDev = evdev_alloc();
+		if (fKeyDev != NULL) {
+			evdev_set_name(fKeyDev, "Power Button");
+			evdev_set_phys(fKeyDev, "pwr_button");
+			evdev_set_id(fKeyDev, BUS_HOST, 0, 0, 0);
+			evdev_support_event(fKeyDev, EV_SYN);
+			evdev_support_event(fKeyDev, EV_KEY);
+			evdev_support_key(fKeyDev, KEY_POWER);
+			int err = evdev_register(fKeyDev);
+			if (err != 0) {
+				IOLog("RPiBoard: button input failed %d\n", err);
+				evdev_free(fKeyDev);
+				fKeyDev = NULL;
+			}
+		}
 	}
 	OSSafeReleaseNULL(children);
 }
@@ -699,7 +745,12 @@ RPiBoard::buttonSettled(void)
 	if (PieGPIOGetLine(fButtonCells, &v, 0) != kIOReturnSuccess) {
 		return;
 	}
-	if (v && !fPressed) {
+	if (fAction == ACTION_KEY) {
+		if (v != fPressed) {
+			fPresses += v;
+			report(v);
+		}
+	} else if (v && !fPressed) {
 		press("pressed");
 	}
 	fPressed = v;
@@ -707,10 +758,55 @@ RPiBoard::buttonSettled(void)
 
 /* On the work loop. */
 void
+RPiBoard::report(bool down)
+{
+	if (fKeyDev == NULL || down == fKeyShown) {
+		return;
+	}
+	evdev_push_key(fKeyDev, KEY_POWER, down);
+	evdev_sync(fKeyDev);
+	fKeyShown = down;
+}
+
+int
+RPiBoard::setBlank(bool blank)
+{
+	if (!fBlankSupported) {
+		return ENODEV;
+	}
+	IOLockLock(fDisplayLock);
+	uint32_t state = blank, responseLength = 0;
+	bool answered = false;
+	IOReturn ret = RPiFirmwarePropertyResponse(FW_BLANK_SCREEN, &state, sizeof(state),
+	    &answered, &responseLength);
+	if (ret == kIOReturnSuccess) {
+		if (!answered || responseLength != sizeof(state) || state > 1) {
+			ret = kIOReturnIOError;
+		} else {
+			ret = fGate->runActionBlock(^IOReturn {
+				fBlank = state != 0;
+				return state == (uint32_t)blank ? kIOReturnSuccess : kIOReturnIOError;
+			});
+		}
+	}
+	IOLockUnlock(fDisplayLock);
+	return ret == kIOReturnSuccess ? 0 : EIO;
+}
+
+/* On the work loop. */
+void
 RPiBoard::press(const char *why)
 {
+	if (fAction == ACTION_KEY && fKeyShown) {
+		return;
+	}
 	fPresses++;
 	if (fAction == ACTION_NONE) {
+		return;
+	}
+	if (fAction == ACTION_KEY) {
+		report(true);
+		report(false);
 		return;
 	}
 	if (fAction == ACTION_LOG || fHalting) {
@@ -729,11 +825,19 @@ RPiBoard::setAction(int action)
 	if (action < 0 || action >= ACTION_COUNT) {
 		return EINVAL;
 	}
-	fGate->runActionBlock(^IOReturn {
+	IOReturn ret = fGate->runActionBlock(^IOReturn {
+		if (action == ACTION_KEY && fKeyDev == NULL) {
+			return kIOReturnNoDevice;
+		}
+		if (action != ACTION_KEY) {
+			report(false);
+		}
 		fAction = action;
 		return kIOReturnSuccess;
 	});
-	IOLog("RPiBoard: power button: %s (hw.powerbutton.action)\n", kActionNames[action]);
+	if (ret != kIOReturnSuccess) {
+		return ENODEV;
+	}
 	return 0;
 }
 
@@ -846,15 +950,44 @@ SYSCTL_NODE(_hw, OID_AUTO, powerbutton, CTLFLAG_RW | CTLFLAG_LOCKED, NULL, "the 
 SYSCTL_PROC(_hw_powerbutton, OID_AUTO, present, CTLTYPE_QUAD | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, PB_PRESENT,
     sysctl_button, "Q", "1: the board has one (gpio-keys, KEY_POWER)");
 SYSCTL_PROC(_hw_powerbutton, OID_AUTO, action, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, PB_ACTION,
-    sysctl_button, "A", "halt, log or none");
+    sysctl_button, "A", "halt, log, none or key");
 SYSCTL_PROC(_hw_powerbutton, OID_AUTO, presses, CTLTYPE_QUAD | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, PB_PRESSES,
     sysctl_button, "Q", "presses since the driver loaded");
 SYSCTL_PROC(_hw_powerbutton, OID_AUTO, test_press, CTLTYPE_QUAD | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, PB_TEST,
     sysctl_button, "Q", "1: act as a press does");
 
+static int
+sysctl_blank(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
+{
+	RPiBoard *b = sBoard;
+	if (b == NULL) {
+		return ENOENT;
+	}
+	if (req->newptr != USER_ADDR_NULL && !b->blankSupported()) { return ENODEV; }
+	int v = 0;
+	int *value = &v;
+	b->fGate->runActionBlock(^IOReturn {
+		*value = b->fBlank;
+		return kIOReturnSuccess;
+	});
+	int err = sysctl_handle_int(oidp, &v, 0, req);
+	if (err != 0 || req->newptr == USER_ADDR_NULL) {
+		return err;
+	}
+	if (v != 0 && v != 1) {
+		return EINVAL;
+	}
+	return b->setBlank(v != 0);
+}
+
+SYSCTL_NODE(_hw, OID_AUTO, display, CTLFLAG_RW | CTLFLAG_LOCKED, NULL, "the firmware's display");
+SYSCTL_PROC(_hw_display, OID_AUTO, blank, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
+    sysctl_blank, "I", "Pi 4: 1 blanks the firmware screen; Pi 5: reads 0, writes ENODEV");
+
 static struct sysctl_oid *const sCommonOIDs[] = {
 	&sysctl__hw_led, &sysctl__hw_powerbutton, &sysctl__hw_powerbutton_present, &sysctl__hw_powerbutton_action,
-	&sysctl__hw_powerbutton_presses, &sysctl__hw_powerbutton_test_press,
+	&sysctl__hw_powerbutton_presses, &sysctl__hw_powerbutton_test_press, &sysctl__hw_display,
+	&sysctl__hw_display_blank,
 };
 static struct sysctl_oid *const sLEDOIDs[LED_COUNT][4] = {
 	{ &sysctl__hw_led_act, &sysctl__hw_led_act_brightness, &sysctl__hw_led_act_trigger, &sysctl__hw_led_act_toggles },

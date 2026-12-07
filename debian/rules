@@ -11,7 +11,7 @@ KX   := $(W)/kexts
 BOOT := usr/lib/blueberry-pie-os/boot
 EXT  := System/Library/Extensions
 DEV  := usr/lib/blueberry-pie-os/kernel
-SOCS := bcm2711 bcm2712 rk3566
+SOCS := bcm2711 bcm2712 rk3566 h700
 T    := $(CURDIR)/debian/build/tree
 PATCHED := IONetworkingFamily IOSerialFamily msdosfs openzfs
 
@@ -35,6 +35,7 @@ KEXT_OSO := -Wl,-oso_prefix,$(CURDIR)/
 KEXT_NOTICE := KEXT_LDFLAGS="-Wl,-sectcreate,__TEXT,__source,$(CURDIR)/debian/kext-source-notice.txt $(KEXT_OSO)"
 
 PI_SOCS := bcm2711 bcm2712
+LEGACY_SOCS := $(PI_SOCS) rk3566
 EARLY := PIEWatchdog PIERandom@pi PIERTC@pi PIEDMA@pi piegpio msdosfs IONetworkingFamily \
 	PIEEthernet@pi PIEThermal@pi PIEBoard@pi IOSerialFamily PIESerial@pi PIECPUFreq@pi
 
@@ -66,21 +67,22 @@ install:
 	PIE_REPRO_SOURCE=$(T)/src KERNEL_BUILD=$(KB) KEXT_OBJ=$(KX)/IONetworkingFamily $(KEXT_NOTICE) $(K)/build-ionetworking-kext.sh
 	PIE_REPRO_SOURCE=$(T)/src KERNEL_BUILD=$(KB) KEXT_OBJ=$(KX)/msdosfs $(KEXT_NOTICE) $(K)/build-msdosfs-kext.sh
 	PIE_REPRO_SOURCE=$(T)/src KERNEL_BUILD=$(KB) KEXT_OBJ=$(KX)/IOSerialFamily $(KEXT_NOTICE) $(K)/build-ioserial-kext.sh
-	$(call KEXT,PIEBoard,Board,RPiBoard.cpp,$(PIEGPIO))
-	$(call KEXT,PIECPUFreq,CPUFreq,RPiCPUFreq.cpp)
-	$(call KEXT,PIEDMA,DMA,DMAController.cpp DMABCM2835.cpp DMADWAxi.cpp,-I$(CURDIR)/kexts/DMA/include)
+	$(call KEXT,PIEBoard,Board,RPiBoard.cpp,$(PIEGPIO),,$(LEGACY_SOCS))
+	$(call KEXT,PIECPUFreq,CPUFreq,RPiCPUFreq.cpp,,,$(LEGACY_SOCS))
+	$(call KEXT,PIEDMA,DMA,DMAController.cpp DMABCM2835.cpp DMADWAxi.cpp,-I$(CURDIR)/kexts/DMA/include,,$(LEGACY_SOCS))
 	$(call KEXT,piegpio,GPIO,PieGPIOController.cpp PieGPIOUserClient.cpp PieGPIOBCM2711.cpp PieGPIORP1.cpp \
-		PieGPIOBrcmstb.cpp PieGPIORockchip.cpp,$(PIEGPIO),,$(SOCS))
-	$(call KEXT,PIEEthernet,Ethernet,RPiGENET.cpp RPiGEM.cpp RPiPHY.cpp VirtioMMIONet.cpp,,$(KX)/IONetworkingFamily)
+		PieGPIOBrcmstb.cpp PieGPIORockchip.cpp PieGPIOSunxi.cpp,$(PIEGPIO))
+	$(call KEXT,PIEEthernet,Ethernet,RPiGENET.cpp RPiGEM.cpp RPiPHY.cpp VirtioMMIONet.cpp,,$(KX)/IONetworkingFamily,$(LEGACY_SOCS))
 	$(call KEXT,PIEUSBEthernet,USBEthernet,RTLUSBEthernet.cpp,-Wall -Werror -Wno-inconsistent-missing-override,$(KX)/IONetworkingFamily)
-	$(call KEXT,PIERTC,RTC,RPiRTC.cpp)
-	$(call KEXT,PIERandom,Random,RPiRNG200.cpp)
-	$(call KEXT,PIESerial,Serial,RPiPL011Serial.cpp,$(PIEGPIO),$(KX)/IOSerialFamily)
-	$(call KEXT,PIEThermal,Thermal,RPiThermal.cpp,$(PIEGPIO))
+	$(call KEXT,PIERTC,RTC,RPiRTC.cpp,,,$(LEGACY_SOCS))
+	$(call KEXT,PIERandom,Random,RPiRNG200.cpp,,,$(LEGACY_SOCS))
+	$(call KEXT,PIESerial,Serial,RPiPL011Serial.cpp,$(PIEGPIO),$(KX)/IOSerialFamily,$(LEGACY_SOCS))
+	$(call KEXT,PIEThermal,Thermal,RPiThermal.cpp,$(PIEGPIO),,$(LEGACY_SOCS))
 	$(call KEXT,PIEWatchdog,Watchdog,RPiWatchdog.cpp)
 	python3 $(CURDIR)/src/pieboot/mkbundle.py -o $(W)/xnu.bundle \
 		-k "bcm2712=$(patsubst $(CURDIR)/%,%,$(call KERNEL,bcm2712)):brcm,bcm2712:brcm,bcm2712d0+16k,lse,pan" \
 		-k "rk3566=$(patsubst $(CURDIR)/%,%,$(call KERNEL,rk3566)):rockchip,rk3566+16k,lse,pan" \
+		-k "h700=$(patsubst $(CURDIR)/%,%,$(call KERNEL,h700)):allwinner,sun50i-h700:allwinner,sun50i-h616:allwinner,sun50i-h618" \
 		-k "bcm2711=$(patsubst $(CURDIR)/%,%,$(call KERNEL,bcm2711))"
 	install -D -m 644 $(W)/xnu.bundle $(ROOT)/$(BOOT)/xnu.bundle
 	set -e; for soc in $(SOCS); do \

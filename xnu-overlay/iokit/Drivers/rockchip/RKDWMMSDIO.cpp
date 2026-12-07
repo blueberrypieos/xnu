@@ -3,6 +3,7 @@
  * Copyright (c) 2026 The Blueberry Pie OS Authors
  */
 
+#include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOFilterInterruptEventSource.h>
@@ -42,7 +43,10 @@ class RKDWMMSDIO : public PIESDIOHost
 	RKRegulators *supply;
 	IOWorkLoop *workLoop;
 	IOFilterInterruptEventSource *intSource;
+	IOBufferMemoryDescriptor *descriptorMemory, *bounceMemory;
+	IOMemoryMap *descriptorMap, *bounceMap;
 	RKDWSdioCore core;
+	bool dmaLogged;
 	bool bound;
 	bool clocksPrepared;
 	bool controllerOn;
@@ -56,6 +60,11 @@ class RKDWMMSDIO : public PIESDIOHost
 	static void writeRegister(void *cookie, uint32_t offset, uint32_t value);
 	static uint64_t timeMicroseconds(void *cookie);
 	static void pauseMicroseconds(void *cookie, uint32_t usec);
+	static void barrier(void *cookie) { (void)cookie; __builtin_arm_dsb(0xf); }
+	static bool allocateDMA(IOService *provider, uint32_t size, IOBufferMemoryDescriptor **memory,
+	    IOMemoryMap **mapping, uint32_t *address);
+	bool prepareDMA(IOService *provider);
+	void freeDMA(void);
 	static bool cell(IORegistryEntry *node, const char *name, unsigned index, uint32_t *value);
 	static IORegistryEntry *reference(IORegistryEntry *node, const char *name);
 	static bool compatible(IORegistryEntry *node, const char *name);
@@ -244,6 +253,58 @@ RKDWMMSDIO::findPower(IOService *provider)
 }
 
 bool
+RKDWMMSDIO::allocateDMA(IOService *provider, uint32_t size, IOBufferMemoryDescriptor **memory,
+    IOMemoryMap **mapping, uint32_t *address)
+{
+	*memory = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
+	    kIODirectionInOut | kIOMemoryPhysicallyContiguous | kIOMapWriteCombineCache, size, 0xfffff000ULL);
+	if (*memory == NULL || (*memory)->performOperation(kIOMemoryIncoherentIOFlush, 0, size) != kIOReturnSuccess) {
+		return false;
+	}
+	*mapping = (*memory)->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapWriteCombineCache);
+	if (*mapping == NULL || (*mapping)->getLength() < size || (*mapping)->getVirtualAddress() == 0) {
+		return false;
+	}
+	IOByteCount length = 0;
+	uint64_t physical = (*memory)->getPhysicalSegment(0, &length, kIOMemoryMapperNone);
+	uint64_t bus = 0, end = 0;
+	if (length < size || !RPiDMAAddress(provider, physical, &bus) ||
+	    !RPiDMAAddress(provider, physical + size - 1, &end) || bus + size > (1ULL << 32) ||
+	    end != bus + size - 1 || (bus & 3) != 0) {
+		return false;
+	}
+	*address = (uint32_t)bus;
+	return true;
+}
+
+bool
+RKDWMMSDIO::prepareDMA(IOService *provider)
+{
+	uint32_t list = 0, bounce = 0;
+	if (allocateDMA(provider, 4 * RKDWSdioCore::DescriptorWords * RKDWSdioCore::DMADescriptors,
+	    &descriptorMemory, &descriptorMap, &list) &&
+	    allocateDMA(provider, RKDWSdioCore::DMABufferSize, &bounceMemory, &bounceMap, &bounce) &&
+	    core.setDMA((volatile uint32_t *)descriptorMap->getVirtualAddress(), list,
+	    (uint8_t *)bounceMap->getVirtualAddress(), bounce)) {
+		return true;
+	}
+	freeDMA();
+	return false;
+}
+
+void
+RKDWMMSDIO::freeDMA(void)
+{
+	if (core.dmaHeld()) {
+		return;
+	}
+	OSSafeReleaseNULL(bounceMap);
+	OSSafeReleaseNULL(descriptorMap);
+	OSSafeReleaseNULL(bounceMemory);
+	OSSafeReleaseNULL(descriptorMemory);
+}
+
+bool
 RKDWMMSDIO::verifySupply(void)
 {
 	uint64_t started = timeMicroseconds(NULL);
@@ -402,7 +463,21 @@ IOReturn
 RKDWMMSDIO::sdioData(uint32_t argument, void *buffer, uint32_t block, uint32_t count,
     bool write, uint32_t *r5)
 {
-	return result(core.transfer(argument, buffer, block, count, write, r5));
+	bool dma = core.dmaEnabled();
+	IOReturn ret = result(core.transfer(argument, buffer, block, count, write, r5));
+	if (dma && !core.dmaEnabled() && !dmaLogged) {
+		dmaLogged = true;
+		const uint32_t *r = core.dmaReport();
+		if (core.dmaHeld()) {
+			IOLog("RKDWMMSDIO: DMA stop failed; data I/O blocked\n");
+		} else {
+			IOLog("RKDWMMSDIO: DMA failed; PIO from now on\n");
+		}
+		IOLog("RKDWMMSDIO: events 0x%x dma 0x%x\n", r[0], r[1]);
+		IOLog("RKDWMMSDIO: mode 0x%x descriptor 0x%x\n", r[2], r[3]);
+		IOLog("RKDWMMSDIO: status 0x%x\n", r[4]);
+	}
+	return ret;
 }
 
 void
@@ -476,8 +551,12 @@ RKDWMMSDIO::start(IOService *provider)
 		return false;
 	}
 	RKApplyPinctrl(provider, "RKDWMMSDIO");
-	RKDWSdioIO access = { this, readRegister, writeRegister, timeMicroseconds, pauseMicroseconds };
+	RKDWSdioIO access = { this, readRegister, writeRegister, timeMicroseconds, pauseMicroseconds, barrier };
 	core.bind(access, 256, busHz);
+	uint32_t pio = 0;
+	if (!PE_parse_boot_argn("pie_sdio_pio", &pio, sizeof(pio)) || pio == 0) {
+		(void)prepareDMA(provider);
+	}
 	bound = true;
 	core.interruptEnable(false);
 	workLoop = IOWorkLoop::workLoop();
@@ -505,7 +584,8 @@ RKDWMMSDIO::start(IOService *provider)
 		releaseClocks();
 		return false;
 	}
-	IOLog("RKDWMMSDIO: RG353V internal WiFi, %u kHz source, PIO, fixed 1.8 V signaling\n", busHz / 1000);
+	IOLog("RKDWMMSDIO: RG353V internal WiFi, %u kHz source, %s, fixed 1.8 V signaling\n", busHz / 1000,
+	    core.dmaEnabled() ? (core.dmaWide() ? "64-bit DMA" : "32-bit DMA") : "PIO");
 	return true;
 }
 
@@ -544,6 +624,7 @@ RKDWMMSDIO::free(void)
 	removeInterrupt();
 	releaseClocks();
 	OSSafeReleaseNULL(workLoop);
+	freeDMA();
 	OSSafeReleaseNULL(supply);
 	OSSafeReleaseNULL(supplyNode);
 	OSSafeReleaseNULL(powerMap);

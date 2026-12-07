@@ -15,8 +15,8 @@ Priority: required
 Depends: base-files (>= 6), kext-tools (>= 2)
 Breaks: blueberry-pie-os-boot (<< 1.3)
 Provides: pie-zfs-abi (= 2.4), pie-console-copy-abi (= 2)
-Description: the xnu kernels for the Pi 4, the Pi 5 and the RK3566
- xnu's DEVELOPMENT kernels for the BCM2711, BCM2712 and RK3566, for the
+Description: the xnu kernels for the Pi 4, the Pi 5, the RK3566 and the H700
+ xnu's DEVELOPMENT kernels for the BCM2711, BCM2712, RK3566 and H700, for the
  boot partition, in one bundle that pieboot loads. With them come the kexts
  the kernel loads first: the networking, serial and FAT families and the
  board's drivers.

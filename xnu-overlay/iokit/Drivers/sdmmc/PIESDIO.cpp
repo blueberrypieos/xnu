@@ -4,6 +4,9 @@
  */
 
 #include <IOKit/IOLib.h>
+#include <IOKit/IOPlatformExpert.h>
+#include <kern/clock.h>
+#include <mach/mach_time.h>
 #include <libkern/OSByteOrder.h>
 #include <pexpert/pexpert.h>
 #include <sys/errno.h>
@@ -34,10 +37,27 @@ OSDefineMetaClassAndAbstractStructors(PIESDIOHost, IOService);
 
 #pragma mark Bus
 
+bool
+PIESDIOHost::stoppingRequested(void)
+{
+	return __atomic_load_n(&stopRequested, __ATOMIC_ACQUIRE) ||
+	       (boundedShutdown && IOPMRootDomainGetWillShutdown());
+}
+
 int
 PIESDIOHost::claimBus(void)
 {
-	IOLockLock(busLock);
+	if (boundedShutdown) {
+		uint64_t end;
+		clock_interval_to_deadline(5000, kMillisecondScale, &end);
+		for (;;) {
+			if (stoppingRequested()) { return ENXIO; }
+			if (IOLockTryLock(busLock)) { break; }
+			if (mach_absolute_time() >= end) { return ETIMEDOUT; }
+			IOSleep(1);
+		}
+		if (stoppingRequested()) { IOLockUnlock(busLock); return ENXIO; }
+	} else { IOLockLock(busLock); }
 	busOwner = current_thread();
 	return 0;
 }
@@ -61,7 +81,7 @@ PIESDIOHost::io52(unsigned fn, uint32_t addr, bool write, uint8_t value, uint8_t
 	uint32_t resp[4] = { 0, 0, 0, 0 };
 	uint32_t arg = (write ? 1U << 31 : 0) | ((fn & 7) << 28) | ((addr & 0x1ffff) << 9) | (write ? value : 0);
 
-	if (dead) {
+	if (dead || stoppingRequested()) {
 		return ENXIO;
 	}
 	IOReturn ret = sdioCommand(52, arg, kSDIORespR5, resp);
@@ -90,8 +110,14 @@ PIESDIOHost::transfer(PIESDIOFunction *f, uint32_t addr, uint8_t *buf, uint32_t 
 	if (ret == kIOReturnSuccess && !(r5 & R5_ERRORS)) {
 		return 0;
 	}
-	IOLog("%s: CMD53 %s of %u bytes, function %u at 0x%x, failed: 0x%x, R5 0x%x\n", getName(),
-	    write ? "write" : "read", len, f->number, addr, ret, r5);
+	if (getProperty("pie,short-sdio-log") == kOSBooleanTrue) {
+		IOLog("%s: CMD53 %s, %u bytes\n", getName(), write ? "write" : "read", len);
+		IOLog("%s: function %u at %x\n", getName(), f->number, addr);
+		IOLog("%s: CMD53 failed: %x, R5 %x\n", getName(), ret, r5);
+	} else {
+		IOLog("%s: CMD53 %s of %u bytes, function %u at 0x%x, failed: 0x%x, R5 0x%x\n", getName(),
+		    write ? "write" : "read", len, f->number, addr, ret, r5);
+	}
 	recover(f->number);
 	return ret == kIOReturnTimeout ? ETIMEDOUT : EIO;
 }
@@ -102,7 +128,7 @@ PIESDIOHost::io53(PIESDIOFunction *f, uint32_t addr, void *buf, size_t len, bool
 	uint8_t *p = (uint8_t *)buf;
 	uint32_t bs = f->blockSize;
 
-	if (dead) {
+	if (dead || stoppingRequested()) {
 		return ENXIO;
 	}
 	if (bs == 0) {
@@ -133,6 +159,7 @@ PIESDIOHost::io53(PIESDIOFunction *f, uint32_t addr, void *buf, size_t len, bool
 void
 PIESDIOHost::recover(unsigned fn)
 {
+	if (stoppingRequested()) { return; }
 	sdioRecover();
 	if (io52(0, CCCR_ABORT, true, (uint8_t)(fn & 7), NULL) == 0) {
 		return;
@@ -155,7 +182,7 @@ PIESDIOHost::recover(unsigned fn)
 bool
 PIESDIOHost::reinitCard(PIESDIOFunction *asker)
 {
-	if (dead) {
+	if (dead || stoppingRequested()) {
 		return false;
 	}
 	if (!polling) {
@@ -306,8 +333,13 @@ PIESDIOHost::setHandler(PIESDIOFunction *f, void (*handler)(void *), void *arg)
 			err = io52(0, CCCR_INT_ENABLE, true, reg, NULL);
 		}
 		if (err != 0) {
-			IOLog("%s: function %u's interrupt enable did not clear: %d; setting the card up again\n", getName(),
-			    f->number, err);
+			if (getProperty("pie,short-sdio-log") == kOSBooleanTrue) {
+				IOLog("%s: function %u interrupt disable failed: %d\n", getName(), f->number, err);
+				IOLog("%s: setting the card up again\n", getName());
+			} else {
+				IOLog("%s: function %u's interrupt enable did not clear: %d; setting the card up again\n", getName(),
+				    f->number, err);
+			}
 			return reinitCard() ? 0 : err;
 		}
 	} else {
@@ -355,6 +387,7 @@ PIESDIOHost::resetCard(PIESDIOFunction *f)
 unsigned
 PIESDIOHost::cardGeneration(void)
 {
+	if (stoppingRequested()) { return 0; }
 	IOLockLock(irqLock);
 	unsigned g = dead ? 0 : generation;
 	IOLockUnlock(irqLock);
@@ -369,9 +402,11 @@ void
 PIESDIOHost::announceReset(uint8_t skip)
 {
 	for (unsigned fn = 1; fn <= kSDIOMaxFunctions; fn++) {
+		if (stoppingRequested()) { break; }
 		IOLockLock(irqLock);
 		PIESDIOFunction *f = funcs[fn];
 		void (*handler)(void *) = f != NULL && !(skip & (1U << fn)) ? f->resetHandler : NULL;
+		if (stoppingRequested()) { handler = NULL; }
 		void *arg = f != NULL ? f->resetArg : NULL;
 		if (handler != NULL) {
 			f->resetThread = current_thread();
@@ -449,6 +484,7 @@ PIESDIOHost::initCard(void)
 	uint32_t resp[4];
 	uint8_t v = 0;
 
+	if (stoppingRequested()) { return false; }
 	if (!sdioPowerUp() || !sdioSetClock(kSDIOClockInitHz)) {
 		IOLog("%s: the host did not power up\n", getName());
 		return false;
@@ -508,7 +544,14 @@ PIESDIOHost::initCard(void)
 	}
 
 	bool wide = false;
-	if (io52(0, CCCR_BUS_IF, false, 0, &v) == 0 &&
+	if (getProperty("pie,sdio-force-1bit") == kOSBooleanTrue) {
+		if (io52(0, CCCR_BUS_IF, false, 0, &v) != 0 ||
+		    io52(0, CCCR_BUS_IF, true, (uint8_t)(v & ~BUS_IF_WIDTH_MASK), NULL) != 0 ||
+		    io52(0, CCCR_BUS_IF, false, 0, &v) != 0 || (v & BUS_IF_WIDTH_MASK)) {
+			IOLog("%s: the card did not select a 1-bit bus\n", getName());
+			return false;
+		}
+	} else if (io52(0, CCCR_BUS_IF, false, 0, &v) == 0 &&
 	    io52(0, CCCR_BUS_IF, true, (uint8_t)((v & ~BUS_IF_WIDTH_MASK) | BUS_IF_WIDTH_4), NULL) == 0) {
 		sdioSetBusWidth4();
 		wide = true;
@@ -533,10 +576,12 @@ PIESDIOHost::initCard(void)
 			}
 		}
 	}
-	IOLog("%s: SDIO card, RCA 0x%04x, CCCR 0x%02x, capabilities 0x%02x, %u function%s%s, CIS 0x%x, "
-	    "ID %04x:%04x, %u kHz, %s bus%s\n", getName(), rca, cccrRevision, cardCaps, functions,
-	    functions == 1 ? "" : "s", memory ? " and memory" : "", commonCIS, vendor, device, sdioClock / 1000,
-	    wide ? "4-bit" : "1-bit", hs ? ", high speed" : "");
+	if (getProperty("pie,short-sdio-log") != kOSBooleanTrue) {
+		IOLog("%s: SDIO card, RCA 0x%04x, CCCR 0x%02x, capabilities 0x%02x, %u function%s%s, CIS 0x%x, "
+		    "ID %04x:%04x, %u kHz, %s bus%s\n", getName(), rca, cccrRevision, cardCaps, functions,
+		    functions == 1 ? "" : "s", memory ? " and memory" : "", commonCIS, vendor, device, sdioClock / 1000,
+		    wide ? "4-bit" : "1-bit", hs ? ", high speed" : "");
+	}
 	return true;
 }
 
@@ -579,8 +624,10 @@ PIESDIOHost::publishFunctions(void)
 		f->setProperty("SDIODeviceID", fd, 32);
 		f->setProperty("SDIOFunction", fn, 32);
 		f->setProperty("SDIOInterfaceClass", iface & 0xf, 32);
-		IOLog("%s: function %u: interface class %u, CIS 0x%x, ID %04x:%04x, block %u of at most %u\n", getName(),
-		    fn, iface & 0xf, cis, fv, fd, f->blockSize, maxBlock);
+		if (getProperty("pie,short-sdio-log") != kOSBooleanTrue) {
+			IOLog("%s: function %u: interface class %u, CIS 0x%x, ID %04x:%04x, block %u of at most %u\n", getName(),
+			    fn, iface & 0xf, cis, fv, fd, f->blockSize, maxBlock);
+		}
 		if (!f->attach(this)) {
 			f->release();
 			continue;
@@ -616,7 +663,20 @@ PIESDIOHost::dispatch(void)
 	uint8_t pending = 0;
 	unsigned only = 0, count = 0;
 
-	claimBus();
+	int error = claimBus();
+	if (error != 0) {
+		IOLockLock(irqLock);
+		bool retry = !stopping && !stoppingRequested();
+		bool log = retry && error == ETIMEDOUT && !irqClaimLogged;
+		if (retry) {
+			irqPending = true;
+			IOLockWakeup(irqLock, &irqPending, true);
+		}
+		if (log) { irqClaimLogged = true; }
+		IOLockUnlock(irqLock);
+		if (log) { IOLog("%s: interrupt bus claim timed out\n", getName()); }
+		return;
+	}
 	IOLockLock(irqLock);
 	bool reset = resetPending;
 	if (reset) {
@@ -640,6 +700,7 @@ PIESDIOHost::dispatch(void)
 			pending = 0;
 		}
 		for (unsigned fn = 1; fn <= functions; fn++) {
+			if (stoppingRequested()) { break; }
 			PIESDIOFunction *f = funcs[fn];
 			if (!(pending & (1U << fn)) || f == NULL || f->handler == NULL) {
 				continue;
@@ -672,10 +733,15 @@ PIESDIOHost::irqThread(void *arg, wait_result_t wr)
 			IOSleep(2);
 		}
 		IOLockLock(self->irqLock);
-		while (!self->polling && !self->irqPending && !self->resetPending && !self->stopping) {
-			IOLockSleep(self->irqLock, &self->irqPending, THREAD_UNINT);
+		while (!self->polling && !self->irqPending && !self->resetPending && !self->stopping &&
+		    !self->stoppingRequested()) {
+			if (self->boundedShutdown) {
+				uint64_t end;
+				clock_interval_to_deadline(10, kMillisecondScale, &end);
+				IOLockSleepDeadline(self->irqLock, &self->irqPending, end, THREAD_UNINT);
+			} else { IOLockSleep(self->irqLock, &self->irqPending, THREAD_UNINT); }
 		}
-		stop = self->stopping;
+		stop = self->stopping || self->stoppingRequested();
 		reset = self->resetPending;
 		asked = reset ? self->resetAsked : 0;
 		irq = self->irqPending || self->polling;
@@ -706,18 +772,22 @@ PIESDIOHost::initThread(void *arg, wait_result_t wr)
 
 	bool ok = false;
 	for (int tries = 0; tries < 3 && !ok; tries++) {
+		if (self->stoppingRequested()) { break; }
 		if (tries > 0) {
-			IOSleep(1000);
+			if (self->boundedShutdown) {
+				for (unsigned n = 0; n < 100 && !self->stoppingRequested(); n++) { IOSleep(10); }
+			} else { IOSleep(1000); }
 			IOLockLock(self->irqLock);
-			bool stop = self->stopping;
+			bool stop = self->stopping || self->stoppingRequested();
 			IOLockUnlock(self->irqLock);
 			if (stop) {
 				break;
 			}
 		}
-		self->claimBus();
+		if (self->claimBus() != 0) { break; }
 		ok = self->initCard();
 		if (ok) {
+			self->sdioCardReady(self->vendor, self->device);
 			IOLockLock(self->irqLock);
 			self->generation = 1;
 			IOLockUnlock(self->irqLock);
@@ -727,12 +797,12 @@ PIESDIOHost::initThread(void *arg, wait_result_t wr)
 	}
 	if (ok) {
 		for (unsigned fn = 1; fn <= kSDIOMaxFunctions; fn++) {
-			if (self->funcs[fn] != NULL) {
+			if (!self->stoppingRequested() && self->funcs[fn] != NULL) {
 				self->funcs[fn]->registerService();
 			}
 		}
 		IOLockLock(self->irqLock);
-		bool start = !self->stopping;
+		bool start = !self->stopping && !self->stoppingRequested();
 		if (start) {
 			self->threadsRunning++;
 		}
@@ -766,6 +836,8 @@ PIESDIOHost::sdioStartBus(void)
 
 	busLock = IOLockAlloc();
 	irqLock = IOLockAlloc();
+	boundedShutdown = getProperty("pie,bounded-sdio-shutdown") == kOSBooleanTrue;
+	irqClaimLogged = false;
 	if (busLock == NULL || irqLock == NULL) {
 		return false;
 	}
@@ -778,6 +850,60 @@ PIESDIOHost::sdioStartBus(void)
 		return false;
 	}
 	thread_deallocate(thread);
+	return true;
+}
+
+void
+PIESDIOHost::sdioRequestStop(void)
+{
+	__atomic_store_n(&stopRequested, true, __ATOMIC_RELEASE);
+	if (irqLock != NULL && IOLockTryLock(irqLock)) {
+		stopping = true;
+		IOLockWakeup(irqLock, &irqPending, false);
+		IOLockUnlock(irqLock);
+	}
+}
+
+bool
+PIESDIOHost::sdioBusIdle(void)
+{
+	if (irqLock != NULL) {
+		if (!IOLockTryLock(irqLock)) { return false; }
+		bool idle = threadsRunning == 0;
+		IOLockUnlock(irqLock);
+		if (!idle) { return false; }
+	}
+	if (busLock != NULL) {
+		if (!IOLockTryLock(busLock)) { return false; }
+		IOLockUnlock(busLock);
+	}
+	return true;
+}
+
+bool
+PIESDIOHost::sdioStopBus(uint32_t timeoutMS)
+{
+	sdioRequestStop();
+	uint64_t end;
+	clock_interval_to_deadline(timeoutMS, kMillisecondScale, &end);
+	while (!sdioBusIdle()) {
+		if (IOPMRootDomainGetWillShutdown() || mach_absolute_time() >= end) { return false; }
+		IOSleep(1);
+	}
+	if (IOPMRootDomainGetWillShutdown()) { return false; }
+	for (unsigned fn = 1; fn <= kSDIOMaxFunctions; fn++) { OSSafeReleaseNULL(funcs[fn]); }
+	return true;
+}
+
+bool
+PIESDIOHost::sdioTryInterrupt(void)
+{
+	if (stoppingRequested() || irqLock == NULL || !IOLockTryLock(irqLock)) { return false; }
+	if (!stoppingRequested()) {
+		irqPending = true;
+		IOLockWakeup(irqLock, &irqPending, true);
+	}
+	IOLockUnlock(irqLock);
 	return true;
 }
 

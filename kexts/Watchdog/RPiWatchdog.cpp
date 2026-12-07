@@ -100,6 +100,8 @@ enum {
 	FW_VIDEOCORE_SINCE = 1546300800,        /* 2019-01-01 UTC: older than any BCM2711 or BCM2712 firmware */
 	DW_CR = 0x00, DW_CR_EN = 0x1, DW_CR_RMOD = 0x2, DW_TORR = 0x04, DW_CCVR = 0x08, DW_CRR = 0x0c, DW_CRR_KICK = 0x76,
 	DW_REGS_SIZE = 0x10, DW_TOP_MAX = 15,
+	SUN_CTRL = 0x10, SUN_CFG = 0x14, SUN_MODE = 0x18, SUN_REGS_SIZE = 0x1c,
+	SUN_RELOAD = (0xa57U << 1) | 1U, SUN_ENABLE = 1U,
 };
 
 #define kDWClockHz      24000000ULL
@@ -140,9 +142,10 @@ private:
 	IOTimerEventSource *fTimer;
 	IONotifier *fHaltNotifier;
 	uint64_t fUserDeadline;
+	uint64_t fPetTime;
 	char fUserName[32];
-	bool fQEMU, fExpiring, fSysctls, fDW;
-	bool fOwnInstance, fGateAdded, fTimerAdded, fUserShutdown, fUserSet, fBootDue;
+	bool fQEMU, fExpiring, fSysctls, fDW, fSun6i;
+	bool fOwnInstance, fGateAdded, fTimerAdded, fUserShutdown, fUserSet, fBootDue, fRestarting;
 	volatile bool fStopping;
 	thread_t volatile fInternal;
 
@@ -152,10 +155,24 @@ private:
 	bool
 	hardwareArmed(void)
 	{
-		return fDW ? (rd(DW_CR) & DW_CR_EN) != 0 : (rd(PM_RSTC) & PM_RSTC_WRCFG) == PM_RSTC_WRCFG_FULL_RESET;
+		return fSun6i ? (rd(SUN_MODE) & SUN_ENABLE) != 0 : fDW ? (rd(DW_CR) & DW_CR_EN) != 0 :
+		       (rd(PM_RSTC) & PM_RSTC_WRCFG) == PM_RSTC_WRCFG_FULL_RESET;
 	}
-	uint32_t maxTimeoutS(void) const { return fDW ? kDWMaxTimeoutS : kMaxTimeoutS; }
-	uint32_t periodS(void) const { return fDW ? (uint32_t)((1ULL << (16 + dwTop(fTimeoutS))) / kDWClockHz) : fTimeoutS; }
+	uint32_t maxTimeoutS(void) const { return fSun6i ? 16U : fDW ? kDWMaxTimeoutS : kMaxTimeoutS; }
+	uint32_t
+	periodS(void) const
+	{
+		if (fSun6i) {
+			uint32_t interval = sunInterval(fTimeoutS);
+			return interval <= 6 ? interval : 2 * interval - 6;
+		}
+		return fDW ? (uint32_t)((1ULL << (16 + dwTop(fTimeoutS))) / kDWClockHz) : fTimeoutS;
+	}
+	static uint32_t
+	sunInterval(uint32_t s)
+	{
+		return s <= 6 ? s : s <= 8 ? 7 : s <= 10 ? 8 : s <= 12 ? 9 : s <= 14 ? 10 : 11;
+	}
 	static uint32_t
 	dwTop(uint32_t s)
 	{
@@ -188,7 +205,12 @@ RPiWatchdog::start(IOService *provider)
 {
 	fMap = provider->mapDeviceMemoryWithIndex(0, kIOMapInhibitCache);
 	fDW = IODTMatchNubWithKeys(provider, "'snps,dw-wdt'");
-	if (fMap == NULL || fMap->getLength() < (fDW ? DW_REGS_SIZE : PM_REGS_SIZE)) {
+	fSun6i = IODTMatchNubWithKeys(provider, "('allwinner,sun50i-h616-wdt', 'allwinner,sun6i-a31-wdt')");
+	if (fMap == NULL || fMap->getLength() < (fSun6i ? SUN_REGS_SIZE : fDW ? DW_REGS_SIZE : PM_REGS_SIZE) ||
+	    (fSun6i && fMap->getPhysicalAddress() != 0x030090a0)) {
+		if (fSun6i) {
+			IOLog("H700: watchdog refuses register map\n");
+		}
 		IOLog("RPiWatchdog: cannot map its registers\n");
 		return false;
 	}
@@ -206,7 +228,7 @@ RPiWatchdog::start(IOService *provider)
 	uint32_t bootArg = 1;
 	PE_parse_boot_argn("pie_watchdog", &bootArg, sizeof(bootArg));
 	uint32_t revision = 0;
-	fQEMU = !fDW && (RPiFirmwareProperty(FW_GET_FIRMWARE_REVISION, &revision, sizeof(revision)) != kIOReturnSuccess ||
+	fQEMU = !fSun6i && !fDW && (RPiFirmwareProperty(FW_GET_FIRMWARE_REVISION, &revision, sizeof(revision)) != kIOReturnSuccess ||
 	    revision < FW_VIDEOCORE_SINCE);
 
 	fWorkLoop = IOWorkLoop::workLoop();
@@ -244,7 +266,8 @@ RPiWatchdog::start(IOService *provider)
 	}
 
 	fGate->runActionBlock(^IOReturn {
-		uint32_t rstc = rd(fDW ? DW_CR : PM_RSTC), wdog = rd(fDW ? DW_TORR : PM_WDOG);
+		uint32_t rstc = rd(fSun6i ? SUN_MODE : fDW ? DW_CR : PM_RSTC);
+		uint32_t wdog = rd(fSun6i ? SUN_CFG : fDW ? DW_TORR : PM_WDOG);
 		if (fQEMU && hardwareArmed()) {
 			IOLog("RPiWatchdog: firmware revision check failed (%u), but the watchdog is armed, so not QEMU's\n",
 			    revision);
@@ -254,23 +277,31 @@ RPiWatchdog::start(IOService *provider)
 			IOLog("RPiWatchdog: firmware revision %u is not the VideoCore's (QEMU's: 346337, whose model "
 			    "resets at once when armed); not armed\n", revision);
 		} else if (bootArg == 0) {
-			IOLog("RPiWatchdog: pie_watchdog=0; not armed\n");
+			if (fSun6i) { IOLog("H700: watchdog disabled\n"); }
+			else { IOLog("RPiWatchdog: pie_watchdog=0; not armed\n"); }
 			/* One the bootloader armed (BOOT_WATCHDOG_TIMEOUT) would reset the board unpetted. */
 			if (fDW && hardwareArmed()) {
 				IOLog("RPiWatchdog: pie_watchdog=0, but this watchdog cannot be disarmed once armed\n");
 				arm();
 			} else if (hardwareArmed()) {
 				disarm();
-				IOLog("RPiWatchdog: found armed (RSTC 0x%08x, WDOG 0x%08x); disarmed\n", rstc, wdog);
+				if (!fSun6i) {
+					IOLog("RPiWatchdog: found armed (RSTC 0x%08x, WDOG 0x%08x); disarmed\n", rstc, wdog);
+				}
 			}
 		} else {
-			if (kernelHad) {
+			if (!fSun6i && kernelHad) {
 				IOLog("RPiWatchdog: taken over from the kernel\n");
-			} else if (hardwareArmed()) {
+			} else if (!fSun6i && hardwareArmed()) {
 				IOLog("RPiWatchdog: found armed (0x%08x, 0x%08x)\n", rstc, wdog);
 			}
 			arm();
-			IOLog("RPiWatchdog: armed, %u s, set again every %u ms\n", periodS(), kPetMs);
+			if (fSun6i) {
+				if (bootDeadline != 0) { IOLog("H700: watchdog %u s, boot deadline %u s\n", periodS(), bootS); }
+				else { IOLog("H700: watchdog armed %u s\n", periodS()); }
+			} else {
+				IOLog("RPiWatchdog: armed, %u s, set again every %u ms\n", periodS(), kPetMs);
+			}
 		}
 		if (bootDeadline != 0 && !fUserSet && !fUserShutdown && !fStopping) {
 			fUserS = bootS;
@@ -278,7 +309,7 @@ RPiWatchdog::start(IOService *provider)
 			fUserPid = 0;
 			fBootDue = true;
 			strlcpy(fUserName, "pie_watchdog_boot", sizeof(fUserName));
-			IOLog("RPiWatchdog: the boot deadline of %u s is now a check-in due\n", bootS);
+			if (!fSun6i) { IOLog("RPiWatchdog: the boot deadline of %u s is now a check-in due\n", bootS); }
 		}
 		updateState();
 		fTimer->setTimeoutMS(kPetMs);
@@ -365,6 +396,14 @@ RPiWatchdog::free(void)
 void
 RPiWatchdog::pet(void)
 {
+	if (fSun6i) {
+		dwWr(SUN_CFG, (rd(SUN_CFG) & ~3U) | 1U);
+		dwWr(SUN_MODE, (rd(SUN_MODE) & ~0xf0U) | (sunInterval(fTimeoutS) << 4) | SUN_ENABLE);
+		dwWr(SUN_CTRL, SUN_RELOAD);
+		fPetTime = mach_absolute_time();
+		fPets++;
+		return;
+	}
 	if (fDW) {
 		uint32_t top = dwTop(fTimeoutS);
 		dwWr(DW_TORR, (top << 4) | top);
@@ -389,6 +428,12 @@ RPiWatchdog::arm(void)
 void
 RPiWatchdog::disarm(void)
 {
+	if (fSun6i) {
+		dwWr(SUN_MODE, rd(SUN_MODE) & ~SUN_ENABLE);
+		fArmed = false;
+		fExpiring = false;
+		return;
+	}
 	if (fDW) {
 		dwWr(DW_TORR, (DW_TOP_MAX << 4) | DW_TOP_MAX);
 		dwWr(DW_CRR, DW_CRR_KICK);
@@ -415,7 +460,7 @@ RPiWatchdog::updateState(void)
 void
 RPiWatchdog::tick(void)
 {
-	if (fStopping) {
+	if (fStopping || fRestarting) {
 		return;
 	}
 	if (fArmed && !fExpiring) {
@@ -511,6 +556,11 @@ RPiWatchdog::haltRestart(void *target, void *, UInt32 messageType, IOService *, 
 			me->disarm();
 			me->updateState();
 		}
+		if (messageType == kIOMessageSystemWillRestart && me->fSun6i && me->fArmed) {
+			me->fTimeoutS = me->maxTimeoutS();
+			me->pet();
+			me->fRestarting = true;
+		}
 		return kIOReturnSuccess;
 	});
 	return kIOReturnSuccess;
@@ -587,8 +637,15 @@ RPiWatchdog::remainingMs(void)
 	int ms = -1, *out = &ms;        /* by pointer: kxld has no block runtime for byref captures */
 	fGate->runActionBlock(^IOReturn {
 		if (fArmed && hardwareArmed()) {
-			*out = fDW ? (int)((uint64_t)rd(DW_CCVR) * 1000 / kDWClockHz) :
-			    (int)(((uint64_t)(rd(PM_WDOG) & PM_WDOG_TIME) * 1000) >> 16);
+			if (fSun6i) {
+				uint64_t ns;
+				absolutetime_to_nanoseconds(mach_absolute_time() - fPetTime, &ns);
+				uint64_t elapsed = ns / 1000000, period = periodS() * 1000ULL;
+				*out = elapsed < period ? (int)(period - elapsed) : 0;
+			} else {
+				*out = fDW ? (int)((uint64_t)rd(DW_CCVR) * 1000 / kDWClockHz) :
+				    (int)(((uint64_t)(rd(PM_WDOG) & PM_WDOG_TIME) * 1000) >> 16);
+			}
 		}
 		return kIOReturnSuccess;
 	});

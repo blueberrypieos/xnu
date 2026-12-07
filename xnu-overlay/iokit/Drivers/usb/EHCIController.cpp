@@ -29,6 +29,10 @@ enum {
 	PORT_W1C = PORT_CSC | PORT_PEC | PORT_OCC, PORT_LINE_K = 1,
 };
 
+#if defined(ARM64_BOARD_CONFIG_H700)
+enum { PORT_OC = 1U << 4 };
+#endif
+
 /* Link pointers, queue heads and transfer descriptors. */
 enum {
 	LINK_T = 1U << 0, LINK_QH = 1U << 1,
@@ -411,7 +415,12 @@ EHCIController::controllerDied(const char *why, uint32_t sts)
 	IOLockWakeup(waitLock, &waitEvents, false);
 	IOLockUnlock(waitLock);
 	if (first && !stopping) {
+#if defined(ARM64_BOARD_CONFIG_H700)
+		IOLog("H700: EHCI %s\n", why);
+		IOLog("H700: EHCI stopped USBSTS %08x DMA kept\n", sts);
+#else
 		IOLog("EHCI: %s, USBSTS 0x%08x; the controller takes no more requests, and its memory is kept\n", why, sts);
+#endif
 	}
 }
 
@@ -1231,8 +1240,10 @@ EHCIController::attachDevice(uint8_t rootPort, uint8_t depth)
 		IOLog("EHCI: address %u: configuration unreadable\n", slot);
 	} else if (controlTransfer(slot, 0x00, 9, cfg[5], 0, 0, NULL, NULL) == kIOReturnSuccess) {
 		configured = true;
+#if !defined(ARM64_BOARD_CONFIG_H700)
 		IOLog("EHCI: port %u depth %u: %04x:%04x, class %02x, high speed, address %u\n", rootPort, depth,
 		    OSReadLittleInt16(dev, 8), OSReadLittleInt16(dev, 10), dev[4], slot);
+#endif
 		if (dev[4] == 9) {
 			setupHub(slot);
 		}
@@ -1299,7 +1310,9 @@ EHCIController::detachDevice(uint32_t slot)
 	IOLockUnlock(lock);
 	if (holdHub == slot) {
 		holdHub = 0;
+#if !defined(ARM64_BOARD_CONFIG_H700)
 		IOLog("EHCI: address %u: gone; enumeration resumes\n", slot);
+#endif
 	}
 }
 
@@ -1321,7 +1334,9 @@ EHCIController::setupHub(uint32_t slot)
 	IOSleep(powerDelay > 100 ? powerDelay : 100);
 	d->hubPorts = ports;
 	d->isHub = true;
+#if !defined(ARM64_BOARD_CONFIG_H700)
 	IOLog("EHCI: address %u: hub, %u ports, polled\n", slot, ports);
+#endif
 }
 
 /*
@@ -1370,7 +1385,9 @@ EHCIController::scanHub(uint32_t slot)
 			uint8_t child = d->hubChild[p];
 			d->hubChild[p] = 0;
 			if (child != 0xff) {
+#if !defined(ARM64_BOARD_CONFIG_H700)
 				IOLog("EHCI: address %u port %u: disconnected\n", slot, p);
+#endif
 				detachDevice(child);
 			}
 		}
@@ -1423,11 +1440,18 @@ EHCIController::attachPort(uint32_t port)
 	if (!(ps & PORT_CCS)) {
 		return;
 	}
+#if defined(ARM64_BOARD_CONFIG_H700)
+	if (stopRequested() || (ps & (PORT_OC | PORT_OWNER))) {
+		return;
+	}
+#endif
 	if (ps & (PORT_CSC | PORT_PEC)) {
 		w32(sc, 0, (ps & ~PORT_W1C) | (ps & (PORT_CSC | PORT_PEC)));
 	}
 	if (((ps >> PORT_LINE_SHIFT) & 3) == PORT_LINE_K) {
+#if !defined(ARM64_BOARD_CONFIG_H700)
 		IOLog("EHCI: port %u: a low-speed device; left to the companion\n", port);
+#endif
 		w32(sc, 0, (ps & ~PORT_W1C) | PORT_OWNER);
 		portDevice[port] = 0xffffffff;
 		return;
@@ -1440,8 +1464,20 @@ EHCIController::attachPort(uint32_t port)
 	}
 	IOSleep(10);
 	ps = r32(sc, 0);
+#if defined(ARM64_BOARD_CONFIG_H700)
+	if (stopRequested() || !(ps & PORT_CCS) || (ps & PORT_OC)) {
+		return;
+	}
+	if (ps & PORT_RESET) {
+		IOLog("H700: EHCI port %u reset timed out\n", port);
+		portDevice[port] = 0xffffffff;
+		return;
+	}
+#endif
 	if (!(ps & PORT_PE)) {
+#if !defined(ARM64_BOARD_CONFIG_H700)
 		IOLog("EHCI: port %u: a full-speed device; left to the companion\n", port);
+#endif
 		w32(sc, 0, (ps & ~PORT_W1C) | PORT_OWNER);
 		portDevice[port] = 0xffffffff;
 		return;
@@ -1453,7 +1489,11 @@ EHCIController::attachPort(uint32_t port)
 			IOSleep(1);
 		}
 		if (r32(sc, 0) & PORT_PE) {
+#if defined(ARM64_BOARD_CONFIG_H700)
+			IOLog("H700: EHCI port %u still enabled; held\n", port);
+#else
 			IOLog("EHCI: port %u: still enabled; nothing is enumerated until it is disconnected\n", port);
+#endif
 			holdPort = port;
 		}
 	}
@@ -1471,21 +1511,43 @@ EHCIController::scanPorts(void)
 	for (uint32_t port = 1; port <= nPorts; port++) {
 		uintptr_t sc = op + OP_PORTSC + 4 * (port - 1);
 		uint32_t ps = r32(sc, 0);
+#if defined(ARM64_BOARD_CONFIG_H700)
+		bool overCurrent = (ps & PORT_OC) != 0;
+		if ((overCurrent && !portOverCurrent[port]) || (ps & PORT_OCC)) {
+			IOLog("H700: EHCI port %u over-current event\n", port);
+		}
+		portOverCurrent[port] = overCurrent;
+		if (ps & PORT_W1C) {
+			w32(sc, 0, ps);
+		}
+#else
 		if (ps & (PORT_CSC | PORT_PEC)) {
 			w32(sc, 0, (ps & ~PORT_W1C) | (ps & (PORT_CSC | PORT_PEC)));
 		}
+#endif
 		bool attached = portDevice[port] != 0 && portDevice[port] != 0xffffffff;
 		if (portDevice[port] != 0 && (!(ps & PORT_CCS) || (ps & PORT_CSC) || (attached && !(ps & PORT_PE)))) {
 			if (attached) {
+#if defined(ARM64_BOARD_CONFIG_H700)
+				if ((ps & (PORT_CCS | PORT_CSC)) == PORT_CCS) { IOLog("H700: EHCI port %u disabled\n", port); }
+#else
 				IOLog("EHCI: port %u: %s\n", port, (ps & (PORT_CCS | PORT_CSC)) == PORT_CCS ? "disabled" : "disconnected");
+#endif
 				detachDevice(portDevice[port]);
 			}
 			portDevice[port] = 0;
 			if (holdPort == port) {
 				holdPort = 0;
+#if !defined(ARM64_BOARD_CONFIG_H700)
 				IOLog("EHCI: port %u: disconnected; enumeration resumes\n", port);
+#endif
 			}
 		}
+#if defined(ARM64_BOARD_CONFIG_H700)
+		if (ps & PORT_OC) {
+			continue;
+		}
+#endif
 		if ((ps & PORT_CCS) && !(ps & PORT_OWNER) && portDevice[port] == 0) {
 			attachPort(port);
 		}
@@ -1537,7 +1599,13 @@ EHCIController::haltController(void)
 bool
 EHCIController::resetController(void)
 {
+#if defined(ARM64_BOARD_CONFIG_H700)
+	if (!haltController()) {
+		return false;
+	}
+#else
 	haltController();
+#endif
 	w32(op, OP_USBCMD, CMD_HCRESET);
 	for (int i = 0; i < 250; i++) {
 		if (!(r32(op, OP_USBCMD) & CMD_HCRESET)) {
@@ -1554,18 +1622,34 @@ EHCIController::startController(void)
 	uint32_t capWord = r32(cap, 0);
 	uint32_t capLength = capWord & 0xff, version = capWord >> 16;
 	if (capWord == 0xffffffff || capLength < 0x10 || version < 0x0095 || version > 0x0110) {
+#if defined(ARM64_BOARD_CONFIG_H700)
+		IOLog("H700: EHCI invalid capability %08x\n", capWord);
+#else
 		IOLog("EHCI: no EHCI at 0x%llx (capability register 0x%08x)\n", regsMap->getPhysicalAddress(), capWord);
+#endif
 		return false;
 	}
 	op = cap + capLength;
 	uint32_t hcs = r32(cap, CAP_HCSPARAMS), hcc = r32(cap, CAP_HCCPARAMS);
 	nPorts = hcs & 0xf;
+#if defined(ARM64_BOARD_CONFIG_H700)
+	if (nPorts == 0 || capLength + OP_PORTSC + 4 * nPorts > regsMap->getLength()) {
+		IOLog("H700: EHCI refuses port register range\n");
+		IOLog("H700: EHCI HCS %08x HCC %08x\n", hcs, hcc);
+		op = 0;
+		return false;
+	}
+#endif
 	if (nPorts >= sizeof(portDevice) / sizeof(portDevice[0])) {
 		nPorts = sizeof(portDevice) / sizeof(portDevice[0]) - 1;
 	}
 	portPower = (hcs & HCS_PPC) != 0;
 	if (!resetController()) {
+#if defined(ARM64_BOARD_CONFIG_H700)
+		IOLog("H700: EHCI halt or reset timed out\n");
+#else
 		IOLog("EHCI: controller reset timed out\n");
+#endif
 		return false;
 	}
 	if (hcc & HCC_64BIT) {
@@ -1639,6 +1723,13 @@ EHCIController::startController(void)
 	for (int i = 0; i < 100 && !(r32(op, OP_USBSTS) & STS_ASS); i++) {
 		IODelay(100);
 	}
+#if defined(ARM64_BOARD_CONFIG_H700)
+	uint32_t sts = r32(op, OP_USBSTS);
+	if ((sts & (STS_HCH | STS_HSE | STS_ASS)) != STS_ASS) {
+		IOLog("H700: EHCI run failed USBSTS %08x\n", sts);
+		return false;
+	}
+#endif
 	w32(op, OP_CONFIGFLAG, 1);
 	IOSleep(5);
 	for (uint32_t port = 1; port <= nPorts && portPower; port++) {
@@ -1647,8 +1738,12 @@ EHCIController::startController(void)
 	}
 	IOSleep(20);
 	w32(op, OP_USBINTR, STS_INT | STS_ERR | STS_PCD | STS_HSE);
+#if defined(ARM64_BOARD_CONFIG_H700)
+	IOLog("H700: EHCI %x.%02x ports %u\n", version >> 8, version & 0xff, nPorts);
+#else
 	IOLog("EHCI: controller at 0x%llx, EHCI %x.%02x, %u ports, USBSTS 0x%08x\n", regsMap->getPhysicalAddress(),
 	    version >> 8, version & 0xff, nPorts, r32(op, OP_USBSTS));
+#endif
 	return true;
 }
 
@@ -1675,7 +1770,11 @@ EHCIController::bringUp(void *arg, wait_result_t wr)
 			}
 		}
 	} else if (!self->stopRequested()) {
+#if defined(ARM64_BOARD_CONFIG_H700)
+		IOLog("H700: EHCI not started\n");
+#else
 		IOLog("EHCI: not started\n");
+#endif
 	}
 	IOLockLock(self->portLock);
 	self->threadRunning = false;

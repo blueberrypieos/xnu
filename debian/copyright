@@ -3367,6 +3367,7 @@ Files-Included:
  kexts/GPIO/PieGPIORP1.cpp
  kexts/GPIO/PieGPIORockchip.cpp
  kexts/GPIO/PieGPIORockchipRegs.h
+ kexts/GPIO/PieGPIOSunxi.cpp
  kexts/GPIO/PieGPIOUserClient.cpp
  kexts/GPIO/include/*
  kexts/RTC/Info.plist
@@ -7358,6 +7359,7 @@ Files: debian/*
  xnu-overlay/config/PIE.exports
  xnu-overlay/config/System.kext/PlugIns/PIE.kext/*
  xnu-overlay/config/kernel-source-notice.txt
+ xnu-overlay/iokit/Drivers/allwinner/*
  xnu-overlay/iokit/Drivers/nvme/*
  xnu-overlay/iokit/Drivers/rockchip/*
  xnu-overlay/iokit/Drivers/rpi/*
@@ -7376,6 +7378,7 @@ Files: debian/*
  xnu-overlay/pexpert/arm/pe_gicv3.c
  xnu-overlay/pexpert/pexpert/arm64/BCM2711.h
  xnu-overlay/pexpert/pexpert/arm64/BCM2712.h
+ xnu-overlay/pexpert/pexpert/arm64/H700.h
  xnu-overlay/pexpert/pexpert/arm64/RK3566.h
  xnu-overlay/pexpert/pexpert/arm64/cortex_arm64_common.h
  xnu-overlay/pexpert/pexpert/arm64/pie_gic.h
@@ -7723,6 +7726,7 @@ Files: xnu/config/MASTER
  xnu/config/MASTER.arm64.MacOSX
  xnu-overlay/config/MASTER.arm64.bcm2711
  xnu-overlay/config/MASTER.arm64.bcm2712
+ xnu-overlay/config/MASTER.arm64.h700
  xnu-overlay/config/MASTER.arm64.rk3566
 Copyright: 1986 Carnegie-Mellon University
  2001-2024 Apple Inc.
@@ -7987,9 +7991,21 @@ Copyright: 1993-2026 Apple Inc.
 License: LicenseRef-APSL-2.0-OS-reference AND APSL-2.0
 
 Files: patches/0014-rk3566-sdio.patch
+ patches/0022-h700-usb-host.patch
+ patches/0023-h700-soc-pmic.patch
+ patches/0024-h700-sdio.patch
+ patches/0025-rk3566-power-tidy.patch
+ patches/0026-rk3566-boot-mode.patch
 Copyright: 1998-2012 Apple Inc.
  2026 The Blueberry Pie OS Authors
 License: LicenseRef-APSL-2.0-OS-reference AND APSL-2.0
+
+Files: patches/0021-h700-support.patch
+Copyright: 1998-2025 Apple Inc.
+ 2005-2006 Apple Computer, Inc.
+ 1986 Carnegie-Mellon University
+ 2026 The Blueberry Pie OS Authors
+License: LicenseRef-APSL-2.0-OS-reference AND APSL-2.0 AND CMU-Mach
 
 License: Apache-2.0
                                   Apache License

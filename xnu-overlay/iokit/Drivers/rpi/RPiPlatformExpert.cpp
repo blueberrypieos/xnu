@@ -10,6 +10,7 @@
 
 #include "RPiPlatform.h"
 #include "BootDisplayInternal.h"
+#include "config_h700.h"
 
 extern "C" {
 #include <pexpert/pexpert.h>
@@ -132,6 +133,9 @@ OSDefineMetaClassAndStructors(RPiPlatformExpert, IODTPlatformExpert);
 bool
 RPiPlatformExpert::start(IOService *provider)
 {
+#if defined(ARM64_BOARD_CONFIG_H700)
+	IOLog("H700: Cortex-A53 GICv2\n");
+#endif
 	if (power_off_lock == NULL) {
 		power_off_lock = IOLockAlloc();
 	}
@@ -215,16 +219,26 @@ RPiPlatformExpert::haltRestart(unsigned int type)
 	if (type == kPEHaltCPU || type == kPEUPSDelayHaltCPU) {
 		rpi_watchdog_halt();
 		if (!os_atomic_load(&panic_began, relaxed) && power_off_lock != NULL) {
+#if CONFIG_H700
+			if (IOLockTryLock(power_off_lock)) {
+				if (power_off_fn != NULL) { power_off_fn(power_off_arg); }
+				IOLockUnlock(power_off_lock);
+			} else { IOLog("H700: late power-off hook busy, continuing\n"); }
+#else
 			IOLockLock(power_off_lock);
 			if (power_off_fn != NULL) {
 				power_off_fn(power_off_arg);
 			}
 			IOLockUnlock(power_off_lock);
+#endif
 		}
 	} else if (type == kPEPanicBegin) {
 		os_atomic_store(&panic_began, true, relaxed);
 		rpi_watchdog_panic();
 	}
+#if CONFIG_H700
+	if (type == kPERestartCPU) { rpi_watchdog_restart(); }
+#endif
 	if (!psci_ready) {
 		return super::haltRestart(type);
 	}
@@ -292,7 +306,7 @@ RPiPublishDTChildren(IOService *parent, IORegistryEntry *dtNode)
 			if (nub->init(entry, gIODTPlane)) {
 				nub->attach(parent);
 				bool mbox = IODTMatchNubWithKeys(nub, "'brcm,bcm2835-mbox'");
-				bool pm = IODTMatchNubWithKeys(nub, "('brcm,bcm2835-pm-wdt', 'brcm,bcm2711-pm', 'brcm,bcm2712-pm', 'snps,dw-wdt')");
+				bool pm = IODTMatchNubWithKeys(nub, "('brcm,bcm2835-pm-wdt', 'brcm,bcm2711-pm', 'brcm,bcm2712-pm', 'snps,dw-wdt', 'allwinner,sun50i-h616-wdt', 'allwinner,sun6i-a31-wdt')");
 				if (mbox || pm) {
 					nub->getResources();
 				}
@@ -465,18 +479,30 @@ enum {
 };
 
 /*
- * A tag is answered when the firmware sets its response bit or changes its
- * value buffer: the GPIO expander's set tags come back with their status
- * written, the line changed, and the request word left as it was.
+ * The "not answered" log requires both a clear response bit and an unchanged
+ * value buffer. The GPIO expander's set tags can change the value buffer
+ * without setting the bit. The answered output reports the response bit alone.
  */
 IOReturn
 RPiFirmwareProperty(uint32_t tag, void *data, uint32_t length)
+{
+	return RPiFirmwarePropertyResponse(tag, data, length, NULL, NULL);
+}
+
+IOReturn
+RPiFirmwarePropertyResponse(uint32_t tag, void *data, uint32_t length,
+    bool *answered, uint32_t *responseLength)
 {
 	static IOLock *lock;
 	static IOMemoryMap *regsMap;
 	static IOBufferMemoryDescriptor *msgMem;
 	static uint32_t msgBus;
 
+	if (answered != NULL) { *answered = false; }
+	if (responseLength != NULL) { *responseLength = 0; }
+	if (length > 1024) {
+		return kIOReturnBadArgument;
+	}
 	if (lock == NULL) {
 		IOLock *l = IOLockAlloc();
 		if (l == NULL || !OSCompareAndSwapPtr(NULL, l, &lock)) {
@@ -485,8 +511,8 @@ RPiFirmwareProperty(uint32_t tag, void *data, uint32_t length)
 			}
 		}
 	}
-	if (length > 1024) {
-		return kIOReturnBadArgument;
+	if (lock == NULL) {
+		return kIOReturnNoMemory;
 	}
 	IOLockLock(lock);
 	if (regsMap == NULL) {
@@ -537,6 +563,10 @@ RPiFirmwareProperty(uint32_t tag, void *data, uint32_t length)
 		if (*(volatile uint32_t *)(regs + MBOX_READ) == word) {
 			msgMem->performOperation(kIOMemoryIncoherentIOFlush, 0, total * 4);
 			ret = msg[1] == MBOX_RESPONSE_OK ? kIOReturnSuccess : kIOReturnError;
+			if (ret == kIOReturnSuccess) {
+				if (answered != NULL) { *answered = (msg[4] & MBOX_RESPONSE_OK) != 0; }
+				if (responseLength != NULL) { *responseLength = msg[4] & ~MBOX_RESPONSE_OK; }
+			}
 			if (ret == kIOReturnSuccess && !(msg[4] & 0x80000000U) && bcmp(&msg[5], data, length) == 0) {
 				IOLog("RPiFirmwareProperty: tag 0x%08x not answered (0x%08x)\n", tag, msg[4]);
 			}

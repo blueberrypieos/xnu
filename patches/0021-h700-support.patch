@@ -1,0 +1,415 @@
+Description: H700 Cortex-A53 platform and SD host
+ Add an H700 build with GICv2, the DW8250 console and SD root support.
+ Keep the existing hardware drivers out of this configuration.
+Author: The Blueberry Pie OS Authors
+Forwarded: not-needed
+Last-Update: 2026-12-07
+--- a/xnu/config/MASTER
++++ b/xnu/config/MASTER
+@@ -7,6 +7,7 @@
+ # specifies the terms and conditions for use and redistribution.
+ # Modified 2026-11-01: Raspberry Pi 4 and 5 support (APSL 2.0 section 2.2(b)).
+ # Modified 2026-11-14: OpenZFS built into the kernel (APSL 2.0 section 2.2(b)).
++# Modified 2026-12-03: H700 platform support (APSL 2.0 section 2.2(b)).
+ # This file contains Original Code and/or Modifications of Original Code
+ # as defined in and that are subject to the Apple Public Source License
+ # Version 2.0 (the 'License'). You may not use this file except in
+@@ -348,6 +349,8 @@ options   NOS_ARM_ASM			# <nos_arm_asm>
+ options   NOS_ARM_PMAP			# <nos_arm_pmap>
+ options   CONFIG_BUILTIN_CRYPTO		# <config_builtin_crypto>
+ options   CONFIG_RPI			# <config_rpi>
++options   CONFIG_H700                 # <config_h700>
++options   CONFIG_PIE_HARDWARE         # <config_pie_hardware>
+ options   CONFIG_BUILTIN_PTHREAD		# <config_builtin_pthread>
+ options   CONFIG_BUILTIN_AMFI		# <config_builtin_amfi>
+ options   CONFIG_BUILTIN_HFS		# <config_builtin_hfs>
+--- a/xnu/iokit/KernelConfigTables.cpp
++++ b/xnu/iokit/KernelConfigTables.cpp
+@@ -32,6 +32,7 @@
+ /* Modified 2026-11-20: SDIO on the Raspberry Pi 4 and 5 (APSL 2.0 section 2.2(b)). */
+ /* Modified 2026-11-24: SDIO on the RG353V internal wireless slot (APSL 2.0 section 2.2(b)). */
+ /* Modified 2026-11-29: RK3566 thermal observations (APSL 2.0 section 2.2(b)). */
++/* Modified 2026-12-03: H700 platform support (APSL 2.0 section 2.2(b)). */
+ /* Modified 2026-12-06: Manage RK3566 graphics domains and clocks (APSL 2.0 section 2.2(b)). */
+ /*
+  * NOTICE: This file was modified by SPARTA, Inc. in 2005 to introduce
+@@ -41,6 +42,7 @@
+  */
+ 
+ #include "config_rpi.h"
++#include "config_h700.h"
+ 
+ const char * gIOKernelConfigTables =
+     "("
+@@ -48,7 +50,7 @@ const char * gIOKernelConfigTables =
+     "   {"
+     "     'IOClass'         = RPiPlatformExpert;"
+     "     'IOProviderClass' = IOPlatformExpertDevice;"
+-    "     'IONameMatch'     = ('raspberrypi,4-model-b', 'raspberrypi,400', 'raspberrypi,4-compute-module', 'brcm,bcm2711', 'raspberrypi,5-model-b', 'raspberrypi,500', 'raspberrypi,5-compute-module', 'brcm,bcm2712', 'rockchip,rk3566', 'linux,dummy-virt');"
++    "     'IONameMatch'     = ('raspberrypi,4-model-b', 'raspberrypi,400', 'raspberrypi,4-compute-module', 'brcm,bcm2711', 'raspberrypi,5-model-b', 'raspberrypi,500', 'raspberrypi,5-compute-module', 'brcm,bcm2712', 'rockchip,rk3566', 'allwinner,sun50i-h700', 'allwinner,sun50i-h616', 'allwinner,sun50i-h618', 'linux,dummy-virt');"
+     "     'IOProbeScore'    = 1000:32;"
+     "   },"
+     "   {"
+@@ -61,48 +63,70 @@ const char * gIOKernelConfigTables =
+     "     'IOProviderClass' = IOPlatformDevice;"
+     "     'IONameMatch'     = ('arm,gic-400', 'arm,cortex-a15-gic', 'arm,cortex-a9-gic', 'arm,gic-v2', 'arm,gic-v3');"
+     "   },"
++#if !CONFIG_H700
+     "   {"
+     "     'IOClass'         = RPiL2InterruptController;"
+     "     'IOProviderClass' = IOPlatformDevice;"
+     "     'IONameMatch'     = ('brcm,l2-intc', 'brcm,bcm2711-l2-intc', 'brcm,bcm7271-l2-intc');"
+     "   },"
++#endif
+     "   {"
+     "     'IOClass'         = RPiPSCIPMGR;"
+     "     'IOProviderClass' = IOPlatformDevice;"
+     "     'IONameMatch'     = ('arm,psci-1.0', 'arm,psci-0.2', 'arm,psci');"
+     "   },"
++#if CONFIG_H700
++    "   {"
++    "     'IOClass'         = H700MMC;"
++    "     'IOProviderClass' = IOPlatformDevice;"
++    "     'IONameMatch'     = 'allwinner,sun50i-h616-mmc';"
++    "   },"
++#endif
++#if !CONFIG_H700
+     "   {"
+     "     'IOClass'         = RPiSDHCI;"
+     "     'IOProviderClass' = IOPlatformDevice;"
+     "     'IONameMatch'     = ('brcm,bcm2711-emmc2', 'brcm,bcm2835-sdhci', 'brcm,bcm2712-sdhci');"
+     "   },"
++#endif
++#if !CONFIG_H700
+     "   {"
+     "     'IOClass'         = RPiSDHCISDIO;"
+     "     'IOProviderClass' = IOPlatformDevice;"
+     "     'IONameMatch'     = ('brcm,bcm2835-sdhci', 'brcm,bcm2712-sdhci');"
+     "     'IOProbeScore'    = 1000:32;"
+     "   },"
++#endif
++#if !CONFIG_H700
+     "   {"
+     "     'IOClass'         = RKDWMMSDIO;"
+     "     'IOProviderClass' = IOPlatformDevice;"
+     "     'IONameMatch'     = 'rockchip,rk3568-dw-mshc';"
+     "     'IOProbeScore'    = 1000:32;"
+     "   },"
++#endif
++#if !CONFIG_H700
+     "   {"
+     "     'IOClass'         = RKDWMMC;"
+     "     'IOProviderClass' = IOPlatformDevice;"
+     "     'IONameMatch'     = 'rockchip,rk3568-dw-mshc';"
+     "   },"
++#endif
++#if !CONFIG_H700
+     "   {"
+     "     'IOClass'         = RKI2C;"
+     "     'IOProviderClass' = IOPlatformDevice;"
+     "     'IONameMatch'     = 'rockchip,rk3568-i2c';"
+     "   },"
++#endif
++#if !CONFIG_H700
+     "   {"
+     "     'IOClass'         = RK817;"
+     "     'IOProviderClass' = IOPlatformDevice;"
+     "     'IONameMatch'     = 'rockchip,rk817';"
+     "   },"
++#endif
++#if !CONFIG_H700
+     "   {"
+     "     'IOClass'         = RKGraphicsPlatform;"
+     "     'IOProviderClass' = IOPlatformDevice;"
+@@ -118,46 +142,63 @@ const char * gIOKernelConfigTables =
+     "     'IOProviderClass' = IOPlatformDevice;"
+     "     'IONameMatch'     = 'rockchip,rk3568-usb2phy';"
+     "   },"
++#endif
++#if !CONFIG_H700
+     "   {"
+     "     'IOClass'         = RKEHCI;"
+     "     'IOProviderClass' = IOPlatformDevice;"
+     "     'IONameMatch'     = 'generic-ehci';"
+     "   },"
++#endif
++#if !CONFIG_H700
+     "   {"
+     "     'IOClass'         = RPiPCIe;"
+     "     'IOProviderClass' = IOPlatformDevice;"
+     "     'IONameMatch'     = ('brcm,bcm2711-pcie', 'brcm,bcm2712-pcie');"
+     "   },"
++#endif
++#if !CONFIG_H700
+     "   {"
+     "     'IOClass'         = XHCIController;"
+     "     'IOProviderClass' = RPiPCIDevice;"
+     "     'IOPropertyMatch' = { 'class-code' = 0x0c0330:32; };"
+     "   },"
++#endif
++#if !CONFIG_H700
+     "   {"
+     "     'IOClass'         = PIENVMeController;"
+     "     'IOProviderClass' = RPiPCIDevice;"
+     "     'IOPropertyMatch' = { 'class-code' = 0x010802:32; };"
+     "   },"
++#endif
++#if !CONFIG_H700
+     "   {"
+     "     'IOClass'         = XHCIController;"
+     "     'IOProviderClass' = IOPlatformDevice;"
+     "     'IONameMatch'     = ('snps,dwc3');"
+     "   },"
++#endif
++#if !CONFIG_H700
+     "   {"
+     "     'IOClass'         = RPiMIP;"
+     "     'IOProviderClass' = IOPlatformDevice;"
+     "     'IONameMatch'     = ('brcm,bcm2712-mip');"
+     "   },"
++#endif
++#if !CONFIG_H700
+     "   {"
+     "     'IOClass'         = RP1;"
+     "     'IOProviderClass' = RPiPCIDevice;"
+     "     'IOPropertyMatch' = { 'vendor-id' = 0x1de4:32; 'device-id' = 0x0001:32; };"
+     "   },"
++#endif
++#if !CONFIG_H700
+     "   {"
+     "     'IOClass'         = PIEUSBHID;"
+     "     'IOProviderClass' = PIEUSBInterface;"
+     "     'IOPropertyMatch' = { 'bInterfaceClass' = 3:32; };"
+     "   },"
++#endif
+     "   {"
+     "     'IOClass'         = 'org_openzfsonosx_zfs_zvol';"
+     "     'IOProviderClass' = IOResources;"
+@@ -183,11 +224,13 @@ const char * gIOKernelConfigTables =
+     "     'IOResourceMatch' = 'boot-uuid';"
+     "     'IOMatchCategory' = PIEBootUUID;"
+     "   },"
++#if !CONFIG_H700
+     "   {"
+     "     'IOClass'         = PIEUSBMassStorage;"
+     "     'IOProviderClass' = PIEUSBInterface;"
+     "     'IOPropertyMatch' = { 'bInterfaceClass' = 8:32; 'bInterfaceSubClass' = 6:32; 'bInterfaceProtocol' = 0x50:32; };"
+     "   },"
++#endif
+     "   {"
+     "     'IOClass'         = IOBlockStorageDriver;"
+     "     'IOProviderClass' = IOBlockStorageDevice;"
+--- a/xnu/iokit/conf/files
++++ b/xnu/iokit/conf/files
+@@ -1,5 +1,6 @@
+ # options
+ # Modified 2026-11-01: Raspberry Pi 4 and 5 support (APSL 2.0 section 2.2(b)).
++# Modified 2026-12-03: H700 platform support (APSL 2.0 section 2.2(b)).
+ # Portions Copyright (c) Apple Inc. All rights reserved.
+ #
+ # This file contains Original Code and/or Modifications of Original Code
+@@ -25,6 +26,7 @@ OPTIONS/crypto						optional crypto
+ OPTIONS/config_dtrace				optional config_dtrace
+ OPTIONS/mach_assert				optional mach_assert
+ OPTIONS/config_rpi				optional config_rpi
++OPTIONS/config_h700             optional config_h700
+ 
+ # iig generated implementation files
+ 
+--- a/xnu/iokit/conf/files.arm64
++++ b/xnu/iokit/conf/files.arm64
+@@ -24,2 +24,3 @@
+ # limitations under the License.
++# Modified 2026-12-03: H700 platform support (APSL 2.0 section 2.2(b)).
+ iokit/Families/IONVRAM/IONVRAMController.cpp				optional iokitcpp
+@@ -33,31 +34,32 @@ iokit/Kernel/arm/AppleARMSMP.cpp    					optional iokitcpp
+ 
+ iokit/Drivers/rpi/RPiPlatformExpert.cpp				optional config_rpi
+ iokit/Drivers/rpi/RPiGICInterruptController.cpp		optional config_rpi
+-iokit/Drivers/rpi/RPiL2InterruptController.cpp		optional config_rpi
++iokit/Drivers/rpi/RPiL2InterruptController.cpp		optional config_pie_hardware
+ iokit/Drivers/rpi/PIEServices.cpp				optional config_rpi
+ iokit/Drivers/rpi/RPiPSCIPMGR.cpp					optional config_rpi
+ iokit/Drivers/rpi/RPiWatchdogEarly.cpp				optional config_rpi
+-iokit/Drivers/rpi/RPiSDHCI.cpp					optional config_rpi
+-iokit/Drivers/rpi/RPiSDHCISDIO.cpp				optional config_rpi
++iokit/Drivers/rpi/RPiSDHCI.cpp					optional config_pie_hardware
++iokit/Drivers/rpi/RPiSDHCISDIO.cpp				optional config_pie_hardware
+ iokit/Drivers/sdmmc/PIESDCard.cpp				optional config_rpi
+-iokit/Drivers/sdmmc/PIESDIO.cpp				optional config_rpi
+-iokit/Drivers/rockchip/RKDWMMC.cpp				optional config_rpi
+-iokit/Drivers/rockchip/RKDWMMSDIO.cpp				optional config_rpi
+-iokit/Drivers/rockchip/RKGraphicsPlatform.cpp			optional config_rpi
+-iokit/Drivers/rockchip/RKSoC.cpp				optional config_rpi
+-iokit/Drivers/rockchip/RKI2C.cpp				optional config_rpi
+-iokit/Drivers/rockchip/RK817.cpp				optional config_rpi
+-iokit/Drivers/rockchip/RKBootDisplayObserver.cpp			optional config_rpi
++iokit/Drivers/sdmmc/PIESDIO.cpp				optional config_pie_hardware
++iokit/Drivers/rockchip/RKDWMMC.cpp				optional config_pie_hardware
++iokit/Drivers/rockchip/RKDWMMSDIO.cpp				optional config_pie_hardware
++iokit/Drivers/rockchip/RKGraphicsPlatform.cpp			optional config_pie_hardware
++iokit/Drivers/rockchip/RKSoC.cpp				optional config_pie_hardware
++iokit/Drivers/rockchip/RKI2C.cpp				optional config_pie_hardware
++iokit/Drivers/rockchip/RK817.cpp				optional config_pie_hardware
++iokit/Drivers/rockchip/RKBootDisplayObserver.cpp			optional config_pie_hardware
+ iokit/Drivers/rpi/BootDisplay.cpp					optional config_rpi
+-iokit/Drivers/rockchip/RKTSADC.cpp				optional config_rpi
+-iokit/Drivers/rockchip/RKUSB2PHY.cpp				optional config_rpi
+-iokit/Drivers/rockchip/RKEHCI.cpp				optional config_rpi
+-iokit/Drivers/rpi/RPiPCIe.cpp					optional config_rpi
+-iokit/Drivers/rpi/RPiMIP.cpp					optional config_rpi
+-iokit/Drivers/rpi/RP1.cpp					optional config_rpi
++iokit/Drivers/rockchip/RKTSADC.cpp				optional config_pie_hardware
++iokit/Drivers/rockchip/RKUSB2PHY.cpp				optional config_pie_hardware
++iokit/Drivers/rockchip/RKEHCI.cpp				optional config_pie_hardware
++iokit/Drivers/rpi/RPiPCIe.cpp					optional config_pie_hardware
++iokit/Drivers/rpi/RPiMIP.cpp					optional config_pie_hardware
++iokit/Drivers/rpi/RP1.cpp					optional config_pie_hardware
+ iokit/Drivers/rpi/PIEBootUUID.cpp				optional config_rpi
+-iokit/Drivers/usb/XHCIController.cpp				optional config_rpi
+-iokit/Drivers/usb/EHCIController.cpp				optional config_rpi
+-iokit/Drivers/usb/PIEUSBHID.cpp				optional config_rpi
+-iokit/Drivers/usb/PIEUSBMassStorage.cpp			optional config_rpi
+-iokit/Drivers/nvme/PIENVMe.cpp				optional config_rpi
++iokit/Drivers/usb/XHCIController.cpp				optional config_pie_hardware
++iokit/Drivers/usb/EHCIController.cpp				optional config_pie_hardware
++iokit/Drivers/usb/PIEUSBHID.cpp				optional config_pie_hardware
++iokit/Drivers/usb/PIEUSBMassStorage.cpp			optional config_pie_hardware
++iokit/Drivers/nvme/PIENVMe.cpp				optional config_pie_hardware
++iokit/Drivers/allwinner/H700MMC.cpp             optional config_h700
+--- a/xnu/makedefs/MakeInc.def
++++ b/xnu/makedefs/MakeInc.def
+@@ -8,6 +8,7 @@
+ # Modified 2026-11-01: Raspberry Pi 4 and 5 support (APSL 2.0 section 2.2(b)).
+ # Modified 2026-11-14: OpenZFS built into the kernel (APSL 2.0 section 2.2(b)).
+ # Modified 2026-11-18: Rockchip RK3566 support (APSL 2.0 section 2.2(b)).
++# Modified 2026-12-03: H700 platform support (APSL 2.0 section 2.2(b)).
+ # This file contains Original Code and/or Modifications of Original Code
+ # as defined in and that are subject to the Apple Public Source License
+ # Version 2.0 (the 'License'). You may not use this file except in
+@@ -46,7 +47,7 @@ SUPPORTED_ARM64_MACHINE_CONFIGS = NONE
+ else ifneq ($(findstring _host,$(RC_ProjectName)),)
+ SUPPORTED_ARM64_MACHINE_CONFIGS = NONE
+ else
+-SUPPORTED_ARM64_MACHINE_CONFIGS = T6000 T6020 T6030 T6031 T6041 T6050 T8101 T8103 T8112 T8122 T8132 T8142 VMAPPLE BCM2711 BCM2712 RK3566
++SUPPORTED_ARM64_MACHINE_CONFIGS = T6000 T6020 T6030 T6031 T6041 T6050 T8101 T8103 T8112 T8122 T8132 T8142 VMAPPLE BCM2711 BCM2712 RK3566 H700
+ 
+ SPTM_ENABLED_SOCS_MacOSX = t6000 t8112 t6020 t8122 t6030 t6031 t6041 t6050 t8132 t8142
+ EXCLAVES_ENABLED_SOCS_MacOSX = t8142 t6050
+@@ -113,6 +114,7 @@ MACHINE_FLAGS_ARM64_VMAPPLE = -DARM64_BOARD_CONFIG_VMAPPLE              -march=a
+ MACHINE_FLAGS_ARM64_BCM2711 = -DARM64_BOARD_CONFIG_BCM2711              -mcpu=cortex-a72+nocrypto
+ MACHINE_FLAGS_ARM64_BCM2712 = -DARM64_BOARD_CONFIG_BCM2712              -mcpu=cortex-a76
+ MACHINE_FLAGS_ARM64_RK3566 = -DARM64_BOARD_CONFIG_RK3566                -mcpu=cortex-a55
++MACHINE_FLAGS_ARM64_H700 = -DARM64_BOARD_CONFIG_H700 -mcpu=cortex-a53 -mfix-cortex-a53-835769
+ 
+ 
+ #
+@@ -380,7 +382,7 @@ else
+ 
+ ARCH_STRING_FOR_CURRENT_MACHINE_CONFIG ?=
+ 
+-ifneq ($(filter BCM2711 BCM2712 RK3566,$(CURRENT_MACHINE_CONFIG)),)
++ifneq ($(filter BCM2711 BCM2712 RK3566 H700,$(CURRENT_MACHINE_CONFIG)),)
+ ARCH_STRING_FOR_CURRENT_MACHINE_CONFIG := arm64
+ endif
+ 
+@@ -479,7 +481,7 @@ ARM64_LINK_ADDR    = 0xfffffe0007004000
+ endif
+ 
+ 
+-ifeq ($(CURRENT_MACHINE_CONFIG),BCM2711)
++ifneq ($(filter BCM2711 H700,$(CURRENT_MACHINE_CONFIG)),)
+ ARM64_LARGE_MEMORY = 0
+ ARM64_PLKSEG_ADDR  = 0xfffffff004004000
+ ARM64_LINK_ADDR    = 0xfffffff007004000
+@@ -1186,7 +1188,7 @@ LDFLAGS_KERNEL_ONLY  +=   \
+ 
+ LDFILES_KERNEL_ONLY = $(TARGET)/all-kpi.exp $(TARGET)/all-alias.exp $(TARGET)/symbolsets.plist
+ 
+-ifneq ($(filter BCM2711 BCM2712 RK3566,$(CURRENT_MACHINE_CONFIG)),)
++ifneq ($(filter BCM2711 BCM2712 RK3566 H700,$(CURRENT_MACHINE_CONFIG)),)
+ KERNEL_SOURCE_NOTICE = $(SRCROOT)/config/kernel-source-notice.txt
+ LDFLAGS_KERNEL_ONLY += -Wl,-sectcreate,__TEXT,__source,$(KERNEL_SOURCE_NOTICE)
+ LDFILES_KERNEL_ONLY += $(KERNEL_SOURCE_NOTICE)
+@@ -1215,12 +1217,12 @@ endif
+ ifneq ($(wildcard $(SDKROOT)/usr/local/lib/kernel/libpiecrypto_kernel.a),)
+ LD_KERNEL_ARCHIVES += -lpiecrypto_kernel
+ endif
+-ifneq ($(filter BCM2711 BCM2712 RK3566,$(CURRENT_MACHINE_CONFIG)),)
++ifneq ($(filter BCM2711 BCM2712 RK3566 H700,$(CURRENT_MACHINE_CONFIG)),)
+ ifneq ($(wildcard $(SDKROOT)/usr/local/lib/kernel/libIOStorageFamily_kext.a),)
+ LD_KERNEL_ARCHIVES += -Wl,-force_load,$(SDKROOT)/usr/local/lib/kernel/libIOStorageFamily_kext.a
+ endif
+ endif
+-ifneq ($(filter BCM2711 BCM2712 RK3566,$(CURRENT_MACHINE_CONFIG)),)
++ifneq ($(filter BCM2711 BCM2712 RK3566 H700,$(CURRENT_MACHINE_CONFIG)),)
+ ifneq ($(wildcard $(SDKROOT)/usr/local/lib/kernel/libzfs_kext.a),)
+ LD_KERNEL_ARCHIVES += -Wl,-force_load,$(SDKROOT)/usr/local/lib/kernel/libzfs_kext.a
+ endif
+--- a/xnu/osfmk/arm64/proc_reg.h
++++ b/xnu/osfmk/arm64/proc_reg.h
+@@ -27,6 +27,7 @@
+  */
+ /* Modified 2026-11-01: Raspberry Pi 4 and 5 support (APSL 2.0 section 2.2(b)). */
+ /* Modified 2026-11-18: Rockchip RK3566 support (APSL 2.0 section 2.2(b)). */
++/* Modified 2026-12-03: H700 platform support (APSL 2.0 section 2.2(b)). */
+ /*
+  * @OSF_COPYRIGHT@
+  */
+@@ -265,6 +266,12 @@
+ 
+ #define MMU_CLINE   6
+ 
++#elif defined (CORTEX_A53)
++
++#define MMU_I_CLINE 6
++
++#define MMU_CLINE   6
++
+ #elif defined (CORTEX_A55)
+ 
+ #define MMU_I_CLINE 6
+--- a/xnu/pexpert/pexpert/arm64/Makefile
++++ b/xnu/pexpert/pexpert/arm64/Makefile
+@@ -1,5 +1,6 @@
+ # Modified 2026-11-01: Raspberry Pi 4 and 5 support (APSL 2.0 section 2.2(b)).
+ # Modified 2026-11-18: Rockchip RK3566 support (APSL 2.0 section 2.2(b)).
++# Modified 2026-12-03: H700 platform support (APSL 2.0 section 2.2(b)).
+ # Portions Copyright (c) Apple Inc. All rights reserved.
+ #
+ # This file contains Original Code and/or Modifications of Original Code
+@@ -56,6 +57,7 @@ PRIVATE_KERNELFILES = \
+ 	BCM2711.h \
+ 	BCM2712.h \
+ 	RK3566.h \
++	H700.h \
+ 	pie_gic.h
+ 
+ 
+--- a/xnu/pexpert/pexpert/arm64/board_config.h
++++ b/xnu/pexpert/pexpert/arm64/board_config.h
+@@ -4,6 +4,7 @@
+  */
+ /* Modified 2026-11-01: Raspberry Pi 4 and 5 support (APSL 2.0 section 2.2(b)). */
+ /* Modified 2026-11-18: Rockchip RK3566 support (APSL 2.0 section 2.2(b)). */
++/* Modified 2026-12-03: H700 platform support (APSL 2.0 section 2.2(b)). */
+ /*
+  * This file contains Original Code and/or Modifications of Original Code
+  * as defined in and that are subject to the Apple Public Source License
+@@ -360,6 +361,16 @@
+ #define NO_XNU_PLATFORM_ERROR_HANDLER  1
+ #endif
+ 
++#ifdef ARM64_BOARD_CONFIG_H700
++#include <pexpert/arm64/H700.h>
++
++#define MAX_L2_CLINE                   6
++#define MAX_CPUS                       4
++#define MAX_CPU_CLUSTERS               1
++#define USE_APPLEARMSMP                1
++#define NO_XNU_PLATFORM_ERROR_HANDLER  1
++#endif
++
+ #ifdef ARM64_BOARD_CONFIG_RK3566
+ #include <pexpert/arm64/RK3566.h>
+ 

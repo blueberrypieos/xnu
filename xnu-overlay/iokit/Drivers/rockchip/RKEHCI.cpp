@@ -129,14 +129,15 @@ RKEHCI::reserveSupply(IOService *provider)
 {
 	IORegistryEntry *port = reference(provider, "phys");
 	IORegistryEntry *reg = reference(port, "phy-supply");
-	IORegistryEntry *bank = reference(reg, "gpio");
+	const char *line = reg != NULL && reg->getProperty("gpio") == NULL ? "gpios" : "gpio";
+	IORegistryEntry *bank = reference(reg, line);
 	OSString *fixed = OSString::withCString("regulator-fixed");
 	uint32_t pin = ~0U, flags = ~0U, minimum = 0, maximum = 0;
 	bool valid = reg != NULL && bank != NULL && fixed != NULL && enabled(reg) && IODTCompareNubName(reg, fixed, NULL) &&
 	    reg->getProperty("regulator-always-on") != NULL && reg->getProperty("enable-active-high") != NULL &&
 	    cell(reg, "regulator-min-microvolt", 0, &minimum) && minimum == 5000000 &&
 	    cell(reg, "regulator-max-microvolt", 0, &maximum) && maximum == minimum &&
-	    cell(reg, "gpio", 1, &pin) && pin < 32 && cell(reg, "gpio", 2, &flags) && flags == 0;
+	    cell(reg, line, 1, &pin) && pin < 32 && cell(reg, line, 2, &flags) && flags == 0;
 	if (valid) {
 		RPiReserveGPIOLine(bank, pin, "usb-vbus");
 		supply = reg;

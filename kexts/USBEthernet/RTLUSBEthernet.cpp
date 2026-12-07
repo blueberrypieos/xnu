@@ -26,6 +26,8 @@
  * SUCH DAMAGE.
  */
 /* Modified 2026-11-18: an IOEthernetController on the kernel's USB interfaces, for the RTL8152, RTL8153 and RTL8153B. */
+/* Modified 2026-12-03: short startup logging for H700 USB hosts. */
+/* Modified 2026-12-07: suppress routine H700 link logs and keep one startup line. */
 
 #include <IOKit/IOInterruptEventSource.h>
 #include <IOKit/IOLib.h>
@@ -754,8 +756,10 @@ RTLUSBEthernet::checkLink(void)
 		return;
 	}
 	linkUp = up;
+	IOService *host = usb->getProvider();
+	bool shortLog = host != NULL && host->getProperty("pie,short-usb-log") == kOSBooleanTrue;
 	if (!up) {
-		IOLog("RTLUSBEthernet: link down\n");
+		if (!shortLog) { IOLog("RTLUSBEthernet: link down\n"); }
 		setLinkStatus(kIONetworkLinkValid);
 		return;
 	}
@@ -767,7 +771,7 @@ RTLUSBEthernet::checkLink(void)
 	uint32_t mbps = (status & URE_PHYSTATUS_1000MBPS) ? 1000 : (status & URE_PHYSTATUS_100MBPS) ? 100 : 10;
 	bool full = (status & URE_PHYSTATUS_FDX) != 0;
 	uint32_t index = (mbps == 1000 ? 4 : mbps == 100 ? 2 : 0) + (full ? 1 : 0);
-	IOLog("RTLUSBEthernet: link up, %u Mb/s, %s duplex\n", mbps, full ? "full" : "half");
+	if (!shortLog) { IOLog("RTLUSBEthernet: link up, %u Mb/s, %s duplex\n", mbps, full ? "full" : "half"); }
 	setLinkStatus(kIONetworkLinkValid | kIONetworkLinkActive, mediums[index], (UInt64)mbps * 1000000ULL);
 }
 
@@ -1221,9 +1225,14 @@ RTLUSBEthernet::start(IOService *provider)
 	if (!attachInterface((IONetworkInterface **)&netif, false)) {
 		return false;
 	}
-	IOLog("RTLUSBEthernet: %s (0x%04x), %02x:%02x:%02x:%02x:%02x:%02x, USB %s speed\n", name, ver,
-	    mac.bytes[0], mac.bytes[1], mac.bytes[2], mac.bytes[3], mac.bytes[4], mac.bytes[5],
-	    usbSpeed == USB_SPEED_SUPER ? "super" : usbSpeed == USB_SPEED_HIGH ? "high" : "full");
+	IOService *host = usb->getProvider();
+	if (host != NULL && host->getProperty("pie,short-usb-log") == kOSBooleanTrue) {
+		IOLog("H700: Ethernet %s %04x, USB speed %u\n", name, ver, usbSpeed);
+	} else {
+		IOLog("RTLUSBEthernet: %s (0x%04x), %02x:%02x:%02x:%02x:%02x:%02x, USB %s speed\n", name, ver,
+		    mac.bytes[0], mac.bytes[1], mac.bytes[2], mac.bytes[3], mac.bytes[4], mac.bytes[5],
+		    usbSpeed == USB_SPEED_SUPER ? "super" : usbSpeed == USB_SPEED_HIGH ? "high" : "full");
+	}
 	IONetworkData *stats = netif->getParameter(kIONetworkStatsKey);
 	netStats = stats != NULL ? (IONetworkStats *)stats->getBuffer() : NULL;
 	netif->registerService();

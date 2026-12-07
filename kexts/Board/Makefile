@@ -3,10 +3,12 @@
 #
 # PIEBoard.kext: the Raspberry Pi's LEDs (the device tree's gpio-leds:
 # ACT and PWR, with triggers: disk activity, heartbeat; ACT lit at a
-# panic) and the Pi 5's and 500's power button (gpio-keys: a press halts),
-# as hw.led and hw.powerbutton sysctls. Through piegpio's controllers
-# (<PieGPIOKernel.h>) and the firmware's GPIO expander. One binary for both
-# kernels, checked against both kernels' symbol sets.
+# panic) and the Pi 5's and 500's power button (gpio-keys: a press halts,
+# or is sent as KEY_POWER from an input device), as hw.led and
+# hw.powerbutton sysctls, and the Pi 4's hw.display.blank. The LEDs and
+# button use piegpio's controllers and the firmware's GPIO expander.
+# The display uses the firmware's mailbox. One binary for both kernels,
+# checked against both kernels' symbol sets.
 #
 # The kernel package carries it (image/mkbootpkgs.sh), in
 # /System/Library/Extensions; /etc/rc loads it early

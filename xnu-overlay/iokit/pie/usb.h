@@ -5,8 +5,7 @@
 /*
  * <pie/usb.h>: the kernel's USB interfaces, for USB drivers in kexts, from
  * the com.blueberrypieos.kpi.platform symbol set (config/PIE.exports).
- * iokit/Drivers/usb/XHCIController.cpp implements them, for its own
- * devices and the EHCI driver's.
+ * iokit/Drivers/usb/PIEUSB.cpp implements them for both host controllers.
  *
  * The host controller drivers configure each device's first configuration
  * and publish a PIEUSBInterface for each of its interfaces, alternate
