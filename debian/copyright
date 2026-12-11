@@ -7352,6 +7352,7 @@ Files: debian/*
  kexts/*
  xnu-overlay/SETUP/kextsymboltool/deterministic.py
  xnu-overlay/bsd/kern/kern_devmmap.c
+ xnu-overlay/bsd/kern/kern_pie_trust.c
  xnu-overlay/bsd/kern/kern_previous_panic.c
  xnu-overlay/bsd/pthread/pthread_builtin.c
  xnu-overlay/bsd/vfs/vfs_zfs_builtin.c
@@ -7367,6 +7368,7 @@ Files: debian/*
  xnu-overlay/iokit/Drivers/usb/*
  xnu-overlay/iokit/pie/*
  xnu-overlay/libkern/amfi/amfi_builtin.c
+ xnu-overlay/libkern/amfi/amfi_builtin_xml.cpp
  xnu-overlay/libkern/crypto/builtin_crypto.c
  xnu-overlay/osfmk/arm64/amcc_rorgn_common.c
  xnu-overlay/osfmk/arm64/ppl/*
@@ -7996,6 +7998,7 @@ Files: patches/0014-rk3566-sdio.patch
  patches/0024-h700-sdio.patch
  patches/0025-rk3566-power-tidy.patch
  patches/0026-rk3566-boot-mode.patch
+ patches/0027-h700-graphics-power.patch
 Copyright: 1998-2012 Apple Inc.
  2026 The Blueberry Pie OS Authors
 License: LicenseRef-APSL-2.0-OS-reference AND APSL-2.0
@@ -8006,6 +8009,30 @@ Copyright: 1998-2025 Apple Inc.
  1986 Carnegie-Mellon University
  2026 The Blueberry Pie OS Authors
 License: LicenseRef-APSL-2.0-OS-reference AND APSL-2.0 AND CMU-Mach
+
+Files: patches/0028-task-read-port-entitlement.patch
+Copyright: 1995-2026 Apple Inc.
+ 2026 The Blueberry Pie OS Authors
+ 1995, 1997-2025 Apple Computer, Inc.
+ 2021 Apple
+ 1992-1993, 1995 NeXT Computer, Inc.
+ 1987-1988, 1990 NeXT, Inc.
+ 1980-1995 The Regents of the University of California
+ 1986, 1989 Carnegie-Mellon University
+ 1989-1991 Carnegie Mellon University
+ 1988 University of Utah
+ 1988 Stephen Deering
+ 1998 David Greenman
+ 2007-2009 Bruce Simpson
+ 1994 Christopher G. Demetriou
+ 1994 Jan-Simon Pendry
+ UNIX System Laboratories, Inc.
+License: APSL-2.0 AND LicenseRef-APSL-2.0-OS-reference AND BSD-4-Clause-UC AND CMU-Mach
+
+Files: patches/0030-psci-suspend.patch
+Copyright: 1998-2021 Apple Inc.
+ 2026 The Blueberry Pie OS Authors
+License: LicenseRef-APSL-2.0-OS-reference AND APSL-2.0
 
 License: Apache-2.0
                                   Apache License
@@ -11872,6 +11899,7 @@ Copyright: 2000-2020 Apple Inc.
 License: LicenseRef-APSL-2.0-OS-reference AND BSD-4-Clause-UC
 
 Files: patches/0017-arm-uptime-fractional-frequency.patch
+ patches/0029-idle-keep-caches.patch
 Copyright: 2007-2021 Apple Inc.
 License: LicenseRef-APSL-2.0-OS-reference
 

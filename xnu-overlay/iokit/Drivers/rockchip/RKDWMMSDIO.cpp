@@ -8,6 +8,7 @@
 #include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOFilterInterruptEventSource.h>
 #include <IOKit/IOLib.h>
+#include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOWorkLoop.h>
 #include <kern/clock.h>
 #include <libkern/OSByteOrder.h>
@@ -53,6 +54,10 @@ class RKDWMMSDIO : public PIESDIOHost
 	bool busStarted;
 	bool stopping;
 	uint32_t oldSelect, oldGate, oldReset, oldDrive, oldSample;
+	bool asleep;
+	bool chipOff;
+	bool hookSet;
+	uint32_t sleepHost[11], sleepCRU[5];
 	uint32_t busHz;
 	uint32_t powerDelay;
 
@@ -78,6 +83,10 @@ class RKDWMMSDIO : public PIESDIOHost
 	bool interruptFilter(IOFilterInterruptEventSource *source);
 	void interruptOccurred(IOInterruptEventSource *source, int count);
 	static IOReturn result(RKDWSdioCore::Result ret);
+	void sleepAction(void);
+	void wakeAction(void);
+	bool suspendHook(bool entering);
+	static bool suspendHandler(void *arg, bool entering);
 
 protected:
 	virtual bool sdioPowerUp(void) APPLE_KEXT_OVERRIDE;
@@ -96,6 +105,20 @@ public:
 	virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
 	virtual void stop(IOService *provider) APPLE_KEXT_OVERRIDE;
 	virtual void free(void) APPLE_KEXT_OVERRIDE;
+	virtual IOReturn callPlatformFunction(const OSSymbol *name, bool wait, void *p1, void *p2, void *p3,
+	    void *p4) APPLE_KEXT_OVERRIDE;
+};
+
+static const uint32_t kSleepHostRegs[11] = {
+	RKDWSdioCore::Control, RKDWSdioCore::Power, RKDWSdioCore::Divider, RKDWSdioCore::Source,
+	RKDWSdioCore::ClockEnable, RKDWSdioCore::TimeoutReg, RKDWSdioCore::Width, RKDWSdioCore::BlockSize,
+	RKDWSdioCore::Mask, RKDWSdioCore::FifoThreshold, RKDWSdioCore::BusMode,
+};
+static const uint32_t kSleepCRURegs[5] = {
+	SDMMC2_CLOCK_SELECT, SDMMC2_CLOCK_GATE, SDMMC2_RESET, SDMMC2_DRIVE, SDMMC2_SAMPLE,
+};
+static const uint32_t kSleepCRUMasks[5] = {
+	SDMMC2_CLOCK_MASK, SDMMC2_GATES, SDMMC2_RESETS, 0xffe, 0xfff,
 };
 
 #define super PIESDIOHost
@@ -405,7 +428,16 @@ RKDWMMSDIO::sdioPowerUp(void)
 	}
 	sdioClock = 0;
 	core.interruptEnable(false);
-	if (!gpioSet(resetMap, 2, false) || !gpioSet(powerMap, 0, true)) {
+	if (!gpioSet(resetMap, 2, false)) {
+		return false;
+	}
+	if (chipOff) {
+		if (!gpioSet(powerMap, 0, false)) {
+			return false;
+		}
+		IOSleep(200);
+	}
+	if (!gpioSet(powerMap, 0, true)) {
 		return false;
 	}
 	IOSleep(20);
@@ -586,6 +618,9 @@ RKDWMMSDIO::start(IOService *provider)
 	}
 	IOLog("RKDWMMSDIO: RG353V internal WiFi, %u kHz source, %s, fixed 1.8 V signaling\n", busHz / 1000,
 	    core.dmaEnabled() ? (core.dmaWide() ? "64-bit DMA" : "32-bit DMA") : "PIO");
+	setProperty("IOPlatformSleepAction", 200ULL, 32);
+	setProperty("IOPlatformWakeAction", 200ULL, 32);
+	hookSet = rpi_add_suspend_hook(10, &RKDWMMSDIO::suspendHandler, this);
 	return true;
 }
 
@@ -607,6 +642,10 @@ RKDWMMSDIO::removeInterrupt(void)
 void
 RKDWMMSDIO::stop(IOService *provider)
 {
+	if (hookSet) {
+		rpi_remove_suspend_hook(&RKDWMMSDIO::suspendHandler, this);
+		hookSet = false;
+	}
 	stopping = true;
 	sdioStopBus();
 	busStarted = false;
@@ -632,4 +671,101 @@ RKDWMMSDIO::free(void)
 	OSSafeReleaseNULL(cruMap);
 	OSSafeReleaseNULL(regsMap);
 	super::free();
+}
+
+/*
+ * Sleep and wake: the bus is held from the sleep action to the wake action.
+ * The wake action writes the clock registers that changed in sleep and the
+ * interrupt mask and bus width back, then resets the controller and sets
+ * its clock again.
+ */
+void
+RKDWMMSDIO::sleepAction(void)
+{
+	if (!busStarted || stopping || regs == NULL || cruMap == NULL) {
+		return;
+	}
+	if (!chipOff) {
+		claimBus();
+	}
+	asleep = true;
+	for (unsigned i = 0; i < 11; i++) {
+		sleepHost[i] = regs[kSleepHostRegs[i] / 4];
+	}
+	for (unsigned i = 0; i < 5; i++) {
+		sleepCRU[i] = RKRead(cruMap, kSleepCRURegs[i]);
+	}
+}
+
+void
+RKDWMMSDIO::wakeAction(void)
+{
+	if (!asleep) {
+		return;
+	}
+	asleep = false;
+	for (unsigned i = 0; i < 5; i++) {
+		if ((RKRead(cruMap, kSleepCRURegs[i]) & kSleepCRUMasks[i]) != (sleepCRU[i] & kSleepCRUMasks[i])) {
+			RKWriteMasked(cruMap, kSleepCRURegs[i], kSleepCRUMasks[i], sleepCRU[i]);
+		}
+	}
+	regs[RKDWSdioCore::Width / 4] = sleepHost[6];
+	regs[RKDWSdioCore::Mask / 4] = sleepHost[8];
+	sdioRecover();
+	if (!chipOff) {
+		releaseBus();
+	}
+}
+
+/*
+ * Before a suspend, with the bus claimed, WL_REG_ON and vcc_wifi low: the
+ * chip is off and keeps nothing, as at a cold boot. The bus stays claimed
+ * through the suspend. After the wake vcc_wifi stays low for 200 ms more,
+ * the card is set up again as at boot, which tells its driver, and the bus
+ * is let go.
+ */
+bool
+RKDWMMSDIO::suspendHook(bool entering)
+{
+	if (entering) {
+		if (!busStarted || stopping || sdioDead()) {
+			return true;
+		}
+		claimBus();
+		chipOff = gpioSet(resetMap, 2, false);
+		if (!chipOff) {
+			releaseBus();
+			return false;
+		}
+		bool supplyOff = gpioSet(powerMap, 0, false);
+		IOLog("RKDWMMSDIO: WiFi chip off for the suspend%s\n", supplyOff ? ", with its supply" : "");
+		return true;
+	}
+	if (!chipOff) {
+		return true;
+	}
+	bool back = sdioReinitAfterWake();
+	chipOff = false;
+	releaseBus();
+	return back;
+}
+
+bool
+RKDWMMSDIO::suspendHandler(void *arg, bool entering)
+{
+	return ((RKDWMMSDIO *)arg)->suspendHook(entering);
+}
+
+IOReturn
+RKDWMMSDIO::callPlatformFunction(const OSSymbol *name, bool wait, void *p1, void *p2, void *p3, void *p4)
+{
+	if (name == gIOPlatformSleepActionKey) {
+		sleepAction();
+		return kIOReturnSuccess;
+	}
+	if (name == gIOPlatformWakeActionKey) {
+		wakeAction();
+		return kIOReturnSuccess;
+	}
+	return super::callPlatformFunction(name, wait, p1, p2, p3, p4);
 }

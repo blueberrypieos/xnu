@@ -202,6 +202,34 @@ PieGPIORequestLineEdges(const uint8_t *cells, bool rising, bool falling, const c
 	return ret;
 }
 
+/*
+ * A writer for lines the consumer already drives as outputs
+ * (kPieGPIOSetOutput), all on this controller: a bit per line number.
+ * kIOReturnUnsupported if the controller has no masked write. Put a
+ * writer back before getting another into the same struct: a get
+ * overwrites it, and the old slot then stays taken until its lines are
+ * released.
+ */
+static inline IOReturn
+PieGPIOGetWriter(IOService *controller, uint64_t lines, const char *consumer, PieGPIOWriter *writer)
+{
+	if (controller == NULL || writer == NULL || lines == 0) { return kIOReturnBadArgument; }
+	writer->lines = lines;
+	return PieGPIOCall(controller, kPieGPIOGetWriter, writer, (void *)consumer, NULL);
+}
+
+/*
+ * Gives a writer back once the driver is done with it, so that its slot
+ * is free; a bank has 8. It waits for this writer's writes under way, not
+ * for others. A writer whose lines were all dropped is already free.
+ */
+static inline IOReturn
+PieGPIOPutWriter(IOService *controller, PieGPIOWriter *writer)
+{
+	if (controller == NULL || writer == NULL) { return kIOReturnBadArgument; }
+	return PieGPIOCall(controller, kPieGPIOPutWriter, writer, NULL, NULL);
+}
+
 /* A line's logical value (cells as above): its pin, active low applied. */
 static inline IOReturn
 PieGPIOGetLine(const uint8_t *cells, bool *value, uint64_t waitNs)

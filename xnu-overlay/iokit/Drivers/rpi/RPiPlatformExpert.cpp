@@ -6,6 +6,8 @@
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOLib.h>
+#include <kern/clock.h>
+#include <mach/mach_time.h>
 #include <os/atomic_private.h>
 
 #include "RPiPlatform.h"
@@ -169,9 +171,175 @@ RPiPlatformExpert::configure(IOService *provider)
 
 enum { FW_GET_RTC_REG = 0x00030087, FW_SET_RTC_REG = 0x00038087, RTC_TIME = 0 };
 
+static long (*rtc_fn)(void *);
+static void *rtc_arg;
+static int64_t rtc_offset_us;
+static bool rtc_anchored;
+static bool suspend_prepared;
+
+bool
+rpi_set_rtc(long (*fn)(void *arg), void *arg)
+{
+	if (power_off_lock == NULL) {
+		return false;
+	}
+	IOLockLock(power_off_lock);
+	while (suspend_prepared) {
+		IOLockSleep(power_off_lock, &suspend_prepared, THREAD_UNINT);
+	}
+	rtc_fn = fn;
+	rtc_arg = fn != NULL ? arg : NULL;
+	IOLockUnlock(power_off_lock);
+	return true;
+}
+
+static long
+rtc_raw(void)
+{
+	if (power_off_lock == NULL) {
+		return 0;
+	}
+	IOLockLock(power_off_lock);
+	long secs = rtc_fn != NULL ? rtc_fn(rtc_arg) : 0;
+	IOLockUnlock(power_off_lock);
+	return secs;
+}
+
+#define SUSPEND_HOOKS 8
+static struct {
+	int order;
+	bool (*fn)(void *, bool);
+	void *arg;
+} suspend_hooks[SUSPEND_HOOKS];
+static unsigned suspend_hook_count;
+
+bool
+rpi_add_suspend_hook(int order, bool (*fn)(void *arg, bool entering), void *arg)
+{
+	if (power_off_lock == NULL || fn == NULL) {
+		return false;
+	}
+	IOLockLock(power_off_lock);
+	while (suspend_prepared) {
+		IOLockSleep(power_off_lock, &suspend_prepared, THREAD_UNINT);
+	}
+	bool added = suspend_hook_count < SUSPEND_HOOKS;
+	if (added) {
+		unsigned i = suspend_hook_count++;
+		for (; i > 0 && suspend_hooks[i - 1].order > order; i--) {
+			suspend_hooks[i] = suspend_hooks[i - 1];
+		}
+		suspend_hooks[i].order = order;
+		suspend_hooks[i].fn = fn;
+		suspend_hooks[i].arg = arg;
+	}
+	IOLockUnlock(power_off_lock);
+	return added;
+}
+
+void
+rpi_remove_suspend_hook(bool (*fn)(void *arg, bool entering), void *arg)
+{
+	if (power_off_lock == NULL) {
+		return;
+	}
+	IOLockLock(power_off_lock);
+	while (suspend_prepared) {
+		IOLockSleep(power_off_lock, &suspend_prepared, THREAD_UNINT);
+	}
+	for (unsigned i = 0; i < suspend_hook_count; i++) {
+		if (suspend_hooks[i].fn == fn && suspend_hooks[i].arg == arg) {
+			for (unsigned j = i + 1; j < suspend_hook_count; j++) {
+				suspend_hooks[j - 1] = suspend_hooks[j];
+			}
+			suspend_hook_count--;
+			break;
+		}
+	}
+	IOLockUnlock(power_off_lock);
+}
+
+bool
+rpi_suspend_hooks(bool entering)
+{
+	if (power_off_lock == NULL) {
+		return false;
+	}
+	IOLockLock(power_off_lock);
+	bool all = true;
+	if (entering) {
+		for (unsigned k = 0; k < suspend_hook_count; k++) {
+			if (!suspend_hooks[k].fn(suspend_hooks[k].arg, true)) {
+				for (unsigned j = k + 1; j > 0; j--) {
+					suspend_hooks[j - 1].fn(suspend_hooks[j - 1].arg, false);
+				}
+				all = false;
+				break;
+			}
+		}
+		suspend_prepared = all;
+	} else {
+		for (unsigned k = suspend_hook_count; k > 0; k--) {
+			if (!suspend_hooks[k - 1].fn(suspend_hooks[k - 1].arg, false)) {
+				all = false;
+			}
+		}
+		suspend_prepared = false;
+		IOLockWakeup(power_off_lock, &suspend_prepared, false);
+	}
+	IOLockUnlock(power_off_lock);
+	return all;
+}
+
+/* The board clock's next second, read as it starts; 0 when it cannot be read or does not move. */
+static long
+rtc_next_second(void)
+{
+	long first = rtc_raw(), raw = first;
+	uint64_t deadline;
+	clock_interval_to_deadline(1500, kMillisecondScale, &deadline);
+	while (raw > 0 && raw == first && mach_absolute_time() < deadline) {
+		IOSleep(5);
+		raw = rtc_raw();
+	}
+	return raw > 0 && raw != first ? raw : 0;
+}
+
+bool
+rpi_rtc_anchor(void)
+{
+	long raw = rtc_next_second();
+	if (raw == 0) {
+		return false;
+	}
+	clock_sec_t secs;
+	clock_usec_t usecs;
+	clock_get_calendar_microtime(&secs, &usecs);
+	rtc_offset_us = (int64_t)secs * USEC_PER_SEC + usecs - (int64_t)raw * USEC_PER_SEC;
+	rtc_anchored = true;
+	return true;
+}
+
+void
+RPiPlatformExpert::getUTCTimeOfDay(clock_sec_t *secs, clock_nsec_t *nsecs)
+{
+	if (rtc_fn == NULL) {
+		super::getUTCTimeOfDay(secs, nsecs);
+		return;
+	}
+	long raw = rtc_anchored ? rtc_next_second() : 0;
+	int64_t t = raw > 0 ? (int64_t)raw * USEC_PER_SEC + rtc_offset_us : 0;
+	*secs = t > 0 ? (clock_sec_t)(t / USEC_PER_SEC) : 0;
+	*nsecs = t > 0 ? (clock_nsec_t)(t % USEC_PER_SEC) * NSEC_PER_USEC : 0;
+}
+
 long
 RPiPlatformExpert::getGMTTimeOfDay(void)
 {
+	if (rtc_fn != NULL) {
+		long raw = rtc_raw();
+		return raw > 0 && rtc_anchored ? (long)(((int64_t)raw * USEC_PER_SEC + rtc_offset_us) / USEC_PER_SEC) : 0;
+	}
 	if (!hasRTC) {
 		return 0;
 	}

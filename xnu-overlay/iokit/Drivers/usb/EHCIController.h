@@ -71,6 +71,10 @@ class EHCIController : public PIEUSBHost
 	uint32_t waitEvents;
 	IOLock *portLock;
 	bool portsChanged, stopping, threadRunning;
+	IOLock *scanLock;
+	volatile bool suspended;
+	bool sleepHeld;
+	uint32_t suspendedPorts;
 	uint32_t portDevice[16];
 	uint32_t holdHub, holdPort;
 #if defined(ARM64_BOARD_CONFIG_H700)
@@ -121,6 +125,8 @@ class EHCIController : public PIEUSBHost
 	bool disableHubPort(uint32_t slot, uint8_t port);
 	bool hubPortStatus(uint32_t slot, uint8_t port, uint16_t *status, uint16_t *change);
 	void scanHub(uint32_t slot);
+	void sleepAction(void);
+	void wakeAction(void);
 
 protected:
 	virtual bool platformStart(IOService *provider);
@@ -130,6 +136,8 @@ public:
 	virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
 	virtual void stop(IOService *provider) APPLE_KEXT_OVERRIDE;
 	virtual void free(void) APPLE_KEXT_OVERRIDE;
+	virtual IOReturn callPlatformFunction(const OSSymbol *name, bool wait, void *p1, void *p2, void *p3,
+	    void *p4) APPLE_KEXT_OVERRIDE;
 
 	virtual bool current(uint32_t slot, uint32_t generation) APPLE_KEXT_OVERRIDE;
 	virtual IOReturn controlTransfer(uint32_t slot, uint8_t bmRequestType, uint8_t bRequest, uint16_t wValue,

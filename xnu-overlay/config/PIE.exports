@@ -106,3 +106,4 @@ _pie_rk_graphics_suspend_begin
 _pie_rk_graphics_suspend_end
 _pie_sunxi_read
 _pie_sunxi_update
+_pie_sunxi_register

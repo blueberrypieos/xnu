@@ -10,6 +10,8 @@
 #include <sys/kauth.h>
 #include <sys/proc.h>
 
+extern bool pie_trust_proc_entitlement(proc_t proc, const char *name);
+
 #pragma mark Entitlements
 
 static void
@@ -110,7 +112,7 @@ builtin_queryEntitlementBooleanWithProc(const proc_t proc, const char *entitleme
 	}
 	if (strcmp(entitlement_name, IDENTITYSVC_ENTITLEMENT) != 0 &&
 	    strcmp(entitlement_name, kIOCatalogManagementEntitlement) != 0) {
-		return KERN_NOT_FOUND;
+		return pie_trust_proc_entitlement(proc, entitlement_name) ? KERN_SUCCESS : KERN_NOT_FOUND;
 	}
 	cred = kauth_cred_proc_ref(proc);
 	uid = kauth_cred_getuid(cred);

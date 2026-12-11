@@ -1,0 +1,97 @@
+Description: Suspend to RAM through PSCI
+ The PSCI power manager sets pie_cpu_suspend. On the sleep path the
+ other CPUs call it to switch off, and the boot CPU calls it to suspend
+ the system; when it returns, the boot CPU resumes at once.
+ Match the RK3566 DSI host, whose driver sets the panel up again after
+ a resume.
+Author: The Blueberry Pie OS Authors
+Forwarded: not-needed
+Last-Update: 2026-12-10
+
+--- a/xnu/iokit/KernelConfigTables.cpp
++++ b/xnu/iokit/KernelConfigTables.cpp
+@@ -32,6 +32,7 @@
+ /* Modified 2026-11-20: SDIO on the Raspberry Pi 4 and 5 (APSL 2.0 section 2.2(b)). */
+ /* Modified 2026-11-24: SDIO on the RG353V internal wireless slot (APSL 2.0 section 2.2(b)). */
+ /* Modified 2026-11-29: RK3566 thermal observations (APSL 2.0 section 2.2(b)). */
++/* Modified 2026-12-02: RK3566 DSI panel after a resume (APSL 2.0 section 2.2(b)). */
+ /* Modified 2026-12-03: H700 platform support (APSL 2.0 section 2.2(b)). */
+ /* Modified 2026-12-03: H700 USB host support (APSL 2.0 section 2.2(b)). */
+ /* Modified 2026-12-04: H700 register access and PMIC support (APSL 2.0 section 2.2(b)). */
+@@ -157,6 +158,11 @@
+     "     'IOProviderClass' = IOPlatformDevice;"
+     "     'IONameMatch'     = 'rockchip,rk817';"
+     "   },"
++    "   {"
++    "     'IOClass'         = RKDSIDisplay;"
++    "     'IOProviderClass' = IOPlatformDevice;"
++    "     'IONameMatch'     = 'rockchip,rk3568-mipi-dsi';"
++    "   },"
+ #endif
+ #if !CONFIG_H700
+     "   {"
+--- a/xnu/iokit/conf/files.arm64
++++ b/xnu/iokit/conf/files.arm64
+@@ -4,6 +4,7 @@
+ # Modified 2026-11-20: SDIO on the Raspberry Pi 4 and 5 (APSL 2.0 section 2.2(b)).
+ # Modified 2026-11-24: SDIO on the RG353V internal wireless slot (APSL 2.0 section 2.2(b)).
+ # Modified 2026-11-29: RK3566 thermal observations (APSL 2.0 section 2.2(b)).
++# Modified 2026-12-02: RK3566 DSI panel after a resume (APSL 2.0 section 2.2(b)).
+ # Modified 2026-12-06: Publish checked boot display descriptions (APSL 2.0 section 2.2(b)).
+ # Modified 2026-12-06: Manage RK3566 graphics domains and clocks (APSL 2.0 section 2.2(b)).
+ # Portions Copyright (c) Apple Inc. All rights reserved.
+@@ -54,6 +55,7 @@
+ iokit/Drivers/rockchip/RKSoC.cpp				optional config_pie_hardware
+ iokit/Drivers/rockchip/RKI2C.cpp				optional config_pie_hardware
+ iokit/Drivers/rockchip/RK817.cpp				optional config_pie_hardware
++iokit/Drivers/rockchip/RKDSIDisplay.cpp				optional config_pie_hardware
+ iokit/Drivers/rockchip/RKBootDisplayObserver.cpp			optional config_pie_hardware
+ iokit/Drivers/rpi/BootDisplay.cpp					optional config_rpi
+ iokit/Drivers/rockchip/RKTSADC.cpp				optional config_pie_hardware
+--- a/xnu/osfmk/arm64/cpu.c
++++ b/xnu/osfmk/arm64/cpu.c
+@@ -26,6 +26,7 @@
+  * @APPLE_OSREFERENCE_LICENSE_HEADER_END@
+  */
+ /* Modified 2026-11-01: Raspberry Pi 4 and 5 support (APSL 2.0 section 2.2(b)). */
++/* Modified 2026-12-02: suspend to RAM through PSCI (APSL 2.0 section 2.2(b)). */
+ /* Modified 2026-12-09: Keep the caches across WFI on Cortex-A cores (APSL 2.0 section 2.2(b)). */
+ /*
+  *	File:	arm64/cpu.c
+@@ -96,6 +97,10 @@
+ extern vm_offset_t reset_vector_vaddr;
+ #endif /* APPLEVIRTUALPLATFORM */
+ 
++#if CONFIG_RPI
++void (*pie_cpu_suspend)(bool boot_cpu, uint64_t resume_pa);
++#endif
++
+ #if APPLEVIRTUALPLATFORM
+ extern void __attribute__((noreturn)) arm64_prepare_for_sleep(boolean_t deep_sleep, unsigned int cpu, uint64_t entry_pa);
+ #else
+@@ -1117,6 +1122,13 @@
+ #if CONFIG_CPU_COUNTERS
+ 		mt_sleep();
+ #endif /* CONFIG_CPU_COUNTERS */
++#if CONFIG_RPI
++		if (pie_cpu_suspend) {
++			CleanPoC_Dcache();
++			pie_cpu_suspend(true, ml_static_vtop((vm_offset_t)&LowResetVectorBase));
++			arm_init_cpu(cpu_data_ptr, 0);
++		}
++#endif
+ 		/* ARM64-specific preparation */
+ #if APPLEVIRTUALPLATFORM
+ 		extern bool test_sleep_in_vm;
+@@ -1159,6 +1171,11 @@
+ 			*(volatile uint32_t *)(cpu_data_ptr->coresight_base[CORESIGHT_ED] + ARM_DEBUG_OFFSET_DBGPRCR) = 0;
+ 		}
+ 
++#if CONFIG_RPI
++		if (pie_cpu_suspend) {
++			pie_cpu_suspend(false, 0);
++		}
++#endif
+ 		/* ARM64-specific preparation */
+ #if APPLEVIRTUALPLATFORM
+ 		arm64_prepare_for_sleep(true, cpu_data_ptr->cpu_number, ml_vtophys(reset_vector_vaddr));

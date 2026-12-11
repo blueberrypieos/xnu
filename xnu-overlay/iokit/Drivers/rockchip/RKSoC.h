@@ -47,14 +47,16 @@ IOMemoryMap *RKMapNode(IORegistryEntry *node);
 IOMemoryMap *RKMapNodeRange(IORegistryEntry *node, unsigned index);
 IOMemoryMap *RKMapCompatible(const char *compat);
 IOReturn RKGraphicsReleaseBoot(unsigned domain);
+IOReturn RKGraphicsVOWake(void);
 IOMemoryMap *RKMapPHandle(uint32_t phandle);
 IORegistryEntry *RKFindPHandle(IORegistryEntry *root, uint32_t phandle);
+void RKReserveGPIOLine(unsigned bank, unsigned line, const char *consumer);
 void RKApplyPinctrl(IOService *provider, const char *driver);
 void RKApplyPinctrlNode(IORegistryEntry *provider, const char *driver);
 IORegistryEntry *RKChildNamed(IORegistryEntry *parent, const char *name);
 uint64_t RKPLLRate(IOMemoryMap *cru, uint32_t con, uint32_t mode, unsigned modeShift);
 bool RKWaitForBootVolume(uint32_t seconds = 60);
-bool RKStartThread(OSObject *owner, void (*fn)(void *, wait_result_t));
+bool RKStartThread(OSObject *owner, void (*fn)(void *, wait_result_t), const char *name);
 
 static inline uint32_t
 RKRead(IOMemoryMap *map, uint32_t off)

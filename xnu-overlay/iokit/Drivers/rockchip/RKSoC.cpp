@@ -8,6 +8,7 @@
 #include <IOKit/IOKitKeys.h>
 #include <IOKit/IOLib.h>
 #include <kern/clock.h>
+#include <kern/thread.h>
 #include <libkern/OSByteOrder.h>
 #include <mach/mach_time.h>
 
@@ -76,6 +77,27 @@ RKMapCompatible(const char *compat)
 		OSSafeReleaseNULL(nodes);
 	}
 	return map;
+}
+
+/* Keeps line LINE of GPIOn, n = BANK, for the kernel, as piegpio numbers the banks. */
+void
+RKReserveGPIOLine(unsigned bank, unsigned line, const char *consumer)
+{
+	OSArray *nodes = RPiDTFindCompatible("rockchip,gpio-bank");
+	bool found = false;
+	for (unsigned i = 0; !found && nodes != NULL && i < nodes->getCount(); i++) {
+		IORegistryEntry *node = OSDynamicCast(IORegistryEntry, nodes->getObject(i));
+		OSData *range = node != NULL ? OSDynamicCast(OSData, node->getProperty("gpio-ranges")) : NULL;
+		if (range != NULL && range->getLength() == 16 &&
+		    OSReadBigInt32(range->getBytesNoCopy(), 8) == bank * 32) {
+			RPiReserveGPIOLine(node, line, consumer);
+			found = true;
+		}
+	}
+	OSSafeReleaseNULL(nodes);
+	if (!found) {
+		IOLog("RKSoC: no GPIO%u for %s\n", bank, consumer);
+	}
 }
 
 /* The registers of the node with this phandle, looked up a second time as in RKMapCompatible. */
@@ -257,9 +279,9 @@ RKWaitForBootVolume(uint32_t seconds)
 	return found;
 }
 
-/* Runs fn(owner) on a new kernel thread, which owns a reference to owner and must release it. */
+/* Runs fn(owner) on a new kernel thread named name, which owns a reference to owner and must release it. */
 bool
-RKStartThread(OSObject *owner, void (*fn)(void *, wait_result_t))
+RKStartThread(OSObject *owner, void (*fn)(void *, wait_result_t), const char *name)
 {
 	thread_t thread;
 	owner->retain();
@@ -267,6 +289,7 @@ RKStartThread(OSObject *owner, void (*fn)(void *, wait_result_t))
 		owner->release();
 		return false;
 	}
+	thread_set_thread_name(thread, name);
 	thread_deallocate(thread);
 	return true;
 }
@@ -377,3 +400,4 @@ pie_rk_update(unsigned unit, uint32_t offset, uint32_t mask, uint32_t value)
 
 IOReturn pie_sunxi_read(unsigned, uint32_t, uint32_t *) { return kIOReturnNoDevice; }
 IOReturn pie_sunxi_update(unsigned, uint32_t, uint32_t, uint32_t) { return kIOReturnNoDevice; }
+IOReturn pie_sunxi_register(unsigned, uint32_t, pie_sunxi_register_t *) { return kIOReturnNoDevice; }

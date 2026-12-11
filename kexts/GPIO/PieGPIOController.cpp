@@ -68,6 +68,21 @@ PieGPIOController::start(IOService *provider)
 	if (fWorkLoop == NULL && (fWorkLoop = IOWorkLoop::workLoop()) == NULL) {
 		return false;
 	}
+	const char *functions[] = { kPieGPIOSetOutput, kPieGPIOGetValue, kPieGPIOSetPinctrl, kPieGPIORelease,
+		                    kPieGPIORequestEdges, kPieGPIOGetWriter, kPieGPIOPutWriter };
+	static_assert(sizeof(functions) / sizeof(functions[0]) == sizeof(fFunctions) / sizeof(fFunctions[0]),
+	    "one kept symbol for each platform function");
+	for (unsigned i = 0; i < sizeof(fFunctions) / sizeof(fFunctions[0]); i++) {
+		if (fFunctions[i] == NULL && (fFunctions[i] = OSSymbol::withCStringNoCopy(functions[i])) == NULL) {
+			return false;
+		}
+	}
+	if (fReservedKey == NULL && (fReservedKey = OSSymbol::withCStringNoCopy("IOGPIOReservedLines")) == NULL) {
+		return false;
+	}
+	for (unsigned i = 0; i < kPieGPIOMaxWriters; i++) {
+		fWriters[i].controller = this;
+	}
 	if (!hwStart(provider) || fLineCount == 0 || fLineCount > kPieGPIOMaxChipLines) {
 		IOLog("%s: no lines it can drive (%u)\n", getName(), fLineCount);
 		return false;
@@ -107,6 +122,7 @@ PieGPIOController::start(IOService *provider)
 void
 PieGPIOController::stop(IOService *provider)
 {
+	stopWriters();
 	for (unsigned i = 0; i < fInterruptCount; i++) {
 		fInterrupts[i]->disable();
 		fWorkLoop->removeEventSource(fInterrupts[i]);
@@ -134,6 +150,10 @@ PieGPIOController::free(void)
 	OSSafeReleaseNULL(fGate);
 	OSSafeReleaseNULL(fChipClients);
 	OSSafeReleaseNULL(fWorkLoop);
+	for (unsigned i = 0; i < sizeof(fFunctions) / sizeof(fFunctions[0]); i++) {
+		OSSafeReleaseNULL(fFunctions[i]);
+	}
+	OSSafeReleaseNULL(fReservedKey);
 	super::free();
 }
 
@@ -299,7 +319,7 @@ uint64_t
 PieGPIOController::importReservations(void)
 {
 	uint64_t fresh = 0;
-	OSObject *copy = dtNode()->copyProperty("IOGPIOReservedLines");
+	OSObject *copy = fReservedKey != NULL ? dtNode()->copyProperty(fReservedKey) : NULL;
 	OSDictionary *reserved = OSDynamicCast(OSDictionary, copy);
 	OSCollectionIterator *it = reserved != NULL ? OSCollectionIterator::withCollection(reserved) : NULL;
 	OSSymbol *key;
@@ -454,19 +474,16 @@ PieGPIOController::drive(unsigned line, bool logical)
 		if (pin) {
 			hwSetOutput(line, false);
 		} else {
-			hwWrite(line, false);
-			hwSetOutput(line, true);
+			hwDriveOutput(line, false);
 		}
 	} else if (s.drive == OPEN_SOURCE) {
 		if (pin) {
-			hwWrite(line, true);
-			hwSetOutput(line, true);
+			hwDriveOutput(line, true);
 		} else {
 			hwSetOutput(line, false);
 		}
 	} else {
-		hwWrite(line, pin);
-		hwSetOutput(line, true);
+		hwDriveOutput(line, pin);
 	}
 }
 
@@ -818,7 +835,9 @@ PieGPIOController::releaseLines(PieGPIORequestUserClient *client)
  * same way; kPieGPIORequestEdges (PieGPIOKernelEdges *) makes the line an
  * input whose edges call the driver back (PIEBoard's power button),
  * kept the same way; kPieGPIORelease (consumer) gives back what a
- * consumer kept, edges and all.
+ * consumer kept, edges and all; kPieGPIOGetWriter (PieGPIOWriter *,
+ * consumer) gives a writer for outputs that consumer holds, and
+ * kPieGPIOPutWriter (PieGPIOWriter *) gives it back.
  */
 IOReturn
 PieGPIOController::callPlatformFunction(const OSSymbol *functionName, bool waitForFunction, void *param1,
@@ -847,8 +866,7 @@ PieGPIOController::callPlatformFunction(const OSSymbol *functionName, bool waitF
 			l.peripheral = false;
 			hwClaim(line);
 			hwSetOpenDrain(line, false);
-			hwWrite(line, high);
-			hwSetOutput(line, true);
+			hwDriveOutput(line, high);
 			if (first) {
 				postInfo(line, kPieGPIOLineRequested);
 			}
@@ -877,7 +895,129 @@ PieGPIOController::callPlatformFunction(const OSSymbol *functionName, bool waitF
 	if (functionName->isEqualTo(kPieGPIORequestEdges)) {
 		return param1 != NULL ? requestKernelEdges((const PieGPIOKernelEdges *)param1) : kIOReturnBadArgument;
 	}
+	if (functionName->isEqualTo(kPieGPIOGetWriter)) {
+		return param1 != NULL ? getWriter((PieGPIOWriter *)param1, param2 != NULL ? (const char *)param2 : "kernel") :
+		       kIOReturnBadArgument;
+	}
+	if (functionName->isEqualTo(kPieGPIOPutWriter)) {
+		return param1 != NULL ? putWriter((PieGPIOWriter *)param1) : kIOReturnBadArgument;
+	}
 	return super::callPlatformFunction(functionName, waitForFunction, param1, param2, param3, param4);
+}
+
+void
+PieGPIOController::waitForWrites(WriterSlot *slot)
+{
+	for (unsigned spins = 0; __c11_atomic_load(&slot->writing, __ATOMIC_SEQ_CST) != 0; spins++) {
+		if (spins < 100) {
+			IODelay(1);
+		} else {
+			IOSleep(1);
+		}
+	}
+}
+
+void
+PieGPIOController::dropWriters(uint64_t lines)
+{
+	for (unsigned i = 0; i < kPieGPIOMaxWriters; i++) {
+		WriterSlot &slot = fWriters[i];
+		if ((__c11_atomic_fetch_and(&slot.lines, ~lines, __ATOMIC_SEQ_CST) & lines) != 0) {
+			waitForWrites(&slot);
+		}
+	}
+}
+
+void
+PieGPIOController::stopWriters(void)
+{
+	gated(^IOReturn {
+		fStopping = true;
+		return kIOReturnSuccess;
+	});
+	dropWriters(~0ULL);
+}
+
+/*
+ * A writer for lines the consumer drives as plain outputs: each must be
+ * its reservation, not a request's, a peripheral's or an edge source's.
+ * The writer's slot is free again once all its lines are dropped; its
+ * generation then tells an old writer from the new one.
+ */
+IOReturn
+PieGPIOController::getWriter(PieGPIOWriter *writer, const char *consumer)
+{
+	uint64_t lines = writer->lines;
+	return gated(^IOReturn {
+		if (fStopping) {
+			return kIOReturnNotReady;
+		}
+		if (!hwCanWriteMasked()) {
+			return kIOReturnUnsupported;
+		}
+		if (lines == 0 || (fLineCount < 64 && (lines >> fLineCount) != 0)) {
+			return kIOReturnBadArgument;
+		}
+		for (unsigned line = 0; line < fLineCount; line++) {
+			const Line &l = fLines[line];
+			if ((lines & (1ULL << line)) == 0) {
+				continue;
+			}
+			if (!l.reserved || l.immutable || l.owner != NULL || l.peripheral || l.kernelFn != NULL ||
+			    strncmp(l.consumer, consumer, sizeof(l.consumer)) != 0 || !hwIsOutput(line)) {
+				return kIOReturnNotPermitted;
+			}
+		}
+		for (unsigned i = 0; i < kPieGPIOMaxWriters; i++) {
+			WriterSlot &slot = fWriters[i];
+			if (__c11_atomic_load(&slot.lines, __ATOMIC_ACQUIRE) != 0) {
+				continue;
+			}
+			writer->generation = __c11_atomic_fetch_add(&slot.generation, 1, __ATOMIC_RELAXED) + 1;
+			__c11_atomic_store(&slot.lines, lines, __ATOMIC_RELEASE);
+			writer->context = &slot;
+			writer->write = writeLines;
+			return kIOReturnSuccess;
+		}
+		return kIOReturnNoResources;
+	});
+}
+
+IOReturn
+PieGPIOController::putWriter(PieGPIOWriter *writer)
+{
+	return gated(^IOReturn {
+		uintptr_t at = (uintptr_t)writer->context, first = (uintptr_t)&fWriters[0];
+		if (at < first || at >= first + sizeof(fWriters) || (at - first) % sizeof(fWriters[0]) != 0) {
+			return kIOReturnBadArgument;
+		}
+		WriterSlot *slot = (WriterSlot *)writer->context;
+		if (__c11_atomic_load(&slot->generation, __ATOMIC_RELAXED) == writer->generation &&
+		    __c11_atomic_exchange(&slot->lines, 0, __ATOMIC_SEQ_CST) != 0) {
+			waitForWrites(slot);
+		}
+		writer->context = NULL;
+		writer->lines = 0;
+		return kIOReturnSuccess;
+	});
+}
+
+IOReturn
+PieGPIOController::writeLines(const PieGPIOWriter *writer, uint64_t mask, uint64_t levels)
+{
+	WriterSlot *slot = writer != NULL ? (WriterSlot *)writer->context : NULL;
+	if (slot == NULL || mask == 0 || (mask & ~writer->lines) != 0) {
+		return kIOReturnBadArgument;
+	}
+	IOReturn ret = kIOReturnNotPermitted;
+	__c11_atomic_fetch_add(&slot->writing, 1, __ATOMIC_SEQ_CST);
+	if ((mask & ~__c11_atomic_load(&slot->lines, __ATOMIC_SEQ_CST)) == 0 &&
+	    __c11_atomic_load(&slot->generation, __ATOMIC_ACQUIRE) == writer->generation) {
+		slot->controller->hwWriteMasked(mask, levels & mask);
+		ret = kIOReturnSuccess;
+	}
+	__c11_atomic_fetch_sub(&slot->writing, 1, __ATOMIC_RELEASE);
+	return ret;
 }
 
 #pragma mark pin functions
@@ -1058,6 +1198,7 @@ PieGPIOController::setPinctrl(IORegistryEntry *config, const char *consumer)
 		for (unsigned i = 0; i < count; i++) {
 			const PinSetting &s = list[i];
 			Line &l = fLines[s.line];
+			dropWriters(1ULL << s.line);
 			bool first = !l.reserved;
 			if (first) {
 				l.reserved = true;
@@ -1089,6 +1230,7 @@ PieGPIOController::releaseConsumer(const char *consumer)
 		for (unsigned line = 0; line < fLineCount; line++) {
 			Line &l = fLines[line];
 			if (!l.immutable && l.reserved && l.owner == NULL && strncmp(l.consumer, consumer, sizeof(l.consumer)) == 0) {
+				dropWriters(1ULL << line);
 				if (l.kernelFn != NULL) {
 					hwSetEdges(line, false, false);
 					l.kernelFn = NULL;
@@ -1130,6 +1272,7 @@ PieGPIOController::requestKernelEdges(const PieGPIOKernelEdges *e)
 		    (l.reserved && strncmp(l.consumer, consumer, sizeof(l.consumer)) != 0)) {
 			return kIOReturnBusy;
 		}
+		dropWriters(1ULL << e->line);
 		bool first = !l.reserved;
 		if (first) {
 			l.reserved = true;

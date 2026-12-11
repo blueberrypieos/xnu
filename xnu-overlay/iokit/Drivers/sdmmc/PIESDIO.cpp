@@ -809,6 +809,7 @@ PIESDIOHost::initThread(void *arg, wait_result_t wr)
 		IOLockUnlock(self->irqLock);
 		self->retain();
 		if (start && kernel_thread_start(&PIESDIOHost::irqThread, self, &thread) == KERN_SUCCESS) {
+			thread_set_thread_name(thread, "PIESDIO irq");
 			thread_deallocate(thread);
 		} else {
 			if (start) {
@@ -849,6 +850,7 @@ PIESDIOHost::sdioStartBus(void)
 		release();
 		return false;
 	}
+	thread_set_thread_name(thread, "PIESDIO init");
 	thread_deallocate(thread);
 	return true;
 }

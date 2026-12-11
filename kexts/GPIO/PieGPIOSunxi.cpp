@@ -99,6 +99,7 @@ class PieGPIOSunxiBank : public PieGPIOController
 	IOTimerEventSource *fPoll;
 	unsigned fBank, fUnit;
 	uint32_t fBase, fRising, fFalling, fPrevious, fEdgeHigh;
+	pie_sunxi_register_t fData, fConfig[4];
 	bool fLive, fStarted, fStopped;
 	char fLabel[4];
 
@@ -117,6 +118,10 @@ protected:
 	virtual bool hwRead(unsigned pin) APPLE_KEXT_OVERRIDE { return (read(0x10) & (1U << pin)) != 0; }
 	virtual void hwWrite(unsigned pin, bool high) APPLE_KEXT_OVERRIDE
 	{ if (!fLines[pin].immutable) { update(0x10, 1U << pin, high ? 1U << pin : 0); } }
+	virtual void hwDriveOutput(unsigned pin, bool high) APPLE_KEXT_OVERRIDE;
+	virtual bool hwCanWriteMasked(void) APPLE_KEXT_OVERRIDE { return fData.reg != NULL; }
+	virtual void hwWriteMasked(uint64_t mask, uint64_t levels) APPLE_KEXT_OVERRIDE
+	{ pie_sunxi_register_update(&fData, (uint32_t)mask, (uint32_t)levels); }
 	virtual bool hwSupportsBias(void) APPLE_KEXT_OVERRIDE { return true; }
 	virtual bool hwSetBias(unsigned pin, uint8_t bias) APPLE_KEXT_OVERRIDE;
 	virtual uint8_t hwGetBias(unsigned pin) APPLE_KEXT_OVERRIDE;
@@ -188,6 +193,11 @@ PieGPIOSunxiBank::hwStart(IOService *)
 {
 	uint32_t value;
 	if (pie_sunxi_read(fUnit, fBase + 0x20, &value) != kIOReturnSuccess) { return false; }
+	bool cached = pie_sunxi_register(fUnit, fBase + 0x10, &fData) == kIOReturnSuccess;
+	for (unsigned i = 0; cached && i < (fLineCount + 7) / 8; i++) {
+		cached = pie_sunxi_register(fUnit, fBase + 4 * i, &fConfig[i]) == kIOReturnSuccess;
+	}
+	if (!cached) { fData.reg = NULL; }
 	for (unsigned pin = 0; pin < fLineCount; pin++) {
 		unsigned function = (read(4 * (pin / 8)) >> (4 * (pin % 8))) & 15;
 		if ((function >= 2 && function != 7 && function != 15) || (fBank == 8 && pin == 16)) {
@@ -249,6 +259,25 @@ PieGPIOSunxiBank::free(void)
 	OSSafeReleaseNULL(fPoll);
 	OSSafeReleaseNULL(fNode);
 	PieGPIOController::free();
+}
+
+void
+PieGPIOSunxiBank::hwDriveOutput(unsigned pin, bool high)
+{
+	if (fLines[pin].immutable) { return; }
+	if (fData.reg == NULL) {
+		hwWrite(pin, high);
+		hwSetOutput(pin, true);
+		return;
+	}
+	uint32_t bit = 1U << pin, shift = 4 * (pin % 8);
+	volatile uint32_t *config = fConfig[pin / 8].reg;
+	IOInterruptState state = IOSimpleLockLockDisableInterrupt(fData.lock);
+	*fData.reg = (*fData.reg & ~bit) | (high ? bit : 0);
+	OSSynchronizeIO();
+	*config = (*config & ~(15U << shift)) | (1U << shift);
+	OSSynchronizeIO();
+	IOSimpleLockUnlockEnableInterrupt(fData.lock, state);
 }
 
 bool
@@ -370,14 +399,18 @@ PieGPIOSunxiBank::rollback(const SunxiSetting *s)
 {
 	if (s->function >= 0) { hwSetEdges(s->pin, false, false); }
 	uint32_t bit = 1U << s->pin, shift = 2 * (s->pin % 16);
-	IOReturn ret = pie_sunxi_update(fUnit, fBase + 0x10, bit, s->wasHigh ? bit : 0), r;
-	r = pie_sunxi_update(fUnit, fBase + 0x1c + 4 * (s->pin / 16), 3U << shift, s->wasPull << shift);
-	if (r != kIOReturnSuccess) { ret = r; }
+	IOReturn ret = pie_sunxi_update(fUnit, fBase + 0x1c + 4 * (s->pin / 16), 3U << shift, s->wasPull << shift), r;
 	r = pie_sunxi_update(fUnit, fBase + 0x14 + 4 * (s->pin / 16), 3U << shift, s->wasDrive << shift);
 	if (r != kIOReturnSuccess) { ret = r; }
-	shift = 4 * (s->pin % 8);
-	r = pie_sunxi_update(fUnit, fBase + 4 * (s->pin / 8), 15U << shift, s->wasFunction << shift);
-	if (r != kIOReturnSuccess) { ret = r; }
+	if (s->wasFunction == 1 && fData.reg != NULL) {
+		hwDriveOutput(s->pin, s->wasHigh);
+	} else {
+		r = pie_sunxi_update(fUnit, fBase + 0x10, bit, s->wasHigh ? bit : 0);
+		if (r != kIOReturnSuccess) { ret = r; }
+		shift = 4 * (s->pin % 8);
+		r = pie_sunxi_update(fUnit, fBase + 4 * (s->pin / 8), 15U << shift, s->wasFunction << shift);
+		if (r != kIOReturnSuccess) { ret = r; }
+	}
 	if (ret != kIOReturnSuccess) { IOLog("PieGPIOSunxi: pin %u rollback failed %x\n", s->pin, ret); }
 	Line &line = fLines[s->pin];
 	line = s->was;
@@ -392,6 +425,7 @@ IOReturn
 PieGPIOSunxiBank::configure(const SunxiSetting *s, const char *consumer)
 {
 	if (!available(s->pin, consumer)) { return kIOReturnBusy; }
+	dropWriters(1ULL << s->pin);
 	Line &line = fLines[s->pin];
 	bool first = !line.reserved;
 	line.reserved = true;
@@ -405,8 +439,12 @@ PieGPIOSunxiBank::configure(const SunxiSetting *s, const char *consumer)
 	}
 	if (s->bias != 0) { hwSetBias(s->pin, s->bias); }
 	if (s->drive != 0) { hwSetDrive(s->pin, s->drive); }
-	if (s->output >= 0) { hwWrite(s->pin, s->output != 0); }
-	if (s->function >= 0) { hwSetFunction(s->pin, (unsigned)s->function); }
+	if (s->output >= 0 && s->function == 1) {
+		hwDriveOutput(s->pin, s->output != 0);
+	} else {
+		if (s->output >= 0) { hwWrite(s->pin, s->output != 0); }
+		if (s->function >= 0) { hwSetFunction(s->pin, (unsigned)s->function); }
+	}
 	if (first) { postInfo(s->pin, kPieGPIOLineRequested); }
 	return kIOReturnSuccess;
 }

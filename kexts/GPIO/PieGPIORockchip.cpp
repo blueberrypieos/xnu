@@ -157,6 +157,9 @@ protected:
 	{ return (readReg(RK_GPIO_EXT_PORT) & (1U << pin)) != 0; }
 	virtual void hwWrite(unsigned pin, bool high) APPLE_KEXT_OVERRIDE
 	{ if (!fLines[pin].immutable) { writeBit(RK_GPIO_DR, pin, high); } }
+	virtual bool hwCanWriteMasked(void) APPLE_KEXT_OVERRIDE { return fRegs != NULL; }
+	virtual void hwWriteMasked(uint64_t mask, uint64_t levels) APPLE_KEXT_OVERRIDE
+	{ writeBits(RK_GPIO_DR, (uint32_t)mask, (uint32_t)levels); }
 	virtual bool hwSetBias(unsigned pin, uint8_t bias) APPLE_KEXT_OVERRIDE;
 	virtual uint8_t hwGetBias(unsigned pin) APPLE_KEXT_OVERRIDE;
 	virtual bool hwSupportsBias(void) APPLE_KEXT_OVERRIDE { return true; }
@@ -831,6 +834,7 @@ PieGPIORockchipBank::rollback(const PieRKPinSetting *s, bool touched, bool confi
 void
 PieGPIORockchipBank::reserve(const PieRKPinSetting *s, const char *consumer)
 {
+	dropWriters(1ULL << s->pin);
 	Line &l = fLines[s->pin];
 	if (s->first || s->function != 0) {
 		hwSetEdges(s->pin, false, false);
@@ -855,6 +859,7 @@ PieGPIORockchipBank::configure(const PieRKPinSetting *s, const char *consumer)
 	const Line &l = fLines[s->pin];
 	if (!l.reserved || strncmp(l.consumer, consumer, sizeof(l.consumer)) != 0 || l.immutable ||
 	    (l.fixedReservation && !l.keptHolder)) { return kIOReturnBusy; }
+	dropWriters(1ULL << s->pin);
 	IOReturn ret = kIOReturnSuccess;
 	if (s->function != 0) { hwSetOutput(s->pin, false); }
 	if (s->bias != 0 && !hwSetBias(s->pin, s->bias)) { return kIOReturnIOError; }
@@ -881,6 +886,7 @@ PieGPIORockchipBank::releaseLine(unsigned pin)
 {
 	Line &l = fLines[pin];
 	if (l.immutable || !l.reserved || l.owner != NULL) { return kIOReturnSuccess; }
+	dropWriters(1ULL << pin);
 	uint32_t bit = 1U << pin;
 	if (l.kernelFn != NULL || (fRestore & bit) != 0) { hwSetEdges(pin, false, false); }
 	l.kernelFn = NULL;

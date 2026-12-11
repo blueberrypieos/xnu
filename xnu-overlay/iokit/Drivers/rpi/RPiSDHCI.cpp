@@ -29,6 +29,7 @@
 #define ADMA_CHUNK      32768
 #define BASE_CLOCK_HZ   100000000
 #define POLL_USEC       50
+#define SPIN_USEC       1000
 #define PROGRAMMING_MS  10000
 #define TRANSFER_TRIES  3
 /* R1 card status: out of range, address, block length, write protect, ECC, controller, general error. */
@@ -110,11 +111,17 @@ OSDefineMetaClassAndStructors(RPiSDHCI, PIESDCard);
 bool
 RPiSDHCI::waitFor(uint32_t off, uint32_t mask, uint32_t want, uint32_t usec)
 {
-	for (uint32_t t = 0; t < usec; t += 10) {
+	for (uint32_t t = 0; t < usec;) {
 		if ((rd(off) & mask) == want) {
 			return true;
 		}
-		IODelay(10);
+		if (t < SPIN_USEC) {
+			IODelay(10);
+			t += 10;
+		} else {
+			IOSleep(1);
+			t += 1000;
+		}
 	}
 	return (rd(off) & mask) == want;
 }
@@ -122,7 +129,7 @@ RPiSDHCI::waitFor(uint32_t off, uint32_t mask, uint32_t want, uint32_t usec)
 uint32_t
 RPiSDHCI::waitStatus(uint32_t mask, uint32_t usec)
 {
-	for (uint32_t t = 0;; t += 10) {
+	for (uint32_t t = 0;;) {
 		uint32_t st = rd(SDHCI_INT_STATUS);
 		if (st & (mask | INT_ERROR)) {
 			return st;
@@ -133,7 +140,13 @@ RPiSDHCI::waitStatus(uint32_t mask, uint32_t usec)
 		if (useIRQ && t >= POLL_USEC) {
 			break;
 		}
-		IODelay(10);
+		if (t < SPIN_USEC) {
+			IODelay(10);
+			t += 10;
+		} else {
+			IOSleep(1);
+			t += 1000;
+		}
 	}
 
 	uint64_t deadline;

@@ -213,7 +213,7 @@ class AXP717 : public IOService
 	bool enableADC(void);
 	void batteryPoll(void);
 	void readWiFi(IOService *provider);
-	bool startThread(void (*fn)(void *, wait_result_t));
+	bool startThread(void (*fn)(void *, wait_result_t), const char *name);
 	bool pauseUntil(uint64_t deadline);
 	void threadDone(void);
 	bool endThreads(const char *why);
@@ -484,14 +484,18 @@ AXP717::batteryPoll(void)
 }
 
 bool
-AXP717::startThread(void (*fn)(void *, wait_result_t))
+AXP717::startThread(void (*fn)(void *, wait_result_t), const char *name)
 {
 	thread_t thread;
 	IOLockLock(fLock);
 	fThreads++;
 	retain();
 	IOLockUnlock(fLock);
-	if (kernel_thread_start(fn, this, &thread) == KERN_SUCCESS) { thread_deallocate(thread); return true; }
+	if (kernel_thread_start(fn, this, &thread) == KERN_SUCCESS) {
+		thread_set_thread_name(thread, name);
+		thread_deallocate(thread);
+		return true;
+	}
 	IOLockLock(fLock);
 	fThreads--;
 	IOLockUnlock(fLock);
@@ -580,8 +584,8 @@ AXP717::endThreads(const char *why)
 	if (fLock == NULL || fBus == NULL) { return true; }
 	__atomic_store_n(&fStopping, true, __ATOMIC_RELEASE);
 	if (!lockFor(250)) {
-		(void)H700TryPinOutput(8, 16, false);
-		IOLog("AXP717: stop mutex timeout, PI16 disable requested\n");
+		IOReturn pin = H700TryPinOutput(8, 16, false);
+		IOLog("AXP717: stop mutex timeout, PI16 off: 0x%x\n", pin);
 		return false;
 	}
 	IOLockWakeup(fLock, &fStopping, false);
@@ -667,8 +671,8 @@ AXP717::start(IOService *provider)
 	fOIDs = true;
 	fHalt = registerPrioritySleepWakeInterest(&AXP717::haltRestart, this);
 	fPowerOffSet = rpi_set_power_off(&AXP717::powerOff, this);
-	if (fHalt == NULL || !fPowerOffSet || !keyStart() || !startThread(boostThread) ||
-	    !startThread(keyThread) || !startThread(batteryThread)) {
+	if (fHalt == NULL || !fPowerOffSet || !keyStart() || !startThread(boostThread, "AXP717 boost") ||
+	    !startThread(keyThread, "AXP717 key") || !startThread(batteryThread, "AXP717 battery")) {
 		IOLog("AXP717: start failed, host VBUS disabled\n");
 		cleanup();
 		return false;

@@ -14,7 +14,7 @@
 
 enum {
 	TWI_ADDRESS = 0, TWI_EXT_ADDRESS = 4, TWI_DATA = 8, TWI_CONTROL = 0x0c,
-	TWI_STATUS = 0x10, TWI_DIVIDER = 0x14, TWI_RESET = 0x18,
+	TWI_STATUS = 0x10, TWI_DIVIDER = 0x14, TWI_RESET = 0x18, TWI_LINE = 0x20,
 	CONTROL_ACK = 1U << 2, CONTROL_PENDING = 1U << 3, CONTROL_STOP = 1U << 4,
 	CONTROL_START = 1U << 5, CONTROL_ENABLE = 1U << 6,
 	STATUS_START = 0x08, STATUS_RESTART = 0x10, STATUS_WRITE_ADDRESS = 0x18,
@@ -22,6 +22,9 @@ enum {
 	STATUS_READ_LAST = 0x58, STATUS_IDLE = 0xf8,
 	R_TWI_BGR = 0x19c, R_TWI_GATE = 1U, R_TWI_RELEASE = 1U << 16,
 	DIVIDER_100KHZ = (11U << 3) | 1U,
+	LINE_SDA_DRIVE = 1U, LINE_SDA_HIGH = 1U << 1, LINE_SCL_DRIVE = 1U << 2, LINE_SCL_HIGH = 1U << 3,
+	LINE_SDA = 1U << 4, LINE_SCL = 1U << 5, LINE_RELEASED = LINE_SDA_HIGH | LINE_SCL_HIGH,
+	RECOVERY_PULSES = 9, RECOVERY_ATTEMPTS = 3, HALF_CLOCK_US = 5,
 };
 
 OSDefineMetaClassAndStructors(H700TWI, IOService);
@@ -45,6 +48,43 @@ H700TWI::idle(uint64_t deadline)
 	return false;
 }
 
+uint32_t
+H700TWI::lines(void)
+{
+	return rd(TWI_LINE) & (LINE_SDA | LINE_SCL);
+}
+
+void
+H700TWI::drive(uint32_t value)
+{
+	wr(TWI_LINE, value);
+	IODelay(HALF_CLOCK_US);
+}
+
+bool
+H700TWI::recover(void)
+{
+	for (unsigned attempt = 0; attempt < RECOVERY_ATTEMPTS; attempt++) {
+		bool released = false;
+		if (lines() == (LINE_SDA | LINE_SCL)) {
+			drive(LINE_SCL_DRIVE | LINE_SCL_HIGH | LINE_SDA_DRIVE | LINE_SDA_HIGH);
+			drive(LINE_SCL_DRIVE | LINE_SCL_HIGH | LINE_SDA_DRIVE);
+			drive(LINE_SCL_DRIVE | LINE_SCL_HIGH | LINE_SDA_DRIVE | LINE_SDA_HIGH);
+			released = lines() == (LINE_SDA | LINE_SCL);
+		}
+		for (unsigned n = 0; n < RECOVERY_PULSES && !released; n++) {
+			drive(LINE_SCL_DRIVE | LINE_SDA_DRIVE | LINE_SDA_HIGH);
+			drive(LINE_SCL_DRIVE | LINE_SDA_DRIVE);
+			drive(LINE_SCL_DRIVE | LINE_SCL_HIGH | LINE_SDA_DRIVE);
+			drive(LINE_SCL_DRIVE | LINE_SCL_HIGH | LINE_SDA_DRIVE | LINE_SDA_HIGH);
+			released = lines() == (LINE_SDA | LINE_SCL);
+		}
+		drive(LINE_RELEASED);
+		if (released && lines() == (LINE_SDA | LINE_SCL)) { return true; }
+	}
+	return false;
+}
+
 bool
 H700TWI::reset(void)
 {
@@ -57,6 +97,8 @@ H700TWI::reset(void)
 		if (mach_absolute_time() >= deadline) { return false; }
 		IODelay(2);
 	}
+	IODelay(HALF_CLOCK_US);
+	if (!recover()) { return false; }
 	wr(TWI_DIVIDER, DIVIDER_100KHZ);
 	wr(TWI_ADDRESS, 0);
 	wr(TWI_EXT_ADDRESS, 0);
@@ -130,7 +172,8 @@ H700TWI::transfer(uint8_t address, uint8_t reg, uint8_t *data, uint32_t length, 
 	clock_interval_to_deadline(1000, kMicrosecondScale, &stopEnd);
 	if (!idle(stopEnd) && ret == kIOReturnSuccess) { ret = kIOReturnTimeout; }
 	if (ret != kIOReturnSuccess && !reset()) {
-		IOLog("H700TWI: bus recovery failed\n");
+		uint32_t state = lines();
+		IOLog("H700TWI: R_I2C reset failed, SDA %u SCL %u\n", (state & LINE_SDA) != 0, (state & LINE_SCL) != 0);
 		ret = kIOReturnNotReady;
 	}
 	IOLockUnlock(fLock);
@@ -155,7 +198,7 @@ H700TWI::start(IOService *provider)
 	if (!IOService::start(provider)) { return false; }
 	fLock = IOLockAlloc();
 	fMap = provider->mapDeviceMemoryWithIndex(0, kIOMapInhibitCache);
-	if (fLock == NULL || fMap == NULL || fMap->getPhysicalAddress() != 0x07081400 || fMap->getLength() < 0x1c) {
+	if (fLock == NULL || fMap == NULL || fMap->getPhysicalAddress() != 0x07081400 || fMap->getLength() < TWI_LINE + 4) {
 		IOLog("H700TWI: no R_I2C registers\n");
 		return false;
 	}
@@ -169,7 +212,8 @@ H700TWI::start(IOService *provider)
 		return false;
 	}
 	if (!reset()) {
-		IOLog("H700TWI: R_I2C bus stuck\n");
+		uint32_t state = lines();
+		IOLog("H700TWI: R_I2C reset failed, SDA %u SCL %u\n", (state & LINE_SDA) != 0, (state & LINE_SCL) != 0);
 		return false;
 	}
 	IOLog("H700TWI: R_I2C at 0x07081400, 100 kHz, polled\n");

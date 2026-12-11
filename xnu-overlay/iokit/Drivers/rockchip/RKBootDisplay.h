@@ -27,6 +27,20 @@ RKBootModeCells(const uint32_t *cells, pie_boot_display_t *out)
     return RKBootAxisValid(out->horizontal) && RKBootAxisValid(out->vertical);
 }
 
+static inline bool
+RKBootModeFlag(const char *bytes, size_t length, const char *name, bool *present)
+{
+    *present = false;
+    if (!bytes || !length || bytes[length - 1]) return false;
+    for (size_t i = 0; i < length;) {
+        size_t count = strnlen(bytes + i, length - i);
+        if (count == length - i) return false;
+        if (!strcmp(bytes + i, name)) *present = true;
+        i += count + 1;
+    }
+    return true;
+}
+
 struct RKBootDisplayRegisters {
     uint32_t control, htotal, hactive, vtotal, vactive, post_hactive, post_vactive;
     uint32_t polarity, window, stride, size, display_size, offset, address, mirror;

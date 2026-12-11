@@ -56,19 +56,12 @@ bootCell(IORegistryEntry *node, const char *name, uint32_t *value)
 static bool
 bootFlag(IORegistryEntry *node, const char *name, bool *present)
 {
-    *present = false;
     OSData *data = OSDynamicCast(OSData, node->getProperty("pie,mode-flags"));
-    if (!data) return true;
-    const char *bytes = (const char *)data->getBytesNoCopy();
-    size_t length = data->getLength();
-    if (!length || bytes[length - 1]) return false;
-    for (size_t i = 0; i < length;) {
-        size_t count = strnlen(bytes + i, length - i);
-        if (count == length - i) return false;
-        if (!strcmp(bytes + i, name)) *present = true;
-        i += count + 1;
+    if (!data) {
+        *present = false;
+        return true;
     }
-    return true;
+    return RKBootModeFlag((const char *)data->getBytesNoCopy(), data->getLength(), name, present);
 }
 
 static uint64_t

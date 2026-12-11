@@ -936,7 +936,10 @@ H700SDIO::powerDown(void)
 		IOLog("H700SDIO: DMA stop timeout, resources retained\n");
 		return false;
 	}
-	if (pinsOwned) { (void)H700TryPinOutput(6, 18, false); }
+	if (pinsOwned) {
+		IOReturn reset = H700TryPinOutput(6, 18, false);
+		if (reset != kIOReturnSuccess) { IOLog("H700SDIO: PG18 reset failed: 0x%x\n", reset); }
+	}
 	if (powerOn) {
 		IOReturn ret = AXP717WiFiPower(false);
 		if (ret != kIOReturnSuccess) { IOLog("H700SDIO: CLDO4 disable failed: 0x%x\n", ret); }
@@ -944,8 +947,11 @@ H700SDIO::powerDown(void)
 	}
 	if (controllerOn) { regs[H700SdioCore::Mask / 4] = 0; controllerOn = false; }
 	if (clocksSaved) {
-		(void)H700TryUpdate(PIE_SUNXI_CCU, CCU_MMC1, MMC1_CLOCK_MASK, oldModule);
-		(void)H700TryUpdate(PIE_SUNXI_CCU, CCU_MMC_BGR, MMC1_GATE | MMC1_RESET, oldBus);
+		IOReturn module = H700TryUpdate(PIE_SUNXI_CCU, CCU_MMC1, MMC1_CLOCK_MASK, oldModule);
+		IOReturn bus = H700TryUpdate(PIE_SUNXI_CCU, CCU_MMC_BGR, MMC1_GATE | MMC1_RESET, oldBus);
+		if (module != kIOReturnSuccess || bus != kIOReturnSuccess) {
+			IOLog("H700SDIO: SMHC1 clock restore failed: 0x%x 0x%x\n", module, bus);
+		}
 		clocksSaved = false;
 	}
 	if (rtcSaved) {

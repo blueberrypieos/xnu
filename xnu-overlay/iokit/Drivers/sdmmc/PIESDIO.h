@@ -93,6 +93,7 @@ protected:
 	bool sdioTryInterrupt(void);
 	void sdioInterrupt(void);
 	bool sdioDead(void) { return dead; }
+	bool sdioReinitAfterWake(void) { return reinitCard(NULL); }
 
 public:
 	virtual void free(void) APPLE_KEXT_OVERRIDE;

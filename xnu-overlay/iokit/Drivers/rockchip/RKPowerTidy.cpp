@@ -269,7 +269,7 @@ RKPowerTidy::start(IOService *provider)
 	cru = provider->mapDeviceMemoryWithIndex(0, kIOMapInhibitCache);
 	pmucru = RKMapCompatible("rockchip,rk3568-pmucru");
 	pmu = RKMapCompatible("rockchip,rk3568-pmu");
-	if (cru == NULL || pmucru == NULL || pmu == NULL || !RKStartThread(this, run)) {
+	if (cru == NULL || pmucru == NULL || pmu == NULL || !RKStartThread(this, run, "RKPowerTidy")) {
 		IOLog("RKPowerTidy: no CRU, PMU CRU or PMU registers; nothing turned off\n");
 		super::stop(provider);
 		return false;

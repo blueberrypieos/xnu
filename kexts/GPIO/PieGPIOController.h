@@ -13,7 +13,8 @@
  * that work loop, for at most 64 lines, by offset on the chip. Pin levels
  * there are the pins'; the family applies active-low, emulates open-drain
  * and open-source outputs where the hardware has neither, and debounces in
- * software.
+ * software. A driver with a masked output write (hwWriteMasked) also gives
+ * kernel consumers writers for the outputs they hold, used without the gate.
  */
 
 #ifndef _PIEGPIO_CONTROLLER_H
@@ -30,6 +31,7 @@
 #include "PieGPIO.h"
 
 #define kPieGPIOMaxChipLines 64
+#define kPieGPIOMaxWriters 8
 
 class PieGPIOChipUserClient;
 class PieGPIORequestUserClient;
@@ -101,6 +103,25 @@ protected:
 	virtual bool hwIsOutput(unsigned line) = 0;
 	virtual bool hwRead(unsigned line) = 0;
 	virtual void hwWrite(unsigned line, bool high) = 0;
+	/*
+	 * The pin's level, then the line an output. A driver whose masked
+	 * writes rewrite every pin's level does both in one step.
+	 */
+	virtual void hwDriveOutput(unsigned line, bool high) { hwWrite(line, high); hwSetOutput(line, true); }
+	/*
+	 * Pin levels for the lines in mask, called without the gate. It leaves
+	 * every other line as it is, whatever else writes the same registers.
+	 * False if the hardware has none: no writers.
+	 */
+	virtual bool hwCanWriteMasked(void) { return false; }
+	virtual void hwWriteMasked(uint64_t mask, uint64_t levels) { (void)mask; (void)levels; }
+	/*
+	 * Writers stop driving these lines, before they are released or
+	 * reconfigured. The writes of slots that held them that are already
+	 * past their check have finished when it returns. It may sleep: not
+	 * from an interrupt filter.
+	 */
+	void dropWriters(uint64_t lines);
 	/* GPIOD_LINE_BIAS_*: false if the hardware has no such bias (left as it was). */
 	virtual bool hwSetBias(unsigned line, uint8_t bias) { (void)line; (void)bias; return false; }
 	virtual uint8_t hwGetBias(unsigned line) { (void)line; return 2; /* unknown */ }
@@ -153,12 +174,22 @@ private:
 	IOTimerEventSource *fDebounceTimer;
 	IOFilterInterruptEventSource *fInterrupts[4];
 	unsigned fInterruptCount;
+	bool fStopping;
 	OSSet *fChipClients;
 	Line fLines[kPieGPIOMaxChipLines];
 	bool fHwOpenDrain[kPieGPIOMaxChipLines];
 	char fNames[kPieGPIOMaxChipLines][kPieGPIONameSize];
 	uint32_t fGroupID;
 	_Atomic uint64_t fStampMono, fStampReal;
+	struct WriterSlot {
+		PieGPIOController *controller;
+		_Atomic uint64_t lines;
+		_Atomic uint64_t generation;
+		_Atomic uint32_t writing;
+	};
+	WriterSlot fWriters[kPieGPIOMaxWriters];
+	const OSSymbol *fFunctions[7];
+	const OSSymbol *fReservedKey;
 
 	static bool interruptFilter(OSObject *owner, IOFilterInterruptEventSource *source);
 	static void interruptAction(OSObject *owner, IOInterruptEventSource *source, int count);
@@ -181,6 +212,11 @@ private:
 	IOReturn setPinctrl(IORegistryEntry *config, const char *consumer);
 	virtual IOReturn releaseConsumer(const char *consumer);
 	IOReturn requestKernelEdges(const PieGPIOKernelEdges *e);
+	IOReturn getWriter(PieGPIOWriter *writer, const char *consumer);
+	void stopWriters(void);
+	IOReturn putWriter(PieGPIOWriter *writer);
+	static void waitForWrites(WriterSlot *slot);
+	static IOReturn writeLines(const PieGPIOWriter *writer, uint64_t mask, uint64_t levels);
 	void kernelEdge(unsigned line);
 
 	friend class PieGPIOChipUserClient;

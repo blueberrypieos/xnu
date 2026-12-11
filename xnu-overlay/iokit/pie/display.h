@@ -16,9 +16,11 @@ enum {
     PIE_DISPLAY_CONTROLLER_UNKNOWN = 0,
     PIE_DISPLAY_CONTROLLER_HVS = 1,
     PIE_DISPLAY_CONTROLLER_VOP2 = 2,
+    PIE_DISPLAY_CONTROLLER_DE33 = 3,
     PIE_DISPLAY_CONNECTOR_UNKNOWN = 0,
     PIE_DISPLAY_CONNECTOR_DSI = 1,
     PIE_DISPLAY_CONNECTOR_HDMI = 2,
+    PIE_DISPLAY_CONNECTOR_RGB = 3,
     PIE_DISPLAY_PANEL_UNKNOWN = 0,
     PIE_DISPLAY_PANEL_FIXED = 1,
     PIE_DISPLAY_SYNC_UNKNOWN = 0,
@@ -126,7 +128,67 @@ enum {
 #undef PIE_BOOT_VOP2_INDEX
     PIE_BOOT_VOP2_RECOVERY_REGISTER_COUNT
 };
-enum { PIE_DISPLAY_RECOVERY_VOP2_FULL = 1U << 0 };
+enum { PIE_DISPLAY_RECOVERY_VOP2_FULL = 1U << 0, PIE_DISPLAY_RECOVERY_DE33_FULL = 1U << 1 };
+
+#define PIE_BOOT_DE33_RECOVERY_REGISTERS(X) \
+    X(UI6_ATTR,           0x1c1000U, UINT32_MAX) \
+    X(UI6_SIZE,           0x1c1004U, UINT32_MAX) \
+    X(UI6_COORD,          0x1c1008U, UINT32_MAX) \
+    X(UI6_PITCH,          0x1c100cU, UINT32_MAX) \
+    X(UI6_TOP,            0x1c1010U, UINT32_MAX) \
+    X(UI6_BOTTOM,         0x1c1014U, UINT32_MAX) \
+    X(UI6_TOP_HIGH,       0x1c1080U, UINT32_MAX) \
+    X(UI6_BOTTOM_HIGH,    0x1c1084U, UINT32_MAX) \
+    X(UI6_CHANNEL_SIZE,   0x1c1088U, UINT32_MAX) \
+    X(UI7_ATTR,           0x1e1000U, UINT32_MAX) \
+    X(UI7_SIZE,           0x1e1004U, UINT32_MAX) \
+    X(UI7_COORD,          0x1e1008U, UINT32_MAX) \
+    X(UI7_PITCH,          0x1e100cU, UINT32_MAX) \
+    X(UI7_TOP,            0x1e1010U, UINT32_MAX) \
+    X(UI7_BOTTOM,         0x1e1014U, UINT32_MAX) \
+    X(UI7_TOP_HIGH,       0x1e1080U, UINT32_MAX) \
+    X(UI7_BOTTOM_HIGH,    0x1e1084U, UINT32_MAX) \
+    X(UI7_CHANNEL_SIZE,   0x1e1088U, UINT32_MAX) \
+    X(UI8_ATTR,           0x201000U, UINT32_MAX) \
+    X(UI8_SIZE,           0x201004U, UINT32_MAX) \
+    X(UI8_COORD,          0x201008U, UINT32_MAX) \
+    X(UI8_PITCH,          0x20100cU, UINT32_MAX) \
+    X(UI8_TOP,            0x201010U, UINT32_MAX) \
+    X(UI8_BOTTOM,         0x201014U, UINT32_MAX) \
+    X(UI8_TOP_HIGH,       0x201080U, UINT32_MAX) \
+    X(UI8_BOTTOM_HIGH,    0x201084U, UINT32_MAX) \
+    X(UI8_CHANNEL_SIZE,   0x201088U, UINT32_MAX) \
+    X(BLD_PIPES,          0x281000U, UINT32_MAX) \
+    X(BLD_PIPE0_FILL,     0x281004U, UINT32_MAX) \
+    X(BLD_PIPE0_SIZE,     0x281008U, UINT32_MAX) \
+    X(BLD_PIPE0_COORD,    0x28100cU, UINT32_MAX) \
+    X(BLD_PIPE1_SIZE,     0x281018U, UINT32_MAX) \
+    X(BLD_PIPE1_COORD,    0x28101cU, UINT32_MAX) \
+    X(BLD_PIPE2_SIZE,     0x281028U, UINT32_MAX) \
+    X(BLD_PIPE2_COORD,    0x28102cU, UINT32_MAX) \
+    X(BLD_ROUTE,          0x281080U, UINT32_MAX) \
+    X(BLD_PREMULTIPLY,    0x281084U, UINT32_MAX) \
+    X(BLD_BACKGROUND,     0x281088U, UINT32_MAX) \
+    X(BLD_OUTPUT_SIZE,    0x28108cU, UINT32_MAX) \
+    X(BLD_PIPE0_MODE,     0x281090U, UINT32_MAX) \
+    X(BLD_PIPE1_MODE,     0x281094U, UINT32_MAX) \
+    X(BLD_PIPE2_MODE,     0x281098U, UINT32_MAX) \
+    X(BLD_COLORKEY,       0x2810b0U, UINT32_MAX) \
+    X(BLD_OUTPUT,         0x2810fcU, UINT32_MAX)
+
+enum {
+#define PIE_BOOT_DE33_OFFSET(name, offset, mask) PIE_BOOT_DE33_##name = offset,
+    PIE_BOOT_DE33_RECOVERY_REGISTERS(PIE_BOOT_DE33_OFFSET)
+#undef PIE_BOOT_DE33_OFFSET
+};
+enum {
+#define PIE_BOOT_DE33_INDEX(name, offset, mask) PIE_BOOT_DE33_INDEX_##name,
+    PIE_BOOT_DE33_RECOVERY_REGISTERS(PIE_BOOT_DE33_INDEX)
+#undef PIE_BOOT_DE33_INDEX
+    PIE_BOOT_DE33_RECOVERY_REGISTER_COUNT
+};
+typedef char pie_boot_de33_recovery_fits[
+    (int)PIE_BOOT_DE33_RECOVERY_REGISTER_COUNT <= (int)PIE_BOOT_VOP2_RECOVERY_REGISTER_COUNT ? 1 : -1];
 
 typedef struct { uint32_t offset, value; } pie_display_register_t;
 typedef struct {
@@ -146,7 +208,7 @@ typedef struct {
  * exactly 184 bytes. EINVAL rejects NULL or a mismatched version or capacity
  * without changing the buffer. Other failures clear that validated capacity.
  * Reinitialize version and size after a failed call. Use thread context.
- * The platform symbol set exports this call on the Pis and RK3566.
+ * The platform symbol set exports this call on the Pis, RK3566 and H700.
  *
  * Each snapshot has version, size and a nonzero generation. This generation
  * identifies the boot description. It is independent of console bindings and
@@ -163,6 +225,18 @@ typedef struct {
  * pixel clock. Other active ports remain in the list with unknown fields.
  * The Pi handoff describes the inherited framebuffer. It does not invent a
  * connector, output port, porch, sync polarity or pixel clock.
+ *
+ * The H700 publishes DE33 mixer 0 on TCON LCD0, port 0, as an RGB connector,
+ * from the mode record pieboot leaves in /chosen pieboot,display-mode. Every
+ * field must match the clocks, resets, routing, layer, blender and LCD0
+ * timing. Otherwise a running LCD0 stays in the list with unknown fields.
+ * After a checked H700 handoff, the display's PLLs, clocks, buses and resets
+ * stay on for the rest of the boot: pie_sunxi_update refuses updates that
+ * change their held bits. The IOMMU's bus gate and reset stay at their
+ * checked values. While the IOMMU is clocked, its users must keep DE33
+ * bypassed.
+ * The handoff grants no console ownership. A native driver takes the console
+ * with pie_console_native_acquire and gives it back with native_restore.
  */
 __BEGIN_DECLS
 int pie_boot_display_get(uint32_t ordinal, pie_boot_display_t *output);
@@ -173,7 +247,8 @@ int pie_boot_display_get(uint32_t ordinal, pie_boot_display_t *output);
  * sizeof(*output) before each call. Version 1 requires exactly 464 bytes.
  * EINVAL rejects NULL or a mismatched header without changing the buffer.
  * Other failures clear the validated output. ENOENT ends the output list.
- * ENXIO means no fully checked, stable VOP2 image exists for that output.
+ * ENXIO means no fully checked, stable VOP2 or DE33 image exists for that
+ * output.
  * Partial handoffs and the Pis have no image. Queries never read registers.
  *
  * VOP2_FULL covers exactly the 53 entries in RECOVERY_REGISTERS, in its order.
@@ -185,9 +260,16 @@ int pie_boot_display_get(uint32_t ordinal, pie_boot_display_t *output);
  * bits are not supplied.
  * generation, controller and port match the corresponding display handoff.
  *
+ * DE33_FULL covers exactly the 44 entries in DE33_RECOVERY_REGISTERS, in its
+ * order. Offsets are from the DE base. They are the UI layers of channels 6,
+ * 7 and 8, and the blender of mixer 0. Values are raw, and every word matched
+ * in both boot snapshots. Later entries are zero. Each layer's ATTR word and
+ * BLD_PIPES come before the addresses and sizes in the list. Write them last.
+ *
  * This is a recovery image, not a complete controller save or a write script.
- * Before retaining it for normal or panic recovery, require VOP2_FULL, the
- * expected register count and offsets, and the same handoff generation.
+ * Before retaining it for normal or panic recovery, require VOP2_FULL or
+ * DE33_FULL for the controller, the expected register count and offsets, and
+ * the same handoff generation.
  * Check its enabled windows, addresses, strides, geometry and routing against
  * the consumer's own retained console storage and its display description.
  * Retain that storage and its mappings for the full recovery lifetime. Never

@@ -1970,6 +1970,7 @@ XHCIController::start(IOService *provider)
 		release();
 		return false;
 	}
+	thread_set_thread_name(thread, "XHCI ports");
 	thread_deallocate(thread);
 	return true;
 }

@@ -1,3 +1,110 @@
+xnu (12377.121.6+pie17) blueberry-pie-os; urgency=medium
+
+  * The H700 R_I2C bus is freed before each controller reset. After a soft
+    reboot the AXP717 could hold SDA low in the middle of a byte, so the
+    PMIC driver did not attach and the RG40XX H had no WiFi. A failed reset
+    logs "R_I2C reset failed" with the line states.
+  * Manage the H700 GPU's power and fixed 432 MHz clock on the RG40XX H.
+    When the first power-on fails before the GPU's clock gate opens, its
+    clock, PLL and power domain are put back. The fault stays.
+  * On the RG40XX H the kernel describes the screen pieboot set up, as it
+    does on the RK3566: the mode, timing, pixel clock, framebuffer and the
+    route from DE33 mixer 0 to LCD0. pieboot leaves them in /chosen as
+    pieboot,display-mode. The kernel checks each field against the clocks,
+    resets, layers, blender and LCD0 registers in two snapshots 20 ms
+    apart. It refuses the description when one differs.
+  * The RG40XX H's boot display has a recovery image: the UI layers of
+    channels 6, 7 and 8 and mixer 0's blender, as the boot left them.
+  * After a checked description, the display's PLLs, clocks, buses and
+    resets stay on for the rest of the boot, and the IOMMU's bus gate and
+    reset keep their values. Kernel requests that would change them are
+    refused.
+  * A binary's entitlements count only when root has loaded its cdhash
+    into security.codesigning.pie_trust_cache. The kernel protects such
+    a process as it protects a setuid one.
+  * Only binaries on the root filesystem that root owns, that group and
+    others cannot write and that have no access control list are trusted.
+    A copy anywhere else runs without its entitlements.
+  * A process with com.apple.system-task-ports.read may get the read port
+    of any process but the kernel.
+  * Only root may set exception handlers on a set-id or trusted process,
+    or on one that has changed its user or group IDs.
+  * Entitlements do not count for a process while it is traced, or if it
+    was traced when it execed. A tracer that attaches to a running process
+    turns them off until the next exec.
+  * Entitlements do not count for a process that execs with ASLR off.
+  * Idle cores no longer clean and invalidate their data caches before
+    each WFI. On the Raspberry Pi 4 and the RG40XX H this emptied the L2
+    that all cores share whenever any core went idle.
+  * piegpio gives a kernel driver a writer for output lines it already
+    holds on one GPIO bank. A write sets several of those lines at once,
+    without the work loop: one masked store, or on Rockchip two when the
+    lines are in both halves of the bank. The driver can give the writer
+    back.
+  * A write that includes a line since released, given to a peripheral,
+    reconfigured or given edges is refused. The writer's other lines keep
+    working. Once the bank stops, every line is refused and no new writer
+    is given out. A write already under way ends before the line changes.
+  * On the H700, piegpio sets a pin's level and makes it an output in one
+    step, so a writer on the same bank cannot undo the level in between.
+  * piegpio keeps the names of its platform functions, so a driver's call
+    no longer creates and frees one each time.
+  * The Raspberry Pi 4 and 500+ WiFi no longer takes a card interrupt
+    storm. The SDIO host masked the card interrupt only in its signal
+    enable, so its latched status never cleared. About 7000 interrupts a
+    second kept two kernel threads busy with WiFi idle.
+  * Kernel delays shorter than 50 us spin on every board. They slept
+    before, which made each one a timer interrupt and two thread switches,
+    and slowed every SDIO command. An idle core now wakes from WFI 50 us
+    before each timer it waits for, and waits the rest in WFE. That is one
+    more wake for each timer.
+  * The Raspberry Pi SD card and SDIO hosts spin for at most 1 ms while
+    they wait for the controller, then sleep.
+  * The SDIO, USB host, PMIC and suspend kernel threads have names.
+  * The Miyoo Flip's Mali GPU powers on with the RK3566 graphics profile.
+    Its GPLL runs at 1188 MHz, so the GPU runs at 198 MHz.
+  * Suspend to RAM on the RG353V through PSCI SYSTEM_SUSPEND. Root starts
+    it with debug.pie_suspend=2. The power key or an RTC alarm wakes it.
+    Reading debug.pie_suspend gives 1 until the wake is done or the
+    suspend is refused.
+  * The other CPUs go off with PSCI CPU_OFF. Every interrupt but GPIO0's is
+    masked through the suspend, and unmasked as the boot CPU wakes.
+  * A suspend does not start until the root SD card's transfer is done, the
+    RTC is read and every driver is ready. Otherwise the drivers are put
+    back and debug.pie_suspend_result is -100.
+  * No suspend starts while the power key is off, since the RTC alarm is
+    then masked too. The key work waits until the wake.
+  * Before a suspend each driver that holds the RK3566 GPU is asked to stop
+    its GPU work. When all agree, the kernel powers the GPU off. After the
+    wake it puts the GPU's clock fields back, powers the GPU on again and
+    tells the drivers. A driver that does not agree refuses the suspend.
+  * After a wake the RK3566 GPU's clock fields and the PMU's two voltage
+    gate bits are put back as before the suspend, so the GPU powers on
+    again. The firmware clears those bits in a suspend. A GPU clock parent
+    that does not match the board now answers NotReady instead of
+    Unsupported, and the GPU's clock and power registers are logged when
+    it powers on with an error.
+  * When the first GPU power-on fails before its clock gate opens, the
+    clock select and the supply vote are put back. The fault stays.
+  * The RK817 RTC keeps the calendar across a suspend. debug.pie_rtc_alarm
+    sets an alarm.
+  * The RK817 sleep mode holds the rails through a suspend. vdd_gpu, the
+    codec and camera supplies, BOOST and vdd_cpu are off in sleep.
+  * EHCI suspends its ports and halts in sleep, and resumes them after the
+    wake.
+  * The WiFi chip is off through a suspend. After the wake its supply stays
+    off 200 ms more and the card is set up again as at boot. The wake puts
+    back only the SDIO host's own clock, gate and reset fields.
+  * The DSI panel and its backlight are off in sleep, and the panel is set
+    up again after the wake. The VO power domain comes back through the
+    graphics power manager. The display controller loses its registers in
+    sleep. The wake sets video port 1's mode again in every case. While a
+    graphics driver owns the display, it commits its windows again.
+  * The panel's reset, power and backlight lines and the PMIC sleep line
+    are reserved for the kernel, so piegpio does not hand them out.
+
+ -- Maxwell <maxwell@blueberrypieos.com>  Thu, 10 Dec 2026 04:00:00 +0000
+
 xnu (12377.121.6+pie16) blueberry-pie-os; urgency=medium
 
   * The RK3566's EHCI0 host works. Its PHY is usb2phy1's otg-port.

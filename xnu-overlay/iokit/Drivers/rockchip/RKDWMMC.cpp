@@ -95,6 +95,7 @@ class RKDWMMC : public PIESDCard
 	bool watchWrite, watchOut;
 	char heldStep[HELD_STEPS][LINE_BYTES];
 	unsigned heldSteps;
+	bool hookSet, suspendHeld;
 
 	uint32_t rd(uint32_t off) { return regs[off / 4]; }
 	void wr(uint32_t off, uint32_t v) { regs[off / 4] = v; }
@@ -133,6 +134,7 @@ class RKDWMMC : public PIESDCard
 	void watchBegin(uint32_t index, uint32_t arg, uint32_t count, bool write);
 	void watchEnd(void);
 	static void watchFire(thread_call_param_t p0, thread_call_param_t p1);
+	static bool suspendHandler(void *arg, bool entering);
 
 protected:
 	virtual bool sdPowerUp(void) APPLE_KEXT_OVERRIDE;
@@ -145,6 +147,7 @@ protected:
 
 public:
 	virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
+	virtual void stop(IOService *provider) APPLE_KEXT_OVERRIDE;
 	virtual void free(void) APPLE_KEXT_OVERRIDE;
 };
 
@@ -1224,13 +1227,57 @@ RKDWMMC::start(IOService *provider)
 		return false;
 	}
 	IOLog("RKDWMMC: %u kHz, %s bus\n", sdClockHz / 1000, rd(DW_CTYPE) ? "4-bit" : "1-bit");
+	hookSet = rpi_add_suspend_hook(1000, &RKDWMMC::suspendHandler, this);
 	sdPublish(kIOPropertyInternalKey);
 	return true;
+}
+
+/*
+ * Before a suspend, the transfer under way is waited for, up to the stop's
+ * deadline, and no other starts until after the wake.
+ */
+bool
+RKDWMMC::suspendHandler(void *arg, bool entering)
+{
+	RKDWMMC *me = (RKDWMMC *)arg;
+	if (!entering) {
+		if (me->suspendHeld) {
+			me->suspendHeld = false;
+			IOLockUnlock(me->sdLock);
+		}
+		return true;
+	}
+	uint64_t deadline;
+	clock_interval_to_deadline(kSDStopWaitMs, kMillisecondScale, &deadline);
+	bool idle;
+	while (!(idle = IOLockTryLock(me->sdLock)) && mach_absolute_time() < deadline) {
+		IOSleep(10);
+	}
+	if (!idle) {
+		IOLog("RKDWMMC: %s: a transfer still runs; no suspend\n", me->slot);
+		return false;
+	}
+	me->suspendHeld = true;
+	return true;
+}
+
+void
+RKDWMMC::stop(IOService *provider)
+{
+	if (hookSet) {
+		rpi_remove_suspend_hook(&RKDWMMC::suspendHandler, this);
+		hookSet = false;
+	}
+	super::stop(provider);
 }
 
 void
 RKDWMMC::free(void)
 {
+	if (hookSet) {
+		rpi_remove_suspend_hook(&RKDWMMC::suspendHandler, this);
+		hookSet = false;
+	}
 	if (watchCall != NULL) {
 		thread_call_cancel_wait(watchCall);
 		thread_call_free(watchCall);

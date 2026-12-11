@@ -497,11 +497,17 @@ RPiSDHCISDIO::setWLOn(bool on)
 bool
 RPiSDHCISDIO::waitFor(uint32_t off, uint32_t mask, uint32_t want, uint32_t usec)
 {
-	for (uint32_t t = 0; t < usec; t += 10) {
+	for (uint32_t t = 0; t < usec;) {
 		if ((rd(off) & mask) == want) {
 			return true;
 		}
-		IODelay(10);
+		if (t < SPIN_USEC) {
+			IODelay(10);
+			t += 10;
+		} else {
+			IOSleep(1);
+			t += 1000;
+		}
 	}
 	return (rd(off) & mask) == want;
 }
@@ -727,7 +733,11 @@ RPiSDHCISDIO::sdioRecover(void)
 	failed(0, RESET_CMD | RESET_DATA);
 }
 
-/* At interrupt level: the card's interrupt, masked here, or another controller's on a shared line. */
+/*
+ * At interrupt level: the card's interrupt, or another controller's on a
+ * shared line. The card's is masked here in both enables.
+ * sdioInterruptEnable sets both again once the card is served.
+ */
 bool
 RPiSDHCISDIO::interruptFilter(IOFilterInterruptEventSource *src)
 {
@@ -736,6 +746,7 @@ RPiSDHCISDIO::interruptFilter(IOFilterInterruptEventSource *src)
 		return false;
 	}
 	regs[SDHCI_SIGNAL_ENABLE / 4] = 0;
+	regs[SDHCI_INT_ENABLE / 4] &= ~INT_CARD;
 	return true;
 }
 

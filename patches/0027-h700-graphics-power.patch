@@ -1,0 +1,47 @@
+Description: Manage H700 graphics power and the qualified GPU clock
+ Add the H700 graphics platform to the build and match it on the PRCM
+ power domain unit.
+Author: The Blueberry Pie OS Authors
+Forwarded: not-needed
+Last-Update: 2026-12-07
+
+--- a/xnu/iokit/KernelConfigTables.cpp
++++ b/xnu/iokit/KernelConfigTables.cpp
+@@ -39,6 +39,7 @@
+ /* Modified 2026-12-05: RK3566 unused blocks off at boot (APSL 2.0 section 2.2(b)). */
+ /* Modified 2026-12-06: Manage RK3566 graphics domains and clocks (APSL 2.0 section 2.2(b)). */
+ /* Modified 2026-12-06: RK3566 normal boot after a restart (APSL 2.0 section 2.2(b)). */
++/* Modified 2026-12-07: Manage H700 graphics power and clocks (APSL 2.0 section 2.2(b)). */
+ /*
+  * NOTICE: This file was modified by SPARTA, Inc. in 2005 to introduce
+  * support for mandatory and extensible security protections.  This notice
+@@ -82,6 +83,11 @@
+     "   },"
+ #if CONFIG_H700
+     "   {"
++    "     'IOClass'         = H700GraphicsPlatform;"
++    "     'IOProviderClass' = IOPlatformDevice;"
++    "     'IONameMatch'     = 'allwinner,sun50i-h616-prcm-ppu';"
++    "   },"
++    "   {"
+     "     'IOClass'         = H700SDIO;"
+     "     'IOProviderClass' = IOPlatformDevice;"
+     "     'IONameMatch'     = 'allwinner,sun50i-h616-mmc';"
+--- a/xnu/iokit/conf/files.arm64
++++ b/xnu/iokit/conf/files.arm64
+@@ -28,6 +28,7 @@
+ # Modified 2026-12-04: H700 SMHC1 SDIO host (APSL 2.0 section 2.2(b)).
+ # Modified 2026-12-05: RK3566 unused blocks off at boot (APSL 2.0 section 2.2(b)).
+ # Modified 2026-12-06: RK3566 normal boot after a restart (APSL 2.0 section 2.2(b)).
++# Modified 2026-12-07: Manage H700 graphics power and clocks (APSL 2.0 section 2.2(b)).
+ iokit/Families/IONVRAM/IONVRAMController.cpp				optional iokitcpp
+ 
+ # Power Domains
+@@ -73,6 +74,7 @@
+ iokit/Drivers/allwinner/H700MMC.cpp             optional config_h700
+ iokit/Drivers/allwinner/H700EHCI.cpp            optional config_h700
+ iokit/Drivers/allwinner/H700SoC.cpp             optional config_h700
++iokit/Drivers/allwinner/H700GraphicsPlatform.cpp optional config_h700
+ iokit/Drivers/allwinner/H700TWI.cpp             optional config_h700
+ iokit/Drivers/allwinner/AXP717.cpp              optional config_h700
+ iokit/Drivers/allwinner/H700SDIO.cpp            optional config_h700

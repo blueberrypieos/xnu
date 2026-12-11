@@ -13,6 +13,7 @@
 #define __ARM_ENABLE_SWAP__                  1
 
 #define ARM_ARCH_TIMER
+#define ARM_WFI_KEEPS_CACHES                 1
 
 #define CPU_PHYS_ID_AFF1_AFF0                1
 

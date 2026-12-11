@@ -13,7 +13,7 @@
 IOMemoryMap *H700MapNode(IORegistryEntry *node);
 IORegistryEntry *H700FindPHandle(uint32_t handle);
 IOReturn H700PinOutput(unsigned bank, unsigned pin, bool high);
-/* Cached mappings only. Return Busy instead of waiting for a register lock. Thread context only. */
+/* Cached mappings only. Return Busy if a register lock stays held for about 100 us. Thread context only. */
 IOReturn H700TryPinOutput(unsigned bank, unsigned pin, bool high);
 IOReturn H700TryUpdate(unsigned unit, uint32_t off, uint32_t mask, uint32_t value);
 IOReturn H700PinInput(unsigned bank, unsigned pin);

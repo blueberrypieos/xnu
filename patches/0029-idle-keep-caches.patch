@@ -1,0 +1,31 @@
+Description: Keep the caches across WFI on Cortex-A cores
+ The idle path cleaned and invalidated the data caches by set/way before
+ every WFI, from L1 up to the level that CLIDR_EL1.LoUIS names. On the
+ Cortex-A53 and Cortex-A72 that is L1 and the L2 that all cores share, so
+ each idle entry on any core emptied the L2 for every core. On the
+ Cortex-A55 and Cortex-A76 it is L1 only. WFI keeps the caches on these
+ cores, and the kernel uses no deeper idle state on them, so the boards
+ that use the Cortex common header leave the maintenance out.
+Author: The Blueberry Pie OS Authors
+Forwarded: not-needed
+Last-Update: 2026-12-09
+
+--- a/xnu/osfmk/arm64/cpu.c
++++ b/xnu/osfmk/arm64/cpu.c
+@@ -26,6 +26,7 @@
+  * @APPLE_OSREFERENCE_LICENSE_HEADER_END@
+  */
+ /* Modified 2026-11-01: Raspberry Pi 4 and 5 support (APSL 2.0 section 2.2(b)). */
++/* Modified 2026-12-09: Keep the caches across WFI on Cortex-A cores (APSL 2.0 section 2.2(b)). */
+ /*
+  *	File:	arm64/cpu.c
+  *
+@@ -587,7 +588,7 @@
+ #endif /* CONFIG_CPU_COUNTERS */
+ 
+ 	if (wfi) {
+-#if !defined(APPLE_ARM64_ARCH_FAMILY)
++#if !defined(APPLE_ARM64_ARCH_FAMILY) && !ARM_WFI_KEEPS_CACHES
+ 		platform_cache_idle_enter();
+ #endif
+ 

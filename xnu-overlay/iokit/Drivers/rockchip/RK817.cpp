@@ -11,6 +11,7 @@
 #include <kern/clock.h>
 #include <libkern/OSByteOrder.h>
 #include <mach/mach_time.h>
+#include <os/atomic_private.h>
 #include <sys/errno.h>
 #include <sys/proc.h>
 #include <sys/signal.h>
@@ -43,6 +44,13 @@ enum {
 	PMIC_INT_MSK2 = 0xfd, PMIC_GPIO_INT_CONFIG = 0xfe, INT_REGS = 7,
 	INT_PWRON_FALL = 1U << 0, INT_PWRON_RISE = 1U << 1, INT_POL_HIGH = 1U << 1, SYS_STS_PWRON_UP = 1U << 7,
 	LDO_VSEL = 0x7f, LDO_VSEL_MAX = 0x70, LDO_MIN_UV = 600000, LDO_STEP_UV = 25000,
+	RTC_SECONDS = 0x00, RTC_ALARM_SECONDS = 0x07, RTC_CTRL = 0x0d, RTC_STATUS = 0x0e, RTC_INT = 0x0f,
+	RTC_CTRL_READ_SEL = 1U << 7, RTC_CTRL_GET_TIME = 1U << 6, RTC_CTRL_AMPM = 1U << 3, RTC_CTRL_STOP = 1U << 0,
+	RTC_STATUS_ALARM = 1U << 6, RTC_STATUS_RUN = 1U << 1, RTC_INT_ALARM_EN = 1U << 3, INT_RTC_ALARM = 1U << 5,
+	RTC_RUN_MS = 5000,
+	PMIC_POWER_SLP_EN0 = 0xb5, PMIC_POWER_SLP_EN1 = 0xb6, PMIC_BUCK1_ON_VSEL = 0xbb,
+	SYS_CFG3_SLP_POL = 1U << 5, SYS_CFG3_SLP_FUN = 3U << 3, SYS_CFG3_SLP_FUN_SLEEP = 1U << 3,
+	SLP_EN0_LDO9 = 1U << 4, SLP_EN0_BOOST = 1U << 5, SLEEP_RUN_MS = 20000, RAILS = 13,
 };
 
 /* The charger's state, CHRG_STS<6:4>. */
@@ -127,11 +135,12 @@ enum {
  * Where edge callbacks go. It is never freed, so a callback that a stopping
  * controller still makes finds it; call is NULL once the key work's thread
  * call is gone, and now says a run was asked for since the work last began.
+ * held says a suspend holds the work: an edge then stops the suspend.
  */
 static struct {
 	IOSimpleLock *lock;
 	thread_call_t call;
-	bool now;
+	bool now, held;
 } sKeySink;
 
 struct RK817KeyOp {
@@ -280,6 +289,21 @@ class RK817 : public RKRegulators
 	uint8_t keyBits;
 	uint64_t keyGiveUp, keyRearmAt, keyRunEnd, keyArmedAt;
 	unsigned keyRearmS;
+	bool rtcSet;
+	uint8_t rtcIntOff;
+	bool sleepSet;
+	uint16_t sleepOff;
+	volatile bool suspendHeld;
+	uint32_t parkWant, parkSeq;
+	int32_t parkDone;
+	bool pmicArmed, pmicTouched, cpuCut, alarmOn;
+	uint8_t cpuAddr, cpuSleepReg, sysCfg3Saved;
+	int cpuVsel;
+	IOLock *rtcLock;
+	bool boostSuspend(bool entering);
+	void keyHold(bool held);
+	int park(void);
+	uint8_t intMask(void);
 
 	IOReturn read(uint8_t reg, uint8_t *value);
 	IOReturn write(uint8_t reg, uint8_t value);
@@ -287,6 +311,22 @@ class RK817 : public RKRegulators
 	void keyQuiesce(void);
 	void keyFinish(void);
 	int keyRun(const struct RK817KeyOp *ops, unsigned n);
+	int runOps(const struct RK817KeyOp *ops, unsigned n, uint64_t end);
+	int rtcService(void);
+	static long rtcHandler(void *arg);
+	void sleepPolicy(IORegistryEntry *regulators);
+	bool pmicSleep(bool entering);
+	void findCpuRegulator(IORegistryEntry *provider);
+	int cpuSleepVsel(int value);
+	static bool pmicSleepHandler(void *arg, bool entering);
+
+public:
+	bool rtcRead(uint64_t *secs);
+	bool rtcAlarm(uint32_t in);
+
+private:
+	bool rtcReadLocked(uint64_t *secs);
+	bool rtcAlarmLocked(uint32_t in);
 	int keyArm(void);
 	int keyService(void);
 	void keyReport(bool down);
@@ -322,7 +362,7 @@ class RK817 : public RKRegulators
 	int turnOff(const struct RK817Switch *sw, const char *why);
 	int turnOn(const struct RK817Switch *sw);
 	void unfollow(const char *why);
-	bool startThread(void (*fn)(void *, wait_result_t));
+	bool startThread(void (*fn)(void *, wait_result_t), const char *name);
 	bool pause(uint32_t ms);
 	void threadDone(void);
 	void endThreads(const char *why);
@@ -450,7 +490,10 @@ RK817::keyEdge(void *refcon, uint32_t line, bool rising)
 {
 	if (rising) {
 		IOSimpleLockLock(sKeySink.lock);
-		if (sKeySink.call != NULL) {
+		if (sKeySink.held) {
+			sKeySink.now = true;
+			rpi_suspend_wake();
+		} else if (sKeySink.call != NULL) {
 			sKeySink.now = true;
 			thread_call_enter(sKeySink.call);
 		}
@@ -467,10 +510,16 @@ RK817::keyEdge(void *refcon, uint32_t line, bool rising)
 int
 RK817::keyRun(const struct RK817KeyOp *ops, unsigned n)
 {
+	return runOps(ops, n, keyRunEnd);
+}
+
+int
+RK817::runOps(const struct RK817KeyOp *ops, unsigned n, uint64_t end)
+{
 	unsigned i = 0;
 	while (i < n) {
 		IOLockLock(lock);
-		int slot = ldoSlot(keyRunEnd);
+		int slot = ldoSlot(end);
 		if (slot == SLOT_NONE) {
 			IOLockUnlock(lock);
 			return 0;
@@ -493,10 +542,13 @@ RK817::keyWork(thread_call_param_t p0, thread_call_param_t p1)
 {
 	RK817 *me = (RK817 *)p0;
 	IOSimpleLockLock(sKeySink.lock);
-	sKeySink.now = false;
+	bool held = sKeySink.held;
+	if (!held) {
+		sKeySink.now = false;
+	}
 	IOSimpleLockUnlock(sKeySink.lock);
 	IOLockLock(me->lock);
-	bool stop = me->keyStopping, detach = me->keyDetach, bound = me->keyController != NULL;
+	bool stop = me->keyStopping || held, detach = me->keyDetach, bound = me->keyController != NULL;
 	if (me->keyFresh && !detach) {
 		me->keyFresh = false;
 		me->keyFailed = false;
@@ -678,11 +730,16 @@ RK817::keyArm(void)
 		}
 		keyLine = true;
 	}
-	struct RK817KeyOp unmask = { PMIC_INT_MSK0, true, (uint8_t)~(INT_PWRON_FALL | INT_PWRON_RISE), NULL };
+	IOLockLock(rtcLock);
+	keyArmed = true;
+	struct RK817KeyOp unmask = { PMIC_INT_MSK0, true, intMask(), NULL };
 	if ((r = keyRun(&unmask, 1)) != 1) {
+		keyArmed = false;
+	}
+	IOLockUnlock(rtcLock);
+	if (r != 1) {
 		return r;
 	}
-	keyArmed = true;
 	clock_interval_to_deadline(KEY_REARM_S, kSecondScale, &keyArmedAt);
 	keyBits = 0;
 	keyDown = (sys & SYS_STS_PWRON_UP) == 0;
@@ -731,6 +788,9 @@ RK817::keyService(void)
 		if (r != 1) {
 			return r;
 		}
+		if ((sts & INT_RTC_ALARM) && (r = rtcService()) != 1) {
+			return r;
+		}
 		uint8_t key = sts & (INT_PWRON_FALL | INT_PWRON_RISE);
 		keyBits |= key;
 		struct RK817KeyOp after[] = { { PMIC_INT_STS0, true, key, NULL }, { PMIC_SYS_STS, false, 0, &sys } };
@@ -752,6 +812,521 @@ RK817::keyService(void)
 }
 
 /*
+ * The RTC, in 24-hour BCD from 2000. A read latches the time into the
+ * shadowed registers with a rising GET_TIME and reads them there. The
+ * alarm interrupt shares INT with the power key; it is served on the key
+ * work, which clears it and turns the alarm off.
+ */
+static const uint8_t kMonthDays[12] = { 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
+
+static bool
+leapYear(unsigned y)
+{
+	return (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+}
+
+static unsigned
+monthDays(unsigned y, unsigned m)
+{
+	return kMonthDays[m - 1] + (m == 2 && leapYear(y) ? 1 : 0);
+}
+
+static unsigned
+fromBCD(uint8_t v)
+{
+	return (v >> 4) * 10 + (v & 0xf);
+}
+
+static uint8_t
+toBCD(unsigned v)
+{
+	return (uint8_t)((v / 10) << 4 | (v % 10));
+}
+
+/* PMIC_INT_MSK0 for the key and the RTC alarm, with rtcLock held: all masked while the key is off. */
+uint8_t
+RK817::intMask(void)
+{
+	if (!keyArmed) {
+		return 0xff;
+	}
+	return (uint8_t)~(INT_PWRON_FALL | INT_PWRON_RISE | (alarmOn ? INT_RTC_ALARM : 0));
+}
+
+int
+RK817::rtcService(void)
+{
+	IOLockLock(rtcLock);
+	uint8_t status = 0;
+	struct RK817KeyOp get = { RTC_STATUS, false, 0, &status };
+	int r = keyRun(&get, 1);
+	bool fired = r == 1 && (status & RTC_STATUS_ALARM);
+	if (fired) {
+		alarmOn = false;
+		struct RK817KeyOp clear[] = {
+			{ RTC_INT, true, rtcIntOff, NULL },
+			{ PMIC_INT_MSK0, true, intMask(), NULL },
+			{ PMIC_INT_STS0, true, INT_RTC_ALARM, NULL }, { RTC_STATUS, true, RTC_STATUS_ALARM, NULL },
+		};
+		r = keyRun(clear, 4);
+	} else if (r == 1) {
+		struct RK817KeyOp ack = { PMIC_INT_STS0, true, INT_RTC_ALARM, NULL };
+		r = keyRun(&ack, 1);
+	}
+	IOLockUnlock(rtcLock);
+	if (r == 1 && fired) {
+		IOLog("RK817: RTC alarm\n");
+	}
+	return r;
+}
+
+bool
+RK817::rtcRead(uint64_t *secs)
+{
+	IOLockLock(rtcLock);
+	bool ok = rtcReadLocked(secs);
+	IOLockUnlock(rtcLock);
+	return ok;
+}
+
+bool
+RK817::rtcReadLocked(uint64_t *secs)
+{
+	uint64_t end;
+	clock_interval_to_deadline(RTC_RUN_MS, kMillisecondScale, &end);
+	uint8_t ctrl = 0, status = 0;
+	struct RK817KeyOp first[] = { { RTC_CTRL, false, 0, &ctrl }, { RTC_STATUS, false, 0, &status } };
+	if (runOps(first, 2, end) != 1) {
+		return false;
+	}
+	if ((ctrl & (RTC_CTRL_STOP | RTC_CTRL_AMPM)) != 0 || (status & RTC_STATUS_RUN) == 0) {
+		IOLog("RK817: RTC not running in 24-hour mode, control 0x%02x status 0x%02x\n", ctrl, status);
+		return false;
+	}
+	uint8_t t[6] = { 0 };
+	uint8_t base = ctrl & ~(RTC_CTRL_GET_TIME | RTC_CTRL_READ_SEL);
+	struct RK817KeyOp ops[] = {
+		{ RTC_CTRL, true, (uint8_t)(base | RTC_CTRL_READ_SEL), NULL },
+		{ RTC_CTRL, true, (uint8_t)(base | RTC_CTRL_READ_SEL | RTC_CTRL_GET_TIME), NULL },
+		{ RTC_SECONDS, false, 0, &t[0] }, { RTC_SECONDS + 1, false, 0, &t[1] }, { RTC_SECONDS + 2, false, 0, &t[2] },
+		{ RTC_SECONDS + 3, false, 0, &t[3] }, { RTC_SECONDS + 4, false, 0, &t[4] }, { RTC_SECONDS + 5, false, 0, &t[5] },
+		{ RTC_CTRL, true, base, NULL },
+	};
+	if (runOps(ops, 9, end) != 1) {
+		return false;
+	}
+	unsigned sec = fromBCD(t[0] & 0x7f), min = fromBCD(t[1] & 0x7f), hour = fromBCD(t[2] & 0x3f);
+	unsigned day = fromBCD(t[3] & 0x3f), month = fromBCD(t[4] & 0x1f), year = 2000 + fromBCD(t[5]);
+	if (sec > 59 || min > 59 || hour > 23 || month < 1 || month > 12 || day < 1 || day > monthDays(year, month)) {
+		IOLog("RK817: RTC reads %02x %02x %02x %02x %02x %02x\n", t[5], t[4], t[3], t[2], t[1], t[0]);
+		return false;
+	}
+	uint64_t days = 0;
+	for (unsigned y = 1970; y < year; y++) {
+		days += leapYear(y) ? 366 : 365;
+	}
+	for (unsigned m = 1; m < month; m++) {
+		days += monthDays(year, m);
+	}
+	days += day - 1;
+	*secs = ((days * 24 + hour) * 60 + min) * 60 + sec;
+	return true;
+}
+
+bool
+RK817::rtcAlarm(uint32_t in)
+{
+	IOLockLock(rtcLock);
+	bool ok = rtcAlarmLocked(in);
+	IOLockUnlock(rtcLock);
+	return ok;
+}
+
+bool
+RK817::rtcAlarmLocked(uint32_t in)
+{
+	uint64_t end, now;
+	clock_interval_to_deadline(RTC_RUN_MS, kMillisecondScale, &end);
+	uint8_t intr = 0;
+	struct RK817KeyOp get = { RTC_INT, false, 0, &intr };
+	if (runOps(&get, 1, end) != 1) {
+		return false;
+	}
+	rtcIntOff = intr & ~RTC_INT_ALARM_EN;
+	if (in == 0) {
+		alarmOn = false;
+		struct RK817KeyOp off[] = {
+			{ RTC_INT, true, rtcIntOff, NULL }, { RTC_STATUS, true, RTC_STATUS_ALARM, NULL },
+			{ PMIC_INT_MSK0, true, intMask(), NULL },
+		};
+		return runOps(off, 3, end) == 1;
+	}
+	if (!keyArmed || !rtcReadLocked(&now)) {
+		return false;
+	}
+	uint64_t at = now + in, days = at / 86400, rest = at % 86400;
+	unsigned year = 1970, month = 1;
+	while (days >= (leapYear(year) ? 366U : 365U)) {
+		days -= leapYear(year) ? 366 : 365;
+		year++;
+	}
+	while (days >= monthDays(year, month)) {
+		days -= monthDays(year, month);
+		month++;
+	}
+	if (year < 2000 || year > 2099) {
+		return false;
+	}
+	clock_interval_to_deadline(RTC_RUN_MS, kMillisecondScale, &end);
+	alarmOn = true;
+	struct RK817KeyOp ops[] = {
+		{ RTC_INT, true, rtcIntOff, NULL }, { RTC_STATUS, true, RTC_STATUS_ALARM, NULL },
+		{ PMIC_INT_STS0, true, INT_RTC_ALARM, NULL },
+		{ RTC_ALARM_SECONDS, true, toBCD((unsigned)(rest % 60)), NULL },
+		{ RTC_ALARM_SECONDS + 1, true, toBCD((unsigned)(rest / 60 % 60)), NULL },
+		{ RTC_ALARM_SECONDS + 2, true, toBCD((unsigned)(rest / 3600)), NULL },
+		{ RTC_ALARM_SECONDS + 3, true, toBCD((unsigned)days + 1), NULL },
+		{ RTC_ALARM_SECONDS + 4, true, toBCD(month), NULL },
+		{ RTC_ALARM_SECONDS + 5, true, toBCD(year - 2000), NULL },
+		{ RTC_INT, true, (uint8_t)(rtcIntOff | RTC_INT_ALARM_EN), NULL },
+		{ PMIC_INT_MSK0, true, intMask(), NULL },
+	};
+	if (runOps(ops, 11, end) != 1) {
+		return false;
+	}
+	IOLog("RK817: RTC alarm at %llu, now %llu\n", at, now);
+	return true;
+}
+
+long
+RK817::rtcHandler(void *arg)
+{
+	uint64_t secs;
+	return ((RK817 *)arg)->rtcRead(&secs) ? (long)secs : 0;
+}
+
+/*
+ * The PMIC's sleep mode for a suspend. The SoC drives the SLEEP pin while it
+ * is suspended; with SLP_FUN at sleep, the PMIC then holds each rail as its
+ * SLP_EN bit and SLP_VSEL say. Rails are numbered 0-3 for BUCK1-4 and 4-12
+ * for LDO1-9. A rail goes off in sleep only when its device tree node says
+ * regulator-off-in-suspend and it is none of the rails this kernel needs
+ * through a suspend: the logic domain, which the firmware keeps powered,
+ * the SD card's I/O, the 1.8 V I/O rail and the PHYs' 0.9 V supply. Every
+ * other rail keeps its running state and voltage. BOOST is off in sleep.
+ * SLP_FUN is set last and cleared first.
+ */
+static const char *const kSleepKeep[] = { "vdd_logic", "vccio_sd", "vcc_1v8", "vdda_0v9" };
+
+void
+RK817::sleepPolicy(IORegistryEntry *regulators)
+{
+	sleepOff = 0;
+	for (unsigned r = 0; r < RAILS && regulators != NULL; r++) {
+		char name[12];
+		snprintf(name, sizeof(name), r < 4 ? "DCDC_REG%u" : "LDO_REG%u", r < 4 ? r + 1 : r - 3);
+		IORegistryEntry *node = RKChildNamed(regulators, name);
+		IORegistryEntry *mem = node != NULL ? RKChildNamed(node, "regulator-state-mem") : NULL;
+		OSData *label = node != NULL ? OSDynamicCast(OSData, node->getProperty("regulator-name")) : NULL;
+		bool off = mem != NULL && mem->getProperty("regulator-off-in-suspend") != NULL;
+		for (unsigned k = 0; off && label != NULL && k < sizeof(kSleepKeep) / sizeof(kSleepKeep[0]); k++) {
+			if (strncmp((const char *)label->getBytesNoCopy(), kSleepKeep[k], label->getLength()) == 0) {
+				off = false;
+			}
+		}
+		if (off) {
+			sleepOff |= (uint16_t)(1U << r);
+		}
+		OSSafeReleaseNULL(mem);
+		OSSafeReleaseNULL(node);
+	}
+	IOLog("RK817: rails off in sleep 0x%04x\n", sleepOff);
+}
+
+bool
+RK817::pmicSleep(bool entering)
+{
+	uint64_t end;
+	clock_interval_to_deadline(SLEEP_RUN_MS, kMillisecondScale, &end);
+	uint8_t cfg = 0;
+	struct RK817KeyOp getCfg = { PMIC_SYS_CFG3, false, 0, &cfg };
+	if (runOps(&getCfg, 1, end) != 1) {
+		return false;
+	}
+	uint8_t slpBits = SYS_CFG3_SLP_FUN | SYS_CFG3_SLP_POL;
+	if (!entering) {
+		if (!pmicTouched) {
+			return true;
+		}
+		uint8_t back = (uint8_t)((cfg & SYS_CFG3_KEEP & ~slpBits) | (sysCfg3Saved & slpBits));
+		struct RK817KeyOp put = { PMIC_SYS_CFG3, true, back, NULL };
+		if (runOps(&put, 1, end) != 1) {
+			return false;
+		}
+		pmicTouched = false;
+		return true;
+	}
+	if (!pmicTouched) {
+		sysCfg3Saved = cfg;
+	}
+	uint8_t en[4] = { 0 };
+	struct RK817KeyOp getEn[] = {
+		{ PMIC_POWER_EN0, false, 0, &en[0] }, { PMIC_POWER_EN1, false, 0, &en[1] },
+		{ (uint8_t)(PMIC_POWER_EN1 + 1), false, 0, &en[2] }, { PMIC_POWER_EN3, false, 0, &en[3] },
+	};
+	if (runOps(getEn, 4, end) != 1) {
+		return false;
+	}
+	uint16_t running = (uint16_t)((en[0] & 0xf) | (en[1] & 0xf) << 4 | (en[2] & 0xf) << 8 | (en[3] & 1) << 12);
+	uint16_t kept = running & ~sleepOff;
+	for (unsigned r = 0; r < RAILS; r++) {
+		if (!(kept & (1U << r))) {
+			continue;
+		}
+		uint8_t on_reg = r < 4 ? (uint8_t)(PMIC_BUCK1_ON_VSEL + 3 * r) : (uint8_t)(PMIC_LDO1_ON_VSEL + 2 * (r - 4));
+		uint8_t on = 0, slp = 0;
+		struct RK817KeyOp get[] = { { on_reg, false, 0, &on }, { (uint8_t)(on_reg + 1), false, 0, &slp } };
+		if (runOps(get, 2, end) != 1) {
+			return false;
+		}
+		uint8_t want = (uint8_t)((slp & 0x80) | (on & 0x7f));
+		if (want != slp) {
+			struct RK817KeyOp put = { (uint8_t)(on_reg + 1), true, want, NULL };
+			if (runOps(&put, 1, end) != 1) {
+				return false;
+			}
+		}
+	}
+	uint8_t slp0 = (uint8_t)((kept & 0xf) | ((kept >> 12) & 1 ? SLP_EN0_LDO9 : 0));
+	uint8_t slp1 = (uint8_t)((kept >> 4) & 0xff);
+	uint8_t cfgSleep = (uint8_t)((cfg & SYS_CFG3_KEEP & ~slpBits) | SYS_CFG3_SLP_POL | SYS_CFG3_SLP_FUN_SLEEP);
+	uint8_t back0 = 0, back1 = 0, back3 = 0;
+	struct RK817KeyOp set[] = {
+		{ PMIC_POWER_SLP_EN0, true, slp0, NULL }, { PMIC_POWER_SLP_EN1, true, slp1, NULL },
+		{ PMIC_POWER_SLP_EN0, false, 0, &back0 }, { PMIC_POWER_SLP_EN1, false, 0, &back1 },
+		{ PMIC_SYS_CFG3, true, cfgSleep, NULL }, { PMIC_SYS_CFG3, false, 0, &back3 },
+	};
+	pmicTouched = true;
+	if (runOps(set, 6, end) != 1 || (back0 & 0x7f) != slp0 || back1 != slp1 ||
+	    (back3 & slpBits) != (cfgSleep & slpBits)) {
+		return false;
+	}
+	IOLog("RK817: sleep mode: running 0x%04x, SLP_EN 0x%02x 0x%02x, SYS_CFG3 0x%02x\n", running, back0, back1,
+	    back3);
+	return true;
+}
+
+enum { CPU_VSEL_EN = 0x80 };
+
+/*
+ * The CPU's regulator, a FAN53555 or one like it on the PMIC's bus, when its
+ * device tree node has fcs,suspend-voltage-selector, the VSEL register the
+ * SoC's sleep pin selects, and says regulator-off-in-suspend.
+ */
+void
+RK817::findCpuRegulator(IORegistryEntry *provider)
+{
+	static const char *const compatible[] = { "fcs,fan53555", "silergy,syr827", "silergy,syr828" };
+	cpuAddr = 0;
+	IORegistryEntry *parent = provider->copyParentEntry(gIODTPlane);
+	OSIterator *it = parent != NULL ? parent->getChildIterator(gIODTPlane) : NULL;
+	for (OSObject *o; it != NULL && cpuAddr == 0 && (o = it->getNextObject()) != NULL;) {
+		IORegistryEntry *c = OSDynamicCast(IORegistryEntry, o);
+		OSData *compat = c != NULL ? OSDynamicCast(OSData, c->getProperty("compatible")) : NULL;
+		OSData *reg = c != NULL ? OSDynamicCast(OSData, c->getProperty("pieboot,bus-reg")) : NULL;
+		OSData *sel = c != NULL ? OSDynamicCast(OSData, c->getProperty("fcs,suspend-voltage-selector")) : NULL;
+		if (compat == NULL || reg == NULL || reg->getLength() < 16 || sel == NULL || sel->getLength() != 4) {
+			continue;
+		}
+		bool match = false;
+		for (unsigned k = 0; !match && k < sizeof(compatible) / sizeof(compatible[0]); k++) {
+			match = strncmp((const char *)compat->getBytesNoCopy(), compatible[k], compat->getLength()) == 0;
+		}
+		IORegistryEntry *mem = match ? RKChildNamed(c, "regulator-state-mem") : NULL;
+		uint64_t a = *(const uint64_t *)reg->getBytesNoCopy();
+		uint32_t v = OSSwapBigToHostInt32(*(const uint32_t *)sel->getBytesNoCopy());
+		if (mem != NULL && mem->getProperty("regulator-off-in-suspend") != NULL && a > 0 && a <= 0x7f && v <= 1) {
+			cpuAddr = (uint8_t)a;
+			cpuSleepReg = (uint8_t)v;
+		}
+		OSSafeReleaseNULL(mem);
+	}
+	OSSafeReleaseNULL(it);
+	OSSafeReleaseNULL(parent);
+	if (cpuAddr != 0) {
+		IOLog("RK817: vdd_cpu at 0x%02x off in sleep, VSEL%u\n", cpuAddr, cpuSleepReg);
+	}
+}
+
+/* The CPU regulator's sleep VSEL register: read when value is negative, else written. The value, or -1. */
+int
+RK817::cpuSleepVsel(int value)
+{
+	uint8_t v = (uint8_t)value;
+	uint64_t end;
+	clock_interval_to_deadline(SLEEP_RUN_MS, kMillisecondScale, &end);
+	IOLockLock(lock);
+	IOReturn ret = kIOReturnNotReady;
+	if (ldoSlot(end) != SLOT_NONE) {
+		ret = value >= 0 ? bus->writeRegisters(cpuAddr, cpuSleepReg, &v, 1) :
+		    bus->readRegisters(cpuAddr, cpuSleepReg, &v, 1);
+	}
+	IOLockUnlock(lock);
+	if (ret != kIOReturnSuccess) {
+		IOLog("RK817: vdd_cpu VSEL%u failed\n", cpuSleepReg);
+		return -1;
+	}
+	return v;
+}
+
+/*
+ * A suspend: the key work held, so the key and the RTC alarm stay armed,
+ * the follow thread held, BOOST off, the PMIC's sleep mode set and the CPU
+ * regulator's sleep VSEL off, all put back after the wake. No suspend while
+ * the key is off, since its interrupt is then masked with the alarm's, or
+ * while a key or alarm edge waits for the work.
+ */
+bool
+RK817::boostSuspend(bool entering)
+{
+	if (entering) {
+		keyHold(true);
+		if (keyCall != NULL) {
+			thread_call_cancel_wait(keyCall);
+		}
+		bool waiting = false;
+		if (sKeySink.lock != NULL) {
+			IOSimpleLockLock(sKeySink.lock);
+			waiting = sKeySink.now;
+			IOSimpleLockUnlock(sKeySink.lock);
+		}
+		IOLockLock(rtcLock);
+		bool armed = keyArmed && keyLine;
+		IOLockUnlock(rtcLock);
+		if (!armed) {
+			IOLog("RK817: no suspend: the power key and RTC alarm are masked\n");
+			return false;
+		}
+		if (waiting) {
+			IOLog("RK817: no suspend: a key or alarm event waits\n");
+			return false;
+		}
+		parkSeq = parkSeq % 0x7fffffffU + 1;
+		int32_t want = (int32_t)parkSeq;
+		os_atomic_store(&parkWant, (uint32_t)want, release);
+		suspendHeld = true;
+		if (following & 1U) {
+			int32_t done = 0;
+			for (int t = 0; done != want && done != -want && t < 2000 / FOLLOW_MS; t++) {
+				IOSleep(FOLLOW_MS);
+				done = os_atomic_load(&parkDone, acquire);
+			}
+			if (done != want) {
+				IOLog("RK817: BOOST not held for the suspend\n");
+				return false;
+			}
+		}
+		pmicArmed = pmicSleep(true);
+		if (pmicArmed && cpuAddr != 0) {
+			if (!cpuCut) {
+				cpuVsel = cpuSleepVsel(-1);
+				pmicArmed = cpuVsel >= 0;
+				cpuCut = pmicArmed && (cpuVsel & CPU_VSEL_EN);
+			}
+			if (cpuCut) {
+				pmicArmed = cpuSleepVsel(cpuVsel & ~CPU_VSEL_EN) >= 0;
+			}
+		}
+		IOLog("RK817: sleep mode for the suspend: %s, vdd_cpu %s\n", pmicArmed ? "set" : "not set",
+		    cpuCut && pmicArmed ? "off" : "on");
+		return pmicArmed;
+	}
+	bool back = true;
+	if (cpuCut) {
+		back = cpuSleepVsel(cpuVsel) >= 0;
+		cpuCut = !back;
+	}
+	back = pmicSleep(false) && back;
+	pmicArmed = false;
+	suspendHeld = false;
+	if (!back) {
+		IOLog("RK817: the sleep mode was not all put back\n");
+	}
+	keyHold(false);
+	if (keyCall != NULL) {
+		keyKick();
+	}
+	return back;
+}
+
+void
+RK817::keyHold(bool held)
+{
+	if (sKeySink.lock != NULL) {
+		IOSimpleLockLock(sKeySink.lock);
+		sKeySink.held = held;
+		IOSimpleLockUnlock(sKeySink.lock);
+	}
+}
+
+/*
+ * On the follow thread: BOOST off for a suspend. 1 when done, -1 when not.
+ * The thread turns it on again after the wake, as it follows the charger.
+ */
+int
+RK817::park(void)
+{
+	const struct RK817Switch *sw = &rk817Switches[0];
+	if (!(following & 1U)) {
+		return 1;
+	}
+	int state = switchState(sw);
+	if (state == 1 && turnOff(sw, " for a suspend") != 0) {
+		return -1;
+	}
+	return state < 0 ? -1 : 1;
+}
+
+bool
+RK817::pmicSleepHandler(void *arg, bool entering)
+{
+	return ((RK817 *)arg)->boostSuspend(entering);
+}
+
+static RK817 *sRTC;
+static IOLock *sRTCLock;
+
+/* debug.pie_rtc_alarm (root): an RTC alarm this many seconds on, 0 for none; reads the RTC's seconds. */
+static int
+sysctl_rtc_alarm SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	IOLockLock(sRTCLock);
+	RK817 *rtc = sRTC;
+	if (rtc != NULL) {
+		rtc->retain();
+	}
+	IOLockUnlock(sRTCLock);
+	uint64_t now = 0;
+	int value = rtc != NULL && rtc->rtcRead(&now) ? (int)now : -1, changed = 0;
+	int err = sysctl_io_number(req, value, sizeof(value), &value, &changed);
+	if (!err && changed) {
+		if (rtc == NULL) {
+			err = ENODEV;
+		} else if (value < 0 || value > 86400) {
+			err = EINVAL;
+		} else if (!rtc->rtcAlarm((uint32_t)value)) {
+			err = EIO;
+		}
+	}
+	OSSafeReleaseNULL(rtc);
+	return err;
+}
+
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, pie_rtc_alarm, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
+    sysctl_rtc_alarm, "I", "RK817 RTC alarm in seconds; reads the RTC");
+
+/*
  * The key masked as far as a slot allows, its line released unless its
  * controller has gone, KEY_POWER up and its device removed. A gone
  * controller is let go, and one published since is used; otherwise the
@@ -763,19 +1338,21 @@ RK817::keyDrop(const char *why, bool gone)
 	IOLog("RK817: power key off: %s\n", why);
 	bool held = keyArmed && mach_absolute_time() >= keyArmedAt;
 	clock_interval_to_deadline(KEY_RUN_MS, kMillisecondScale, &keyRunEnd);
+	IOLockLock(rtcLock);
+	keyArmed = false;
 	if (keyTouched) {
-		struct RK817KeyOp mask = { PMIC_INT_MSK0, true, 0xff, NULL };
+		struct RK817KeyOp mask = { PMIC_INT_MSK0, true, intMask(), NULL };
 		if (keyRun(&mask, 1) == 1) {
 			keyTouched = false;
 		}
 	}
+	IOLockUnlock(rtcLock);
 	keyMaskGiven = false;
 	keyBits = 0;
 	if (keyLine && !gone) {
 		PieGPIOCall(keyController, kPieGPIORelease, (void *)KEY_CONSUMER, NULL, NULL);
 	}
 	keyLine = false;
-	keyArmed = false;
 	keyGiveUp = 0;
 	if (keyDev != NULL) {
 		if (keyDown) {
@@ -1048,14 +1625,14 @@ RK817::unfollow(const char *why)
 	following = 0;
 }
 
-/* Runs fn on a new thread, counted until it calls threadDone. */
+/* Runs fn on a new thread named name, counted until it calls threadDone. */
 bool
-RK817::startThread(void (*fn)(void *, wait_result_t))
+RK817::startThread(void (*fn)(void *, wait_result_t), const char *name)
 {
 	IOLockLock(lock);
 	threads++;
 	IOLockUnlock(lock);
-	if (RKStartThread(this, fn)) {
+	if (RKStartThread(this, fn, name)) {
 		return true;
 	}
 	IOLockLock(lock);
@@ -1112,6 +1689,14 @@ RK817::follow(void *arg, wait_result_t wr)
 	clock_interval_to_deadline(60000, kMillisecondScale, &giveUp);
 	while (me->pause(first ? 0 : FOLLOW_MS)) {
 		first = false;
+		if (me->suspendHeld) {
+			int32_t want = (int32_t)os_atomic_load(&me->parkWant, acquire);
+			int32_t done = os_atomic_load(&me->parkDone, relaxed);
+			if (want != done && want != -done) {
+				os_atomic_store(&me->parkDone, me->park() == 1 ? want : -want, release);
+			}
+			continue;
+		}
 		bool second = mach_absolute_time() >= nextSecond, now = false;
 		if (second) {
 			clock_interval_to_deadline(1000, kMillisecondScale, &nextSecond);
@@ -2056,7 +2641,8 @@ RK817::start(IOService *provider)
 		return false;
 	}
 	lock = IOLockAlloc();
-	if (lock == NULL) {
+	rtcLock = IOLockAlloc();
+	if (lock == NULL || rtcLock == NULL) {
 		return false;
 	}
 	lastUsb = -1;
@@ -2146,7 +2732,7 @@ RK817::start(IOService *provider)
 		    tried ? "cannot be read" : "are not read while BOOST may be on");
 	}
 
-	if (following != 0 && !startThread(&RK817::follow)) {
+	if (following != 0 && !startThread(&RK817::follow, "RK817 follow")) {
 		IOLog("RK817: no thread to follow the charger's USB power\n");
 		unfollow(": nothing follows the charger's USB power");
 	}
@@ -2160,12 +2746,33 @@ RK817::start(IOService *provider)
 		}
 	}
 	powerOffSet = rpi_set_power_off(&RK817::powerOffHandler, this);
+	if (keyNotifier != NULL && onRG353V()) {
+		rtcIntOff = 0;
+		IORegistryEntry *regs = RKChildNamed(provider, "regulators");
+		sleepPolicy(regs);
+		OSSafeReleaseNULL(regs);
+		findCpuRegulator(provider);
+		sleepSet = rpi_add_suspend_hook(100, &RK817::pmicSleepHandler, this);
+		if (sleepSet) {
+			RKReserveGPIOLine(0, 2, "pmic-sleep");
+		}
+		rtcSet = sleepSet && rpi_set_rtc(&RK817::rtcHandler, this);
+		if (rtcSet && sRTCLock == NULL) {
+			sRTCLock = IOLockAlloc();
+		}
+		if (rtcSet && sRTCLock != NULL && sRTC == NULL) {
+			IOLockLock(sRTCLock);
+			sRTC = this;
+			IOLockUnlock(sRTCLock);
+			sysctl_register_oid(&sysctl__debug_pie_rtc_alarm);
+		}
+	}
 	if (!powerOffSet) {
 		IOLog("RK817: the platform takes no power-off; a halt leaves the board on\n");
 	}
 	if (!found) {
 		IOLog("RK817: no charger or battery in the device tree\n");
-	} else if (!startThread(&RK817::batteryThread)) {
+	} else if (!startThread(&RK817::batteryThread, "RK817 battery")) {
 		IOLog("RK817: no thread for the battery\n");
 	}
 
@@ -2293,7 +2900,21 @@ RK817::powerOffHandler(void *arg)
 void
 RK817::stop(IOService *provider)
 {
+	if (rtcSet) {
+		rpi_set_rtc(NULL, NULL);
+		rtcSet = false;
+	}
+	if (sleepSet) {
+		rpi_remove_suspend_hook(&RK817::pmicSleepHandler, this);
+		sleepSet = false;
+	}
 	keyQuiesce();
+	if (sRTCLock != NULL && sRTC == this) {
+		IOLockLock(sRTCLock);
+		sRTC = NULL;
+		IOLockUnlock(sRTCLock);
+		sysctl_unregister_oid(&sysctl__debug_pie_rtc_alarm);
+	}
 	if (powerOffSet) {
 		rpi_set_power_off(NULL, NULL);
 		powerOffSet = false;
@@ -2317,6 +2938,10 @@ RK817::free(void)
 	if (lock != NULL) {
 		IOLockFree(lock);
 		lock = NULL;
+	}
+	if (rtcLock != NULL) {
+		IOLockFree(rtcLock);
+		rtcLock = NULL;
 	}
 	super::free();
 }

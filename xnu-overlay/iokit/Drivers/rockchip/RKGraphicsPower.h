@@ -14,6 +14,13 @@ enum { GPU, VO, Domains, CRU = 0, PMU = 1 };
 enum { VoteObserve, VoteCreate, VoteRelease };
 static const uint64_t GPUHz = 200000000;
 
+struct Profile {
+    uint32_t gpllFeedback;
+    uint64_t gpuHz;
+};
+static const Profile RG353V = {0x2064, GPUHz};
+static const Profile MiyooFlip = {0x2063, 198000000};
+
 struct IO {
     void *context;
     uint32_t (*read)(void *, unsigned, uint32_t);
@@ -24,8 +31,9 @@ struct IO {
 
 class Power {
     IO io;
+    Profile profile;
     uint32_t savedSelect, savedGates, expectedSelect;
-    bool clockOwned, suspendAdmitted;
+    bool clockOwned, suspendAdmitted, gpuSuspended, gpuResume;
 
     uint32_t read(unsigned unit, uint32_t offset) const { return io.read(io.context, unit, offset); }
     void write(unsigned unit, uint32_t offset, uint32_t mask, uint32_t value) {
@@ -36,12 +44,51 @@ class Power {
     }
     Error failed(unsigned domain, Error error) { faulted[domain] = true; return error; }
 
+    Error powerUp(unsigned domain) {
+        uint32_t bit = domain == GPU ? 1U : 1U << 7;
+        uint32_t idle = domain == GPU ? 1U << 1 : 1U << 4;
+        write(PMU, 0xa0, bit, 0);
+        if (!poll(PMU, 0x98, bit, 0)) return failed(domain, Timeout);
+        if (domain == VO && (read(CRU, 0x350) & 0xfe)) return failed(domain, NotReady);
+        write(PMU, 0x50, idle, 0);
+        if (!poll(PMU, 0x60, idle, 0) || !poll(PMU, 0x68, idle, 0)) return failed(domain, Timeout);
+        if (hardwareState(domain) != On || (domain == GPU && !clockValid())) return failed(domain, NotReady);
+        return Success;
+    }
+
+    Error powerDown(unsigned domain) {
+        uint32_t bit = domain == GPU ? 1U : 1U << 7;
+        uint32_t idle = domain == GPU ? 1U << 1 : 1U << 4;
+        write(PMU, 0x50, idle, idle);
+        if (!poll(PMU, 0x60, idle, idle) || !poll(PMU, 0x68, idle, idle)) return failed(domain, Timeout);
+        write(PMU, 0xa0, bit, bit);
+        if (!poll(PMU, 0x98, bit, bit)) return failed(domain, Timeout);
+        if (hardwareState(domain) != Off) return failed(domain, NotReady);
+        return Success;
+    }
+
+    bool restoreClock(void) {
+        if (!parentValid() || read(CRU, 0x118) != expectedSelect) return false;
+        write(CRU, 0x308, 9, savedGates);
+        write(CRU, 0x118, 0xcf, savedSelect);
+        return read(CRU, 0x118) == savedSelect && (read(CRU, 0x308) & 9) == (savedGates & 9) &&
+            parentValid() && hardwareState(GPU) == Off;
+    }
+
+    bool selectClock(void) {
+        expectedSelect = (savedSelect & ~0xcfU) | 0x45;
+        clockOwned = true;
+        write(CRU, 0x118, 0xcf, 0x45);
+        return read(CRU, 0x118) == expectedSelect && parentValid();
+    }
+
 public:
     uint32_t references[Domains], kernelReferences[Domains];
     bool faulted[Domains];
 
-    explicit Power(IO operations) : io(operations), savedSelect(0), savedGates(0),
-        expectedSelect(0), clockOwned(false), suspendAdmitted(false), references{}, kernelReferences{}, faulted{} {}
+    explicit Power(IO operations) : io(operations), profile(RG353V), savedSelect(0), savedGates(0),
+        expectedSelect(0), clockOwned(false), suspendAdmitted(false), gpuSuspended(false), gpuResume(false),
+        references{}, kernelReferences{}, faulted{} {}
 
     State hardwareState(unsigned domain) const {
         uint32_t bit = domain == GPU ? 1U : 1U << 7;
@@ -62,15 +109,21 @@ public:
     }
 
     State state(unsigned domain) {
+        if (domain == GPU && gpuResume) return faulted[GPU] ? Unknown : On;
         State current = hardwareState(domain);
         if (domain == GPU && clockOwned && current != On) failed(GPU, NotReady);
         return faulted[domain] ? Unknown : current;
     }
 
+    void selectProfile(const Profile &board) { profile = board; }
+
     bool parentValid(void) const {
-        return ((read(CRU, 0xc0) >> 6) & 3) == 1 &&
-            read(CRU, 0x40) == 0x2064 && read(CRU, 0x44) == 0x1441 && read(CRU, 0x48) == 0;
+        return ((read(CRU, 0xc0) >> 6) & 3) == 1 && read(CRU, 0x40) == profile.gpllFeedback &&
+            read(CRU, 0x44) == 0x1441 && read(CRU, 0x48) == 0;
     }
+
+    uint64_t gpuHz(void) const { return profile.gpuHz; }
+    uint32_t readRegister(unsigned unit, uint32_t offset) const { return read(unit, offset); }
 
     bool clockValid(void) const {
         return clockOwned && parentValid() && read(CRU, 0x118) == expectedSelect &&
@@ -86,7 +139,7 @@ public:
     bool ownsClock(void) const { return clockOwned; }
     bool suspendIsAdmitted(void) const { return suspendAdmitted; }
     bool suspendReady(void) const {
-        return !suspendAdmitted && !references[GPU] && !references[VO] &&
+        return !suspendAdmitted && !gpuSuspended && !references[GPU] && !references[VO] &&
             !faulted[GPU] && !faulted[VO] && !clockOwned;
     }
 
@@ -103,9 +156,74 @@ public:
         return Success;
     }
 
+    bool gpuIsSuspended(void) const { return gpuSuspended; }
+    bool gpuPoweredDown(void) const { return gpuResume; }
+
+    Error gpuSuspendBegin(void) {
+        if (gpuSuspended || kernelReferences[GPU]) return Busy;
+        if (faulted[GPU]) return NotReady;
+        gpuSuspended = true;
+        gpuResume = false;
+        return Success;
+    }
+
+    Error gpuPowerDown(void) {
+        if (!gpuSuspended || gpuResume) return BadArgument;
+        if (!references[GPU]) return Success;
+        if (faulted[GPU]) return NotReady;
+        if (hardwareState(GPU) != On || !clockValid()) return failed(GPU, NotReady);
+        Error down = powerDown(GPU);
+        if (down != Success) return down;
+        if (!restoreClock()) return failed(GPU, NotReady);
+        clockOwned = false;
+        gpuResume = true;
+        return Success;
+    }
+
+    void settleParent(void) {
+        if (!parentValid() && !(read(CRU, 0x44) & 0x400)) poll(CRU, 0x44, 0x400, 0x400);
+    }
+
+    void restoreClockFields(uint32_t select, uint32_t gates) {
+        if (clockOwned || hardwareState(GPU) != Off) return;
+        if ((read(CRU, 0x118) & 0xffff) != (select & 0xffff)) write(CRU, 0x118, 0xffff, select);
+        if ((read(CRU, 0x308) & 0x83d) != (gates & 0x83d)) write(CRU, 0x308, 0x83d, gates);
+    }
+
+    void restoreVoltageGate(uint32_t gate) {
+        if (clockOwned || hardwareState(GPU) != Off) return;
+        if ((read(PMU, 0xa8) & 3) != (gate & 3)) write(PMU, 0xa8, 3, gate);
+    }
+
+    Error gpuSuspendEnd(void) {
+        if (!gpuSuspended) return BadArgument;
+        Error result = gpuResume ? gpuPowerUp() : Success;
+        gpuSuspended = gpuResume = false;
+        return result;
+    }
+
+    Error gpuPowerUp(void) {
+        if (faulted[GPU]) return NotReady;
+        if (hardwareState(GPU) != Off || !parentValid() || read(CRU, 0x118) != savedSelect ||
+            (read(CRU, 0x308) & 9) != (savedGates & 9) || (read(CRU, 0x308) & 0x834)) return failed(GPU, NotReady);
+        Error supply = io.vote(io.context, VoteObserve);
+        if (supply != Success && supply != Busy) return failed(GPU, supply);
+        if (!selectClock()) return failed(GPU, NotReady);
+        write(CRU, 0x308, 9, 0);
+        return powerUp(GPU);
+    }
+
+    Error resumeVO(void) {
+        if (faulted[VO]) return NotReady;
+        State current = hardwareState(VO);
+        if (current == On) return Success;
+        if (current != Off || !references[VO] || (read(CRU, 0x350) & 0xfe)) return NotReady;
+        return powerUp(VO);
+    }
+
     Error on(unsigned domain) {
         if (domain >= Domains) return BadArgument;
-        if (suspendAdmitted) return Busy;
+        if (suspendAdmitted || (domain == GPU && gpuSuspended)) return Busy;
         if (faulted[domain]) return NotReady;
         if (references[domain] == UINT32_MAX) return NoResources;
         if (domain == GPU && kernelReferences[GPU]) return Busy;
@@ -122,26 +240,22 @@ public:
         if (hardwareState(domain) != Off) return Busy;
         if (domain == VO && (read(CRU, 0x350) & 0xfe)) return NotReady;
         if (domain == GPU) {
-            if (!parentValid()) return Unsupported;
-            savedSelect = read(CRU, 0x118);
-            savedGates = read(CRU, 0x308);
-            if ((savedSelect != 0x4191 && savedSelect != 0x4155) || (savedGates & 0x834)) return Unsupported;
+            if (!parentValid()) return NotReady;
+            uint32_t select = read(CRU, 0x118), gates = read(CRU, 0x308);
+            if ((select != 0x4191 && select != 0x4155) || (gates & 0x834)) return NotReady;
             Error supply = io.vote(io.context, VoteCreate);
             if (supply != Success) return supply;
-            expectedSelect = (savedSelect & ~0xcfU) | 0x45;
-            clockOwned = true;
-            write(CRU, 0x118, 0xcf, 0x45);
-            if (read(CRU, 0x118) != expectedSelect || !parentValid()) return failed(domain, NotReady);
+            savedSelect = select;
+            savedGates = gates;
+            if (!selectClock()) {
+                write(CRU, 0x118, 0xcf, savedSelect);
+                if (read(CRU, 0x118) == savedSelect && io.vote(io.context, VoteRelease) == Success) clockOwned = false;
+                return failed(domain, NotReady);
+            }
             write(CRU, 0x308, 9, 0);
         }
-        uint32_t bit = domain == GPU ? 1U : 1U << 7;
-        uint32_t idle = domain == GPU ? 1U << 1 : 1U << 4;
-        write(PMU, 0xa0, bit, 0);
-        if (!poll(PMU, 0x98, bit, 0)) return failed(domain, Timeout);
-        if (domain == VO && (read(CRU, 0x350) & 0xfe)) return failed(domain, NotReady);
-        write(PMU, 0x50, idle, 0);
-        if (!poll(PMU, 0x60, idle, 0) || !poll(PMU, 0x68, idle, 0)) return failed(domain, Timeout);
-        if (hardwareState(domain) != On || (domain == GPU && !clockValid())) return failed(domain, NotReady);
+        Error up = powerUp(domain);
+        if (up != Success) return up;
         references[domain] = 1;
         return Success;
     }
@@ -153,21 +267,20 @@ public:
             references[domain]--;
             return Success;
         }
+        if (domain == GPU && gpuResume) {
+            if (faulted[GPU]) return NotReady;
+            Error supply = io.vote(io.context, VoteRelease);
+            if (supply != Success) return failed(domain, supply);
+            gpuResume = false;
+            references[domain] = 0;
+            return Success;
+        }
         if (faulted[domain] || hardwareState(domain) != On) return failed(domain, NotReady);
         if (domain == GPU && !clockValid()) return failed(domain, NotReady);
-        uint32_t bit = domain == GPU ? 1U : 1U << 7;
-        uint32_t idle = domain == GPU ? 1U << 1 : 1U << 4;
-        write(PMU, 0x50, idle, idle);
-        if (!poll(PMU, 0x60, idle, idle) || !poll(PMU, 0x68, idle, idle)) return failed(domain, Timeout);
-        write(PMU, 0xa0, bit, bit);
-        if (!poll(PMU, 0x98, bit, bit)) return failed(domain, Timeout);
-        if (hardwareState(domain) != Off) return failed(domain, NotReady);
+        Error down = powerDown(domain);
+        if (down != Success) return down;
         if (domain == GPU) {
-            if (!parentValid() || read(CRU, 0x118) != expectedSelect) return failed(domain, NotReady);
-            write(CRU, 0x308, 9, savedGates);
-            write(CRU, 0x118, 0xcf, savedSelect);
-            if (read(CRU, 0x118) != savedSelect || (read(CRU, 0x308) & 9) != (savedGates & 9) ||
-                !parentValid() || hardwareState(GPU) != Off) return failed(domain, NotReady);
+            if (!restoreClock()) return failed(domain, NotReady);
             Error supply = io.vote(io.context, VoteRelease);
             if (supply != Success) return failed(domain, supply);
             clockOwned = false;
@@ -182,7 +295,7 @@ public:
             if (references[domain]) return Busy;
             return !faulted[domain] && hardwareState(domain) == Off ? Success : NotReady;
         }
-        if (suspendAdmitted || references[domain] != kernelReferences[domain]) return Busy;
+        if (suspendAdmitted || (domain == GPU && gpuSuspended) || references[domain] != kernelReferences[domain]) return Busy;
         if (faulted[domain]) return NotReady;
         State current = hardwareState(domain);
         if (current == Unknown) return NotReady;
@@ -217,14 +330,14 @@ public:
         State current = state(GPU);
         if (current == Off) return Success;
         if (current != On || !clockValid()) return clockOwned ? failed(GPU, NotReady) : NotReady;
-        *hz = GPUHz;
+        *hz = gpuHz();
         return Success;
     }
 
     Error clockSet(uint64_t hz) {
         if (!hz) return BadArgument;
-        if (hz != GPUHz) return Unsupported;
-        if (suspendAdmitted) return Busy;
+        if (hz != gpuHz()) return Unsupported;
+        if (suspendAdmitted || gpuSuspended) return Busy;
         if (checkOwnedClock() != Success) return NotReady;
         if (!references[GPU] || kernelReferences[GPU] || faulted[GPU]) return NotReady;
         if (state(GPU) != On || !clockValid()) return failed(GPU, NotReady);

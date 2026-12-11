@@ -74,6 +74,8 @@
 #define kPieGPIOSetPinctrl              "PieGPIOSetPinctrl"
 #define kPieGPIORelease                 "PieGPIORelease"
 #define kPieGPIORequestEdges            "PieGPIORequestEdges"
+#define kPieGPIOGetWriter               "PieGPIOGetWriter"
+#define kPieGPIOPutWriter               "PieGPIOPutWriter"
 
 #ifdef KERNEL
 /*
@@ -92,6 +94,27 @@ typedef struct PieGPIOKernelEdges {
 	PieGPIOEdgeFn fn;
 	void *refcon;
 } PieGPIOKernelEdges;
+
+/*
+ * kPieGPIOGetWriter's result: write sets the pin levels of the lines in
+ * mask, which must be in lines, with no gate and no lock but the
+ * hardware's. A mask that holds a line since released or reconfigured
+ * gets kIOReturnNotPermitted; the writer's other lines keep working. A
+ * write already under way ends before the line changes. On Rockchip a
+ * mask with lines in both halves is two stores, the low half first.
+ * write never sleeps. It may be called from any context, a primary
+ * interrupt filter included: Rockchip's is lock-free stores, sunxi's
+ * takes its PIO unit's spinlock, which every holder keeps with interrupts
+ * off. Other controllers give no writers. kPieGPIOPutWriter gives the
+ * writer back: its slot is free, and its write gets kIOReturnBadArgument.
+ * Valid while the caller holds the controller.
+ */
+typedef struct PieGPIOWriter {
+	uint64_t lines;
+	IOReturn (*write)(const struct PieGPIOWriter *writer, uint64_t mask, uint64_t levels);
+	void *context;
+	uint64_t generation;
+} PieGPIOWriter;
 #endif
 
 #define kPieGPIOABIVersion              1

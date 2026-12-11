@@ -1,0 +1,64 @@
+Description: An entitled process may get any task's read port
+ task_read_for_pid gives a read port for any process but the kernel to a
+ process with com.apple.system-task-ports.read. top reads every process
+ this way instead of as root. The build adds the trust cache and the
+ entitlements plist parser.
+Author: The Blueberry Pie OS Authors
+Forwarded: not-needed
+Last-Update: 2026-11-25
+
+--- a/xnu/bsd/conf/files
++++ b/xnu/bsd/conf/files
+@@ -6,6 +6,7 @@
+ #
+ # Modified 2026-11-01: Raspberry Pi 4 and 5 support.
+ # Modified 2026-11-14: OpenZFS built into the kernel.
++# Modified 2026-11-14: builds the trust cache.
+ 
+ OPTIONS/config_macf			optional config_macf
+ OPTIONS/config_builtin_hfs		optional config_builtin_hfs
+@@ -412,6 +413,7 @@
+ bsd/kern/kern_descrip.c			standard
+ bsd/kern/kern_devmmap.c			standard
+ bsd/kern/kern_previous_panic.c		standard
++bsd/kern/kern_pie_trust.c		optional config_builtin_amfi
+ bsd/dev/evdev/evdev.c			optional config_rpi
+ bsd/dev/evdev/cdev.c			optional config_rpi
+ bsd/dev/evdev/evdev_utils.c		optional config_rpi
+--- a/xnu/libkern/conf/files
++++ b/xnu/libkern/conf/files
+@@ -1,5 +1,6 @@
+ # options
+ # Modified 2026-11-01: Raspberry Pi 4 and 5 support (APSL 2.0 section 2.2(b)).
++# Modified 2026-11-14: builds the entitlements plist parser (APSL 2.0 section 2.2(b)).
+ # Portions Copyright (c) Apple Inc. All rights reserved.
+ #
+ # This file contains Original Code and/or Modifications of Original Code
+@@ -129,6 +130,7 @@
+ 
+ libkern/amfi/amfi.c 		standard
+ libkern/amfi/amfi_builtin.c	optional config_builtin_amfi
++libkern/amfi/amfi_builtin_xml.cpp	optional config_builtin_amfi
+ 
+ libkern/stack_protector.c       standard
+ libkern/ptrauth_utils.c         standard
+--- a/xnu/bsd/kern/kern_proc.c
++++ b/xnu/bsd/kern/kern_proc.c
+@@ -25,6 +25,7 @@
+  *
+  * @APPLE_OSREFERENCE_LICENSE_HEADER_END@
+  */
++/* Modified 2026-11-14: task_read_for_pid honours com.apple.system-task-ports.read (APSL 2.0 section 2.2(b)). */
+ /* Copyright (c) 1995 NeXT Computer, Inc. All Rights Reserved */
+ /*
+  * Copyright (c) 1982, 1986, 1989, 1991, 1993
+@@ -6277,7 +6278,8 @@
+ 	pident = proc_ident_with_policy(proc, IDENT_VALIDATION_PROC_EXACT);
+ 	is_current_proc = (proc == current_proc());
+ 
+-	if (!(task_for_pid_posix_check(proc))) {
++	if (!(task_for_pid_posix_check(proc)) &&
++	    !IOCurrentTaskHasEntitlement("com.apple.system-task-ports.read")) {
+ 		error = EPERM;
+ 		goto trfpout;
+ 	}

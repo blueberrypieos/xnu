@@ -4,7 +4,9 @@
  */
 
 #include <IOKit/IOLib.h>
+#include <IOKit/IOPlatformExpert.h>
 #include <kern/clock.h>
+#include <kern/thread.h>
 #include <mach/mach_time.h>
 #include <libkern/OSByteOrder.h>
 
@@ -26,7 +28,7 @@ enum {
 
 	PORT_CCS = 1U << 0, PORT_CSC = 1U << 1, PORT_PE = 1U << 2, PORT_PEC = 1U << 3, PORT_OCC = 1U << 5,
 	PORT_RESET = 1U << 8, PORT_LINE_SHIFT = 10, PORT_PP = 1U << 12, PORT_OWNER = 1U << 13,
-	PORT_W1C = PORT_CSC | PORT_PEC | PORT_OCC, PORT_LINE_K = 1,
+	PORT_W1C = PORT_CSC | PORT_PEC | PORT_OCC, PORT_LINE_K = 1, PORT_FPR = 1U << 6, PORT_SUSP = 1U << 7,
 };
 
 #if defined(ARM64_BOARD_CONFIG_H700)
@@ -456,6 +458,9 @@ EHCIController::working(void)
 		return false;
 	}
 	uint32_t sts = r32(op, OP_USBSTS);
+	if (suspended && !(sts & STS_HSE)) {
+		return true;
+	}
 	if (sts & (STS_HCH | STS_HSE)) {
 		haltDied(sts);
 		return false;
@@ -494,7 +499,7 @@ EHCIController::waitTransfer(uint32_t slot, volatile void *chain, uint32_t count
 			return kIOReturnNoDevice;
 		}
 		uint32_t sts = r32(op, OP_USBSTS);
-		if (sts & (STS_HCH | STS_HSE)) {
+		if ((sts & (STS_HCH | STS_HSE)) && !(suspended && !(sts & STS_HSE))) {
 			IOLockUnlock(waitLock);
 			haltDied(sts);
 			return kIOReturnNoDevice;
@@ -1755,7 +1760,9 @@ EHCIController::bringUp(void *arg, wait_result_t wr)
 	if (self->platformStart(self->nub) && !self->stopRequested() && self->startController()) {
 		IOSleep(50);
 		for (;;) {
+			IOLockLock(self->scanLock);
 			self->scanPorts();
+			IOLockUnlock(self->scanLock);
 			IOLockLock(self->portLock);
 			if (!self->portsChanged && !self->stopping) {
 				uint64_t deadline;
@@ -1800,10 +1807,14 @@ EHCIController::start(IOService *provider)
 	waitLock = IOLockAlloc();
 	portLock = IOLockAlloc();
 	dmaLock = IOLockAlloc();
+	scanLock = IOLockAlloc();
 	devices = IONewZero(struct EHCIDevice, MAX_DEVICES);
-	if (lock == NULL || waitLock == NULL || portLock == NULL || dmaLock == NULL || devices == NULL) {
+	if (lock == NULL || waitLock == NULL || portLock == NULL || dmaLock == NULL || scanLock == NULL ||
+	    devices == NULL) {
 		return false;
 	}
+	setProperty("IOPlatformSleepAction", 100ULL, 32);
+	setProperty("IOPlatformWakeAction", 100ULL, 32);
 	registerService();
 	thread_t thread;
 	retain();
@@ -1813,6 +1824,7 @@ EHCIController::start(IOService *provider)
 		release();
 		return false;
 	}
+	thread_set_thread_name(thread, "EHCI ports");
 	thread_deallocate(thread);
 	return true;
 }
@@ -1863,5 +1875,118 @@ EHCIController::free(void)
 		IODelete(devices, struct EHCIDevice, MAX_DEVICES);
 		devices = NULL;
 	}
+	IOLock **locks[] = {&lock, &waitLock, &portLock, &dmaLock, &scanLock};
+	for (IOLock **l : locks) {
+		if (*l != NULL) {
+			IOLockFree(*l);
+			*l = NULL;
+		}
+	}
 	super::free();
+}
+
+#pragma mark Sleep
+
+/*
+ * Sleep: with the port scan and requests held off until the wake action,
+ * the asynchronous schedule stops, each enabled root port is suspended and
+ * the controller halts, its interrupts off. While suspended, a halted
+ * controller is not taken for a dead one. Wake: the controller runs again,
+ * each port suspended here is resumed as EHCI 1.0 section 4.3.1 says, then
+ * the schedule and the interrupts start again.
+ */
+void
+EHCIController::sleepAction(void)
+{
+	IOLockLock(scanLock);
+	IOLockLock(lock);
+	sleepHeld = true;
+	suspendedPorts = 0;
+	if (op == 0 || dead || stopping || !pauseAsync()) {
+		return;
+	}
+	for (uint32_t port = 1; port <= nPorts; port++) {
+		uintptr_t sc = op + OP_PORTSC + 4 * (port - 1);
+		uint32_t ps = r32(sc, 0);
+		if ((ps & (PORT_CCS | PORT_PE)) == (PORT_CCS | PORT_PE) && !(ps & PORT_OWNER)) {
+			w32(sc, 0, (ps & ~PORT_W1C) | PORT_SUSP);
+			suspendedPorts |= 1U << port;
+		}
+	}
+	IODelay(5000);
+	suspended = true;
+	__builtin_arm_dmb(0xf);
+	w32(op, OP_USBINTR, 0);
+	bool halt = haltController();
+	if (!halt) {
+		IOLog("EHCI: sleep: the controller did not halt\n");
+	}
+}
+
+void
+EHCIController::wakeAction(void)
+{
+	if (!sleepHeld) {
+		return;
+	}
+	sleepHeld = false;
+	if (suspended && !dead) {
+		uint32_t sts = r32(op, OP_USBSTS), cmd = r32(op, OP_USBCMD), cf = r32(op, OP_CONFIGFLAG);
+		if (cf == 0 || (sts & STS_HSE)) {
+			suspended = false;
+			controllerDied(cf == 0 ? "the controller lost its state in sleep" : "host system error in sleep", sts);
+		} else {
+			w32(op, OP_USBSTS, sts & (STS_INT | STS_ERR | STS_PCD));
+			w32(op, OP_ASYNCLISTADDR, asyncHead->phys);
+			w32(op, OP_USBCMD, (cmd & ~CMD_ASE) | CMD_RS);
+			for (int i = 0; i < 100 && (r32(op, OP_USBSTS) & STS_HCH); i++) {
+				IODelay(100);
+			}
+			for (uint32_t port = 1; port <= nPorts; port++) {
+				uintptr_t sc = op + OP_PORTSC + 4 * (port - 1);
+				uint32_t ps = r32(sc, 0);
+				if ((suspendedPorts & (1U << port)) && (ps & PORT_SUSP)) {
+					w32(sc, 0, (ps & ~PORT_W1C) | PORT_FPR);
+				}
+			}
+			IOSleep(20);
+			for (uint32_t port = 1; port <= nPorts; port++) {
+				uintptr_t sc = op + OP_PORTSC + 4 * (port - 1);
+				if (suspendedPorts & (1U << port)) {
+					w32(sc, 0, r32(sc, 0) & ~(PORT_W1C | PORT_FPR));
+					for (int i = 0; i < 10 && (r32(sc, 0) & PORT_SUSP); i++) {
+						IOSleep(1);
+					}
+				}
+			}
+			IOSleep(10);
+			suspended = false;
+			__builtin_arm_dmb(0xf);
+			w32(op, OP_USBINTR, STS_INT | STS_ERR | STS_PCD | STS_HSE);
+			if (!resumeAsync()) {
+				IOLog("EHCI: wake: the schedule did not start\n");
+			}
+		}
+	}
+	suspended = false;
+	IOLockUnlock(lock);
+	IOLockLock(waitLock);
+	waitEvents++;
+	IOLockWakeup(waitLock, &waitEvents, false);
+	IOLockUnlock(waitLock);
+	IOLockUnlock(scanLock);
+}
+
+IOReturn
+EHCIController::callPlatformFunction(const OSSymbol *name, bool wait, void *p1, void *p2, void *p3, void *p4)
+{
+	if (name == gIOPlatformSleepActionKey) {
+		sleepAction();
+		return kIOReturnSuccess;
+	}
+	if (name == gIOPlatformWakeActionKey) {
+		wakeAction();
+		return kIOReturnSuccess;
+	}
+	return super::callPlatformFunction(name, wait, p1, p2, p3, p4);
 }

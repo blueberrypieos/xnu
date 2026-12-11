@@ -25,6 +25,7 @@ public:
 	virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
 	virtual bool configure(IOService *provider) APPLE_KEXT_OVERRIDE;
 	virtual long getGMTTimeOfDay(void) APPLE_KEXT_OVERRIDE;
+	virtual void getUTCTimeOfDay(clock_sec_t *secs, clock_nsec_t *nsecs) APPLE_KEXT_OVERRIDE;
 	virtual void setGMTTimeOfDay(long secs) APPLE_KEXT_OVERRIDE;
 	virtual const char *deleteList(void) APPLE_KEXT_OVERRIDE;
 	virtual const char *excludeList(void) APPLE_KEXT_OVERRIDE;
@@ -151,6 +152,8 @@ public:
 	virtual void enterCPUIdle(UInt64 *newIdleTimeoutTicks) APPLE_KEXT_OVERRIDE;
 	virtual void exitCPUIdle(UInt64 *newIdleTimeoutTicks) APPLE_KEXT_OVERRIDE;
 	virtual void updateCPUIdle(UInt64 *newIdleTimeoutTicks) APPLE_KEXT_OVERRIDE;
+	virtual IOReturn callPlatformFunction(const OSSymbol *name, bool wait, void *p1, void *p2, void *p3,
+	    void *p4) APPLE_KEXT_OVERRIDE;
 };
 
 #define PSCI_0_2_FN_PSCI_VERSION        0x84000000u
@@ -158,9 +161,14 @@ public:
 #define PSCI_0_2_FN64_CPU_ON            0xc4000003u
 #define PSCI_0_2_FN_SYSTEM_OFF          0x84000008u
 #define PSCI_0_2_FN_SYSTEM_RESET        0x84000009u
+#define PSCI_0_2_FN64_AFFINITY_INFO     0xc4000004u
+#define PSCI_1_0_FN_PSCI_FEATURES       0x8400000au
+#define PSCI_1_0_FN64_SYSTEM_SUSPEND    0xc400000eu
 
 #define PSCI_RET_SUCCESS                0
+#define PSCI_RET_NOT_SUPPORTED          (-1)
 #define PSCI_RET_ALREADY_ON             (-4)
+#define PSCI_AFFINITY_OFF               1
 
 bool rpi_psci_init(void);
 int64_t rpi_psci_call(uint64_t fn, uint64_t arg0, uint64_t arg1, uint64_t arg2);
@@ -178,5 +186,28 @@ void rpi_watchdog_panic(void);
  * platform expert has started.
  */
 bool rpi_set_power_off(bool (*fn)(void *arg), void *arg);
+/*
+ * A board clock for the time of day: fn returns its seconds, 0 when it
+ * cannot be read. rpi_rtc_anchor takes the offset from it to the calendar
+ * at the start of one of its seconds. After a suspend the time is read at
+ * the start of a second too, and the calendar moves on by the time the
+ * clock ran.
+ */
+bool rpi_set_rtc(long (*fn)(void *arg), void *arg);
+bool rpi_rtc_anchor(void);
+/*
+ * Drivers' work around a suspend, in thread context: fn(arg, true) before
+ * it, lowest order first, and fn(arg, false) after the wake, highest first.
+ * rpi_suspend_hooks says whether every hook did its part. When one fails
+ * before a suspend, it and those before it are called with false at once.
+ */
+bool rpi_add_suspend_hook(int order, bool (*fn)(void *arg, bool entering), void *arg);
+void rpi_remove_suspend_hook(bool (*fn)(void *arg, bool entering), void *arg);
+bool rpi_suspend_hooks(bool entering);
+/*
+ * A wake source fired after its driver's hook ran: the system does not
+ * sleep, and the wake hooks run at once. Any context.
+ */
+void rpi_suspend_wake(void);
 
 #endif

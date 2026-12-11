@@ -95,12 +95,16 @@ pie_boot_display_recovery_get(uint32_t ordinal, pie_boot_display_recovery_t *out
     const uint64_t required = PIE_DISPLAY_KNOWN_ACTIVE | PIE_DISPLAY_KNOWN_TIMING |
         PIE_DISPLAY_KNOWN_CLOCK | PIE_DISPLAY_KNOWN_POLARITY |
         PIE_DISPLAY_KNOWN_FORMAT | PIE_DISPLAY_KNOWN_FRAMEBUFFER | PIE_DISPLAY_CHECKED_REGISTERS;
-    if ((display.known & required) != required || display.controller != PIE_DISPLAY_CONTROLLER_VOP2 ||
+    bool vop2 = display.controller == PIE_DISPLAY_CONTROLLER_VOP2;
+    bool de33 = display.controller == PIE_DISPLAY_CONTROLLER_DE33;
+    uint32_t coverage = vop2 ? (uint32_t)PIE_DISPLAY_RECOVERY_VOP2_FULL : (uint32_t)PIE_DISPLAY_RECOVERY_DE33_FULL;
+    uint32_t registers = vop2 ? (uint32_t)PIE_BOOT_VOP2_RECOVERY_REGISTER_COUNT :
+        (uint32_t)PIE_BOOT_DE33_RECOVERY_REGISTER_COUNT;
+    if ((display.known & required) != required || (!vop2 && !de33) ||
         image.version != PIE_BOOT_DISPLAY_RECOVERY_VERSION || image.size != sizeof(image) ||
         image.controller != display.controller || image.controller_index != display.controller_index ||
-        image.port != display.port || image.coverage != PIE_DISPLAY_RECOVERY_VOP2_FULL ||
-        image.generation != display.generation ||
-        image.register_count != PIE_BOOT_VOP2_RECOVERY_REGISTER_COUNT) return ENXIO;
+        image.port != display.port || image.coverage != coverage ||
+        image.generation != display.generation || image.register_count != registers) return ENXIO;
     *output = image;
     return 0;
 }
