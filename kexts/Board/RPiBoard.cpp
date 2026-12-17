@@ -106,7 +106,7 @@ public:
 		IOService *controller;          /* retained; piegpio's */
 		char consumer[kPieGPIONameSize];
 		int trigger;
-		bool on, set;
+		bool on, set, unconfirmed;
 		uint64_t toggles;
 		/* The panic's way to light it: its GPIO block's registers. */
 		IOMemoryMap *panicMap;
@@ -492,29 +492,38 @@ RPiBoard::setUpPanic(LED &l)
 void
 RPiBoard::drive(LED &l, bool on)
 {
-	if (!l.present || (l.set && l.on == on)) {
+	if (!l.present || (l.set && !l.unconfirmed && l.on == on)) {
 		return;
 	}
 	bool pin = on != l.activeLow;
 	IOReturn ret;
 	if (l.firmware) {
 		uint32_t data[2] = { FW_EXP_GPIO_BASE + l.line, pin };
-		ret = RPiFirmwareProperty(FW_SET_GPIO_STATE, data, sizeof(data));
+		ret = RPiFirmwarePropertySized(FW_SET_GPIO_STATE, data, sizeof(data), sizeof(data[0]));
+		if (ret == kIOReturnIOError) {
+			data[0] = FW_EXP_GPIO_BASE + l.line;
+			data[1] = 0;
+			ret = RPiFirmwareProperty(FW_GET_GPIO_STATE, data, sizeof(data));
+			if (ret == kIOReturnSuccess && data[1] != (uint32_t)pin) { ret = kIOReturnIOError; }
+		}
+		if (ret == kIOReturnSuccess && data[0] != 0) { ret = kIOReturnIOError; }
 	} else {
 		ret = PieGPIOCall(l.controller, kPieGPIOSetOutput, (void *)(uintptr_t)l.line, (void *)(uintptr_t)pin,
 		    l.consumer);
 	}
 	if (ret != kIOReturnSuccess) {
-		if (!l.set) {
+		if (l.firmware ? !l.unconfirmed : !l.set) {
 			IOLog("RPiBoard: LED %.24s: write failed %x\n", l.consumer, ret);
 		}
+		if (l.firmware) { l.unconfirmed = true; }
 		return;
 	}
-	if (l.set) {
+	if (l.set && l.on != on) {
 		l.toggles++;
 	}
 	l.on = on;
 	l.set = true;
+	l.unconfirmed = false;
 }
 
 int
@@ -548,7 +557,7 @@ RPiBoard::setBrightness(unsigned i, bool on)
 		LED &l = fLEDs[i];
 		l.trigger = TRIG_NONE;
 		drive(l, on);
-		return l.set && l.on == on ? kIOReturnSuccess : kIOReturnIOError;
+		return l.set && !l.unconfirmed && l.on == on ? kIOReturnSuccess : kIOReturnIOError;
 	});
 	return ret == kIOReturnSuccess ? 0 : EIO;
 }

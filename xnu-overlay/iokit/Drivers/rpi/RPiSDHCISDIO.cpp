@@ -454,7 +454,7 @@ RPiSDHCISDIO::setWLOn(bool on)
 	for (int tries = 0; !polarityKnown && tries < 3; tries++) {
 		d[0] = gpio;
 		d[1] = d[2] = d[3] = d[4] = 0;
-		r = RPiFirmwareProperty(FW_GET_GPIO_CONFIG, d, 5 * sizeof(d[0]));
+		r = RPiFirmwarePropertySized(FW_GET_GPIO_CONFIG, d, 5 * sizeof(d[0]), 3 * sizeof(d[0]));
 		if (r == kIOReturnSuccess && d[0] == 0) {
 			powerPolarity = d[2];
 			polarityKnown = true;
@@ -476,7 +476,18 @@ RPiSDHCISDIO::setWLOn(bool on)
 	d[2] = powerPolarity;
 	d[3] = d[4] = 0;
 	d[5] = high ? 1 : 0;
-	r = RPiFirmwareProperty(FW_SET_GPIO_CONFIG, d, sizeof(d));
+	r = RPiFirmwarePropertySized(FW_SET_GPIO_CONFIG, d, sizeof(d), sizeof(d[0]));
+	if (r == kIOReturnIOError) {
+		d[0] = gpio;
+		d[1] = d[2] = d[3] = d[4] = 0;
+		r = RPiFirmwarePropertySized(FW_GET_GPIO_CONFIG, d, 5 * sizeof(d[0]), 3 * sizeof(d[0]));
+		if (r == kIOReturnSuccess && d[0] == 0 && d[1] == 1 && d[2] == powerPolarity) {
+			d[0] = gpio;
+			d[1] = 0;
+			r = RPiFirmwareProperty(FW_GET_GPIO_STATE, d, 2 * sizeof(d[0]));
+			if (r == kIOReturnSuccess && d[1] != (uint32_t)high) { r = kIOReturnIOError; }
+		} else { r = kIOReturnIOError; }
+	}
 	if (r != kIOReturnSuccess || d[0] != 0) {
 		IOLog("RPiSDHCISDIO: setting WL_ON %s failed: 0x%x, status 0x%x\n", on ? "on" : "off", r, d[0]);
 		return false;

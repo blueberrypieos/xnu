@@ -14,6 +14,7 @@
  * OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
  * Modified 2026-11-29: Isolate RK3568 conversion data for PIE.
  * Modified 2026-11-29: Use an explicit C++ null output pointer.
+ * Modified 2026-12-15: Convert shutdown temperatures to RK3568 codes.
  */
 
 #ifndef _PIE_RK3568_THERMAL_H
@@ -60,6 +61,22 @@ static const struct RK3568ThermalEntry RK3568ThermalTable[] = {
 	{ 125000, 2704 },
 };
 
+
+static inline bool
+RK3568ThermalCode(int32_t milli_celsius, uint32_t *code)
+{
+    const unsigned count = sizeof(RK3568ThermalTable) / sizeof(RK3568ThermalTable[0]);
+    if (code == nullptr || milli_celsius < RK3568ThermalTable[0].temp) return false;
+    for (unsigned i = 1; i < count; ++i) {
+        const RK3568ThermalEntry &a = RK3568ThermalTable[i - 1];
+        const RK3568ThermalEntry &b = RK3568ThermalTable[i];
+        if (milli_celsius <= b.temp) {
+            *code = a.code + (milli_celsius - a.temp) * (b.code - a.code) / (b.temp - a.temp);
+            return true;
+        }
+    }
+    return false;
+}
 
 struct RK3568ThermalProgress {
     bool busy;

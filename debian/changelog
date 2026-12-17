@@ -1,3 +1,39 @@
+xnu (12377.121.6+pie18) blueberry-pie-os; urgency=medium
+
+  * Input device nodes and /dev/uinput are owned by root and wheel with
+    mode 0600. Only root reads input devices.
+  * Each input device's name, identifiers and capability bits are
+    readable under kern.evdev.input.N.
+  * Keep RG40XX H WiFi powered across normal restarts. Cycle CLDO4
+    for SDIO retries and card recovery. A restart during recovery can
+    leave CLDO4 off. At boot, wait for the supply to settle after
+    enabling it or changing its voltage. Pulse reset for 20 ms when
+    CLDO4 is already on at 3.3 V. Reserve PG19 for Bluetooth enable
+    on the RG40XX H and drive it low on restart and halt.
+  * Log the H700 RTC clock source and status at WiFi power-up.
+    Check the calibration settings before enabling the 32 kHz output.
+  * Arm the RK3566 hardware over-temperature shutdown on both
+    channels, with the temperature, mode and polarity from the device
+    tree. Route it through GPIO0_A1, or the CRU if the pin cannot be
+    set up. Keep an inherited route active until the new one is ready.
+    Enable the thermal clocks and release the sensor resets first.
+    Log the armed temperature, route and polarity. On a failure, log
+    the failed check and the sensor, clock and reset registers.
+  * Return ENOTTY for evdev force feedback uploads and removals.
+    Report zero effects.
+  * Return SA_RESETHAND in the old action from sigaction.
+  * Reject unanswered Raspberry Pi mailbox tags and replies missing
+    required fields. Accept a matching clock ID and rate for clock
+    changes and an empty acknowledgement for the VL805 reset. Check GPIO
+    writes by reading back the line when the reply is incomplete.
+    Use both words of answered RTC replies on the Pi 500+ even when
+    the firmware reports a short length. Log the first rejected reply
+    for each tag.
+  * Count confirmed LED changes across GPIO expander retries on the
+    Pi 4. Log the first failure in each run of failed writes.
+
+ -- Maxwell <maxwell@blueberrypieos.com>  Tue, 15 Dec 2026 04:00:00 +0000
+
 xnu (12377.121.6+pie17) blueberry-pie-os; urgency=medium
 
   * The H700 R_I2C bus is freed before each controller reset. After a soft

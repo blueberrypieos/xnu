@@ -8,14 +8,12 @@
 
 #include <IOKit/IOReturn.h>
 
-/*
- * Switch the DT's vcc-wifi CLDO4. Enabling sets and checks 3.3 V first.
- * Thread context only. NoDevice until the PMIC has published its service;
- * Offline once shutdown begins. Does not claim or configure SDIO pins.
- */
-IOReturn AXP717WiFiPower(bool on);
+class IOService;
+
+/* Switch CLDO4 in thread context before shutdown. */
+IOReturn AXP717WiFiPower(IOService *service, bool on, bool *changed = nullptr);
 
 /* Read-only check of the shared ALDO4: success only when enabled at 1.8 V. Thread context only. */
-IOReturn AXP717WiFiIOReady(void);
+IOReturn AXP717WiFiIOReady(IOService *service);
 
 #endif

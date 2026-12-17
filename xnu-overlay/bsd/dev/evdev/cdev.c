@@ -25,6 +25,8 @@
  * SUCH DAMAGE.
  */
 /* Modified 2026-11-01: the xnu kernel's interfaces are used. */
+/* Modified 2026-12-15: Reject force feedback changes and report zero effects. */
+/* Modified 2026-12-16: Publish device information for the lifetime of each event node. */
 
 #include <sys/param.h>
 #include <sys/systm.h>
@@ -593,8 +595,10 @@ evdev_ioctl_client(struct evdev_dev *evdev, struct evdev_client *client,
 
 	case EVIOCSFF:
 	case EVIOCRMFF:
+		return (ENOTTY);
+
 	case EVIOCGEFFECTS:
-		/* Fake unsupported ioctls */
+		*(int *)data = 0;
 		return (0);
 
 	case EVIOCGRAB:
@@ -846,6 +850,7 @@ evdev_cdev_create(struct evdev_dev *evdev)
 	lck_mtx_unlock(&evdev_registry_mtx);
 
 	evdev->ev_cdev = NULL;
+	evdev_sysctl_create(evdev);
 	if (evdev_devfs_ready) {
 		evdev->ev_devnum = makedev(evdev_major, EVDEV_MINOR(unit, 0));
 		evdev_make_node(evdev);
@@ -870,6 +875,7 @@ evdev_cdev_destroy(struct evdev_dev *evdev)
 	if (evdev->ev_cdev != NULL)
 		devfs_remove(evdev->ev_cdev);
 	evdev->ev_cdev = NULL;
+	evdev_sysctl_destroy(evdev);
 	lck_mtx_unlock(&evdev_nodes_mtx);
 	return (0);
 }

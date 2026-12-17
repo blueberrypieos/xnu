@@ -29,21 +29,24 @@ typedef struct OSArray OSArray;
 __BEGIN_DECLS
 
 /*
- * One property call to the VideoCore firmware (mailbox channel 8): tag,
- * with length bytes of request in data, answered in place. For drivers
- * that need the firmware after boot. Use RPiFirmwarePropertyResponse to
- * require an answered tag.
+ * Send length bytes in data on VideoCore mailbox channel 8. Require an
+ * answered tag and a full reply. For a three-word SET_CLOCK_RATE request,
+ * the clock ID and rate suffice. GET_RTC_REG and SET_RTC_REG use the
+ * request length for the reply. Only returned bytes replace request
+ * data. On failure data keeps the request.
  */
 IOReturn RPiFirmwareProperty(uint32_t tag, void *data, uint32_t length);
 
 /*
- * The same call, with the tag's response bit in answered and its byte
- * count in responseLength. A successful mailbox exchange need not answer
- * the tag. The byte count is valid only when answered is true. Either
- * output may be NULL; both are cleared on failure.
+ * The same call, with the tag's response bit in answered and the number
+ * of bytes copied in responseLength. Either output may be NULL. Both
+ * clear on failure.
  */
 IOReturn RPiFirmwarePropertyResponse(uint32_t tag, void *data, uint32_t length,
     bool *answered, uint32_t *responseLength);
+
+/* Accept minimum through length reply bytes. RTC tags still use length. */
+IOReturn RPiFirmwarePropertySized(uint32_t tag, void *data, uint32_t length, uint32_t minimum);
 
 /*
  * The address at which a device reaches CPU physical address pa by DMA,

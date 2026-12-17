@@ -644,21 +644,27 @@ enum {
 	MBOX_READ = 0x00, MBOX_STATUS0 = 0x18, MBOX_WRITE = 0x20, MBOX_STATUS1 = 0x38,
 	MBOX_FULL = 0x80000000, MBOX_EMPTY = 0x40000000, MBOX_CH_PROPERTY = 8,
 	MBOX_RESPONSE_OK = 0x80000000,
+	MBOX_GET_CLOCK_RATE = 0x00030002, MBOX_GET_MAX_CLOCK_RATE = 0x00030004,
+	MBOX_GET_MIN_CLOCK_RATE = 0x00030007, MBOX_GET_CLOCK_MEASURED = 0x00030047,
+	MBOX_SET_CLOCK_RATE = 0x00038002,
 };
 
-/*
- * The "not answered" log requires both a clear response bit and an unchanged
- * value buffer. The GPIO expander's set tags can change the value buffer
- * without setting the bit. The answered output reports the response bit alone.
- */
-IOReturn
-RPiFirmwareProperty(uint32_t tag, void *data, uint32_t length)
+static void
+logRejectedProperty(uint32_t tag, uint32_t status, uint32_t reply)
 {
-	return RPiFirmwarePropertyResponse(tag, data, length, NULL, NULL);
+	static uint32_t logged[64];
+	static unsigned count;
+	for (unsigned i = 0; i < count; ++i) {
+		if (logged[i] == tag) { return; }
+	}
+	if (count < sizeof(logged) / sizeof(logged[0])) {
+		logged[count++] = tag;
+		IOLog("RPiPlatformExpert: rejected tag 0x%x msg[1] 0x%x msg[4] 0x%x\n", tag, status, reply);
+	}
 }
 
-IOReturn
-RPiFirmwarePropertyResponse(uint32_t tag, void *data, uint32_t length,
+static IOReturn
+firmwareProperty(uint32_t tag, void *data, uint32_t length, uint32_t minimum,
     bool *answered, uint32_t *responseLength)
 {
 	static IOLock *lock;
@@ -668,7 +674,7 @@ RPiFirmwarePropertyResponse(uint32_t tag, void *data, uint32_t length,
 
 	if (answered != NULL) { *answered = false; }
 	if (responseLength != NULL) { *responseLength = 0; }
-	if (length > 1024) {
+	if (length > 1024 || minimum > length || (length != 0 && data == NULL)) {
 		return kIOReturnBadArgument;
 	}
 	if (lock == NULL) {
@@ -713,7 +719,7 @@ RPiFirmwarePropertyResponse(uint32_t tag, void *data, uint32_t length,
 	msg[2] = tag;
 	msg[3] = words * 4;
 	msg[4] = length;
-	bcopy(data, &msg[5], length);
+	if (length != 0) { bcopy(data, &msg[5], length); }
 	msg[5 + words] = 0;
 	msgMem->performOperation(kIOMemoryIncoherentIOFlush, 0, total * 4);
 
@@ -730,18 +736,50 @@ RPiFirmwarePropertyResponse(uint32_t tag, void *data, uint32_t length,
 		}
 		if (*(volatile uint32_t *)(regs + MBOX_READ) == word) {
 			msgMem->performOperation(kIOMemoryIncoherentIOFlush, 0, total * 4);
-			ret = msg[1] == MBOX_RESPONSE_OK ? kIOReturnSuccess : kIOReturnError;
-			if (ret == kIOReturnSuccess) {
-				if (answered != NULL) { *answered = (msg[4] & MBOX_RESPONSE_OK) != 0; }
-				if (responseLength != NULL) { *responseLength = msg[4] & ~MBOX_RESPONSE_OK; }
+			bool rtc = tag == FW_GET_RTC_REG || tag == FW_SET_RTC_REG;
+			uint32_t bytes = rtc ? length : (msg[4] & ~MBOX_RESPONSE_OK);
+			bool clockRate = tag == MBOX_SET_CLOCK_RATE || tag == MBOX_GET_CLOCK_RATE ||
+			    tag == MBOX_GET_MIN_CLOCK_RATE || tag == MBOX_GET_MAX_CLOCK_RATE ||
+			    tag == MBOX_GET_CLOCK_MEASURED;
+			if (msg[1] != MBOX_RESPONSE_OK) {
+				ret = kIOReturnError;
+			} else if (msg[2] != tag || !(msg[4] & MBOX_RESPONSE_OK) ||
+			    bytes < minimum || bytes > length ||
+			    (clockRate && (bytes < 2 * sizeof(uint32_t) || memcmp(data, &msg[5], sizeof(uint32_t)) != 0))) {
+				ret = kIOReturnIOError;
+			} else {
+				if (bytes != 0) { bcopy(&msg[5], data, bytes); }
+				if (answered != NULL) { *answered = true; }
+				if (responseLength != NULL) { *responseLength = bytes; }
+				ret = kIOReturnSuccess;
 			}
-			if (ret == kIOReturnSuccess && !(msg[4] & 0x80000000U) && bcmp(&msg[5], data, length) == 0) {
-				IOLog("RPiFirmwareProperty: tag 0x%08x not answered (0x%08x)\n", tag, msg[4]);
-			}
-			bcopy(&msg[5], data, length);
+			if (ret != kIOReturnSuccess) { logRejectedProperty(tag, msg[1], msg[4]); }
 			break;
 		}
 	}
 	IOLockUnlock(lock);
 	return ret;
+}
+
+IOReturn
+RPiFirmwarePropertyResponse(uint32_t tag, void *data, uint32_t length,
+    bool *answered, uint32_t *responseLength)
+{
+	uint32_t minimum = length;
+	if (tag == MBOX_SET_CLOCK_RATE && length == 3 * sizeof(uint32_t)) {
+		minimum = 2 * sizeof(uint32_t);
+	}
+	return firmwareProperty(tag, data, length, minimum, answered, responseLength);
+}
+
+IOReturn
+RPiFirmwareProperty(uint32_t tag, void *data, uint32_t length)
+{
+	return RPiFirmwarePropertyResponse(tag, data, length, NULL, NULL);
+}
+
+IOReturn
+RPiFirmwarePropertySized(uint32_t tag, void *data, uint32_t length, uint32_t minimum)
+{
+	return firmwareProperty(tag, data, length, minimum, NULL, NULL);
 }

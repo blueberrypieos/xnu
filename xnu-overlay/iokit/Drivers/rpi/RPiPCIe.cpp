@@ -681,7 +681,7 @@ RPiPCIe::publish(uint8_t bus, uint8_t dev, uint8_t fn, uint8_t pin, IODeviceMemo
 		uint32_t version = configRead32(bus, dev, fn, 0x50);
 		if (version == 0) {
 			uint32_t addr = (uint32_t)bus << 20 | (uint32_t)dev << 15 | (uint32_t)fn << 12;
-			IOReturn fw = RPiFirmwareProperty(0x00030058, &addr, sizeof(addr));
+			IOReturn fw = RPiFirmwarePropertySized(0x00030058, &addr, sizeof(addr), 0);
 			for (int ms = 0; ms < 100 && version == 0; ms++) {
 				IODelay(1000);
 				version = configRead32(bus, dev, fn, 0x50);
@@ -689,7 +689,6 @@ RPiPCIe::publish(uint8_t bus, uint8_t dev, uint8_t fn, uint8_t pin, IODeviceMemo
 			if (fw != kIOReturnSuccess) {
 				IOLog("RPiPCIe: VL805 firmware load failed (0x%x)\n", fw);
 			}
-			IOLog("RPiPCIe: VL805 firmware notify: 0x%x, answer 0x%08x\n", fw, addr);
 		}
 		IOLog("RPiPCIe: VL805 firmware version %08x\n", version);
 		if (version == 0) {

@@ -25,9 +25,14 @@
  * SUCH DAMAGE.
  */
 /* Modified 2026-11-01: the xnu kernel's interfaces are used. */
+/* Modified 2026-12-15: Use group wheel and mode 0600 for event nodes.
+ * Publish read-only device information under kern.evdev.input. */
+/* Modified 2026-12-16: Share the default event node permissions with uinput. */
+/* Modified 2026-12-16: Publish device information for the lifetime of each event node. */
 
 #include <sys/param.h>
 #include <sys/stat.h>
+#include <sys/sysctl.h>
 #include <miscfs/devfs/devfs.h>
 
 #include "evdev_compat.h"
@@ -58,10 +63,20 @@ int evdev_rcpt_mask = EVDEV_RCPT_HW_MOUSE | EVDEV_RCPT_HW_KBD;
 #endif
 int evdev_sysmouse_t_axis = 0;
 
+SYSCTL_NODE(_kern, OID_AUTO, evdev, CTLFLAG_RD | CTLFLAG_LOCKED, NULL,
+    "Input events");
+SYSCTL_EXTENSIBLE_NODE(_kern_evdev, OID_AUTO, input,
+    CTLFLAG_RD | CTLFLAG_LOCKED, NULL, "Input devices");
 
 static void evdev_start_repeat(struct evdev_dev *, uint16_t);
 static void evdev_stop_repeat(struct evdev_dev *);
 static int evdev_check_event(struct evdev_dev *, uint16_t, uint16_t, int32_t);
+
+void
+evdev_set_default_mode(struct evdev_dev *evdev)
+{
+	evdev_set_cdev_mode(evdev, UID_ROOT, GID_WHEEL, S_IRUSR | S_IWUSR);
+}
 
 struct evdev_dev *
 evdev_alloc(void)
@@ -69,9 +84,7 @@ evdev_alloc(void)
 	struct evdev_dev *evdev;
 
 	evdev = evdev_malloc(sizeof(struct evdev_dev), M_EVDEV, M_WAITOK | M_ZERO);
-	evdev->ev_cdev_uid = UID_ROOT;
-	evdev->ev_cdev_gid = EVDEV_GID_INPUT;
-	evdev->ev_cdev_mode = S_IRUSR | S_IWUSR | S_IRGRP | S_IWGRP;
+	evdev_set_default_mode(evdev);
 
 	return (evdev);
 }
@@ -171,6 +184,101 @@ evdev_estimate_report_size(struct evdev_dev *evdev)
 
 	size++;		/* SYN_REPORT */
 	return (size);
+}
+
+struct evdev_sysctl_field {
+	const char *name;
+	size_t offset;
+	int size;
+	const char *fmt;
+};
+
+#define EVDEV_STRING(name, field) \
+	{ #name, offsetof(struct evdev_dev, field), 0, "A" }
+#define EVDEV_OPAQUE(name, field, fmt) \
+	{ #name, offsetof(struct evdev_dev, field), \
+	    sizeof(((struct evdev_dev *)0)->field), fmt }
+
+static const struct evdev_sysctl_field evdev_sysctl_fields[] = {
+	EVDEV_STRING(name, ev_name),
+	EVDEV_STRING(phys, ev_shortname),
+	EVDEV_STRING(uniq, ev_serial),
+	EVDEV_OPAQUE(id, ev_id, "S,input_id"),
+	EVDEV_OPAQUE(props, ev_prop_flags, ""),
+	EVDEV_OPAQUE(type_bits, ev_type_flags, ""),
+	EVDEV_OPAQUE(key_bits, ev_key_flags, ""),
+	EVDEV_OPAQUE(rel_bits, ev_rel_flags, ""),
+	EVDEV_OPAQUE(abs_bits, ev_abs_flags, ""),
+	EVDEV_OPAQUE(msc_bits, ev_msc_flags, ""),
+	EVDEV_OPAQUE(led_bits, ev_led_flags, ""),
+	EVDEV_OPAQUE(snd_bits, ev_snd_flags, ""),
+	EVDEV_OPAQUE(sw_bits, ev_sw_flags, ""),
+};
+
+struct evdev_sysctl {
+	struct sysctl_oid node;
+	struct sysctl_oid_list children;
+	struct sysctl_oid leaves[nitems(evdev_sysctl_fields)];
+	char unit[8];
+};
+
+void
+evdev_sysctl_destroy(struct evdev_dev *evdev)
+{
+	struct evdev_sysctl *tree = evdev->ev_sysctl;
+
+	if (tree == NULL)
+		return;
+	if (tree->node.oid_number != OID_AUTO)
+		sysctl_unregister_oid(&tree->node);
+	while (!SLIST_EMPTY(&tree->children))
+		sysctl_unregister_oid(SLIST_FIRST(&tree->children));
+	kfree_type(struct evdev_sysctl, evdev->ev_sysctl);
+}
+
+void
+evdev_sysctl_create(struct evdev_dev *evdev)
+{
+	struct evdev_sysctl *tree;
+
+	tree = kalloc_type(struct evdev_sysctl, Z_WAITOK | Z_ZERO);
+	if (tree == NULL)
+		goto fail;
+	evdev->ev_sysctl = tree;
+	SLIST_INIT(&tree->children);
+	snprintf(tree->unit, sizeof(tree->unit), "%d", evdev->ev_unit);
+	tree->node = (struct sysctl_oid)SYSCTL_STRUCT_INIT(_kern_evdev_input,
+	    OID_AUTO, , CTLTYPE_NODE | CTLFLAG_RD | CTLFLAG_LOCKED,
+	    &tree->children, 0, NULL, "N", "");
+	tree->node.oid_name = tree->unit;
+
+	for (size_t i = 0; i < nitems(evdev_sysctl_fields); i++) {
+		const struct evdev_sysctl_field *field = &evdev_sysctl_fields[i];
+		struct sysctl_oid *oid = &tree->leaves[i];
+		bool is_string = field->size == 0;
+
+		oid->oid_parent = &tree->children;
+		oid->oid_number = OID_AUTO;
+		oid->oid_kind = CTLFLAG_OID2 | CTLFLAG_RD | CTLFLAG_LOCKED |
+		    (is_string ? CTLTYPE_STRING : CTLTYPE_OPAQUE);
+		oid->oid_arg1 = (char *)evdev + field->offset;
+		oid->oid_arg2 = field->size;
+		oid->oid_name = field->name;
+		oid->oid_handler = is_string ? sysctl_handle_string :
+		    sysctl_handle_opaque;
+		oid->oid_fmt = field->fmt;
+		oid->oid_descr = "";
+		oid->oid_version = SYSCTL_OID_VERSION;
+		sysctl_register_oid(oid);
+		if (oid->oid_number == OID_AUTO)
+			goto fail;
+	}
+	sysctl_register_oid(&tree->node);
+	if (tree->node.oid_number != OID_AUTO)
+		return;
+fail:
+	evdev_sysctl_destroy(evdev);
+	printf("evdev: cannot register kern.evdev.input.%d\n", evdev->ev_unit);
 }
 
 static int

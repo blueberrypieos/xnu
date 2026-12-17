@@ -186,14 +186,16 @@ RKApplyPinctrlNode(IORegistryEntry *provider, const char *driver)
 	IOMemoryMap *grfMap = RKMapCompatible("rockchip,rk3568-grf");
 	IOMemoryMap *pmuMap = RKMapCompatible("rockchip,rk3568-pmugrf");
 	if (pc == NULL || grfMap == NULL || pmuMap == NULL) {
-		IOLog("%s: %s: no pin configuration\n", driver, provider->getName());
+		if (driver != NULL) {
+			IOLog("%s: %s: pin configuration unavailable\n", driver, provider->getName());
+		}
 		goto out;
 	}
 	for (unsigned i = 0; i < pc->getLength() / 4; i++) {
 		uint32_t ph = OSSwapBigToHostInt32(((const uint32_t *)pc->getBytesNoCopy())[i]);
 		IORegistryEntry *group = RKFindPHandle(root, ph);
 		OSData *pins = group ? OSDynamicCast(OSData, group->getProperty("rockchip,pins")) : NULL;
-		if (pins == NULL) {
+		if (pins == NULL && driver != NULL) {
 			IOLog("%s: %s: no pin group 0x%x\n", driver, provider->getName(), ph);
 		}
 		for (unsigned j = 0; pins != NULL && j + 4 <= pins->getLength() / 4; j += 4) {
@@ -214,8 +216,10 @@ RKApplyPinctrlNode(IORegistryEntry *provider, const char *driver)
 			}
 			IORegistryEntry *conf = RKFindPHandle(root, OSSwapBigToHostInt32(q[3]));
 			if (conf == NULL) {
-				IOLog("%s: %s: no pin settings 0x%x for GPIO%u pin %u\n", driver, provider->getName(),
-				    OSSwapBigToHostInt32(q[3]), bank, pin);
+				if (driver != NULL) {
+					IOLog("%s: %s: pin settings 0x%x missing for GPIO%u pin %u\n", driver,
+					    provider->getName(), OSSwapBigToHostInt32(q[3]), bank, pin);
+				}
 				continue;
 			}
 			int pull = conf->getProperty("bias-pull-up") ? 1 : conf->getProperty("bias-pull-down") ? 2 :

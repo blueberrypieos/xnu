@@ -201,7 +201,7 @@ class AXP717 : public IOService
 
 	IOReturn read(uint8_t reg, uint8_t *value);
 	IOReturn write(uint8_t reg, uint8_t value);
-	IOReturn update(uint8_t reg, uint8_t mask, uint8_t value);
+	IOReturn update(uint8_t reg, uint8_t mask, uint8_t value, bool *changed = nullptr);
 	void setBoostState(int state);
 	bool setChargeLimits();
 	bool boostOff(const char *why);
@@ -232,7 +232,7 @@ public:
 	virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
 	virtual void stop(IOService *provider) APPLE_KEXT_OVERRIDE;
 	virtual void free(void) APPLE_KEXT_OVERRIDE;
-	IOReturn wifiPower(bool on);
+	IOReturn wifiPower(bool on, bool *changed);
 	IOReturn wifiIOReady(void);
 };
 
@@ -242,7 +242,7 @@ IOReturn AXP717::read(uint8_t reg, uint8_t *value) { return fBus->readRegisters(
 IOReturn AXP717::write(uint8_t reg, uint8_t value) { return fBus->writeRegisters(fAddress, reg, &value, 1); }
 
 IOReturn
-AXP717::update(uint8_t reg, uint8_t mask, uint8_t value)
+AXP717::update(uint8_t reg, uint8_t mask, uint8_t value, bool *changed)
 {
 	uint8_t before, after;
 	IOReturn ret = read(reg, &before);
@@ -250,7 +250,10 @@ AXP717::update(uint8_t reg, uint8_t mask, uint8_t value)
 	uint8_t wanted = (uint8_t)((before & ~mask) | (value & mask));
 	if (wanted != before && (ret = write(reg, wanted)) != kIOReturnSuccess) { return ret; }
 	ret = read(reg, &after);
-	return ret != kIOReturnSuccess ? ret : (after & mask) == (wanted & mask) ? kIOReturnSuccess : kIOReturnIOError;
+	if (ret != kIOReturnSuccess) { return ret; }
+	if ((after & mask) != (wanted & mask)) { return kIOReturnIOError; }
+	if (changed != nullptr) { *changed = wanted != before; }
+	return kIOReturnSuccess;
 }
 
 void
@@ -726,28 +729,24 @@ AXP717::free(void)
 }
 
 IOReturn
-AXP717::wifiPower(bool on)
+AXP717::wifiPower(bool on, bool *changed)
 {
 	if (isStopping()) { return kIOReturnOffline; }
 	if (!lockFor(100)) { return kIOReturnBusy; }
 	IOReturn ret = isStopping() ? kIOReturnOffline : !fWifiValid ? kIOReturnUnsupported : kIOReturnSuccess;
-	if (on && ret == kIOReturnSuccess) { ret = update(CLDO4_VOLTAGE, 0x1f, CLDO4_3300MV); }
-	if (ret == kIOReturnSuccess) { ret = update(LDO_ENABLE, CLDO4_ENABLE, on ? CLDO4_ENABLE : 0); }
+	bool voltage = false, enable = false;
+	if (on && ret == kIOReturnSuccess) { ret = update(CLDO4_VOLTAGE, 0x1f, CLDO4_3300MV, &voltage); }
+	if (ret == kIOReturnSuccess) { ret = update(LDO_ENABLE, CLDO4_ENABLE, on ? CLDO4_ENABLE : 0, &enable); }
+	if (ret == kIOReturnSuccess && changed != nullptr) { *changed = voltage || enable; }
 	IOLockUnlock(fLock);
 	return ret;
 }
 
 IOReturn
-AXP717WiFiPower(bool on)
+AXP717WiFiPower(IOService *service, bool on, bool *changed)
 {
-	if (IOPMRootDomainGetWillShutdown()) { return kIOReturnOffline; }
-	OSDictionary *match = IOService::serviceMatching("AXP717");
-	OSIterator *it = match != NULL ? IOService::getMatchingServices(match) : NULL;
-	AXP717 *pmic = it != NULL ? OSDynamicCast(AXP717, it->getNextObject()) : NULL;
-	IOReturn ret = pmic != NULL ? pmic->wifiPower(on) : kIOReturnNoDevice;
-	OSSafeReleaseNULL(it);
-	OSSafeReleaseNULL(match);
-	return ret;
+	AXP717 *pmic = OSDynamicCast(AXP717, service);
+	return pmic != NULL ? pmic->wifiPower(on, changed) : kIOReturnNoDevice;
 }
 
 IOReturn
@@ -766,14 +765,8 @@ AXP717::wifiIOReady(void)
 }
 
 IOReturn
-AXP717WiFiIOReady(void)
+AXP717WiFiIOReady(IOService *service)
 {
-	if (IOPMRootDomainGetWillShutdown()) { return kIOReturnOffline; }
-	OSDictionary *match = IOService::serviceMatching("AXP717");
-	OSIterator *it = match != NULL ? IOService::getMatchingServices(match) : NULL;
-	AXP717 *pmic = it != NULL ? OSDynamicCast(AXP717, it->getNextObject()) : NULL;
-	IOReturn ret = pmic != NULL ? pmic->wifiIOReady() : kIOReturnNoDevice;
-	OSSafeReleaseNULL(it);
-	OSSafeReleaseNULL(match);
-	return ret;
+	AXP717 *pmic = OSDynamicCast(AXP717, service);
+	return pmic != NULL ? pmic->wifiIOReady() : kIOReturnNoDevice;
 }

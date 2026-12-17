@@ -29,9 +29,12 @@ enum {
 	PLL_READY = (1U << 31) | (1U << 28) | (1U << 27),
 	MMC1_GATE = 1U << 1, MMC1_RESET = 1U << 17,
 	MMC1_CLOCK_MASK = (1U << 31) | (7U << 24) | (3U << 8) | 15,
-	HOSC_HZ = 24000000, RTC_LOSC = 0x00, RTC_CALIBRATION = 0x0c,
-	RTC_FANOUT = 0x60, RTC_DCXO = 0x160, RTC_FANOUT_MASK = 7,
+	HOSC_HZ = 24000000, RTC_LOSC_CTRL = 0x00, RTC_LOSC_AUTO_SWT_STA = 0x04,
+	RTC_CALIBRATION = 0x0c, RTC_FANOUT = 0x60, RTC_DCXO = 0x160,
+	RTC_LOSC_EXT = 1U, RTC_DCXO_ENABLE = 1U, RTC_CALIBRATION_MASK = 3U,
+	RTC_FANOUT_GATE = 1U, RTC_FANOUT_MASK = 7U,
 	PIO_POWER_SELECT = 0x340, PIO_POWER_CONTROL = 0x344, PG_POWER_BIT = 1U << 6,
+	WIFI_UV = 3300000,
 };
 
 class H700SDIO : public PIESDIOHost
@@ -43,6 +46,7 @@ class H700SDIO : public PIESDIOHost
 	IOMemoryMap *descriptorMap, *bounceMap;
 	volatile uint32_t *regs, *rtc;
 	IORegistryEntry *pioNode;
+	IOService *pmic;
 	IOWorkLoop *workLoop;
 	IOTimerEventSource *poll;
 	IOFilterInterruptEventSource *intSource;
@@ -52,9 +56,10 @@ class H700SDIO : public PIESDIOHost
 	H700SdioCore core;
 	bool stopping, busStarted, controllerOn, irqArmed, clocksSaved, rtcSaved, powerOn, pinsOwned, wide;
 	bool pollAdded, gateAdded, intAdded, dataFailureLogged, pollPending;
-	bool systemStopping, cleanupHeld;
+	bool systemStopping, cleanupHeld, bluetoothEnable, externalLogged, powerUpAttempted;
 	unsigned pollActive;
 	uint32_t oldModule, oldBus, oldFanout, powerDelay;
+	uint32_t recoveryOffMs, recoveryOnMs;
 
 	bool isStopping(void) { return __atomic_load_n(&stopping, __ATOMIC_ACQUIRE) || IOPMRootDomainGetWillShutdown(); }
 	static uint32_t readRegister(void *cookie, uint32_t offset);
@@ -80,6 +85,7 @@ class H700SDIO : public PIESDIOHost
 	static bool checkText(IORegistryEntry *node, const char *name, const char *value, const char *check);
 	static bool checkRegulator(IORegistryEntry *node, const char *name, const char *check);
 	static bool checkMap(IOMemoryMap *map, uint64_t address, uint64_t length, const char *check);
+	void readRecoveryDelays(IORegistryEntry *power);
 	bool setupDT(IOService *provider);
 	bool preparePins(void);
 	static bool readBankModes(uint32_t modes[3]);
@@ -89,6 +95,7 @@ class H700SDIO : public PIESDIOHost
 	bool prepareClocks(void);
 	bool fanoutOn(void);
 	bool waitForPower(void);
+	bool waitPowerDelay(uint32_t ms);
 	bool powerDown(void);
 	bool removePoll(void);
 	bool maskInterrupt(void);
@@ -314,6 +321,26 @@ H700SDIO::checkMap(IOMemoryMap *map, uint64_t address, uint64_t length, const ch
 	return true;
 }
 
+void
+H700SDIO::readRecoveryDelays(IORegistryEntry *power)
+{
+	uint32_t offUs = 500000, onUs = 100000, value;
+	if (cell(power, "off-on-delay-us", 0, &value) && value > offUs) { offUs = value; }
+	static const char *const delays[] = {
+		"regulator-enable-ramp-delay", "regulator-settling-time-us",
+		"regulator-settling-time-up-us", "startup-delay-us",
+	};
+	for (const char *name : delays) {
+		if (cell(power, name, 0, &value) && value > onUs) { onUs = value; }
+	}
+	if (cell(power, "regulator-ramp-delay", 0, &value) && value != 0) {
+		uint32_t rampUs = 1 + (WIFI_UV - 1) / value;
+		if (rampUs > onUs) { onUs = rampUs; }
+	}
+	recoveryOffMs = 1 + (offUs - 1) / 1000;
+	recoveryOnMs = 1 + (onUs - 1) / 1000;
+}
+
 bool
 H700SDIO::setupDT(IOService *provider)
 {
@@ -354,8 +381,9 @@ H700SDIO::setupDT(IOService *provider)
 		if (!checkReference(provider, "vmmc-supply", power, "vmmc supply")) { break; }
 		if (!checkRegulator(power, "cldo4", "vmmc regulator")) { break; }
 		if (!checkText(power, "regulator-name", "vcc-wifi", "vmmc name")) { break; }
-		if (!checkCell(power, "regulator-min-microvolt", 0, 3300000, "vmmc min uV")) { break; }
-		if (!checkCell(power, "regulator-max-microvolt", 0, 3300000, "vmmc max uV")) { break; }
+		if (!checkCell(power, "regulator-min-microvolt", 0, WIFI_UV, "vmmc min uV")) { break; }
+		if (!checkCell(power, "regulator-max-microvolt", 0, WIFI_UV, "vmmc max uV")) { break; }
+		readRecoveryDelays(power);
 		if (!checkReference(provider, "vqmmc-supply", signal, "vqmmc supply")) { break; }
 		if (!checkRegulator(signal, "aldo4", "vqmmc regulator")) { break; }
 		if (!checkCell(signal, "regulator-min-microvolt", 0, 1800000, "vqmmc min uV")) { break; }
@@ -446,6 +474,10 @@ H700SDIO::preparePins(void)
 	for (unsigned pin = 0; pin < 6; pin++) { RPiReserveGPIOLine(pioNode, 6 * 32 + pin, "H700SDIO"); }
 	RPiReserveGPIOLine(pioNode, 6 * 32 + 10, "wifi-32k");
 	RPiReserveGPIOLine(pioNode, 6 * 32 + 18, "wifi-reset");
+	IORegistryEntry *root = IORegistryEntry::fromPath("/", gIODTPlane);
+	bluetoothEnable = compatible(root, "anbernic,rg40xx-h");
+	OSSafeReleaseNULL(root);
+	if (bluetoothEnable) { RPiReserveGPIOLine(pioNode, 6 * 32 + 19, "bluetooth-enable"); }
 	pinsOwned = true;
 	if (H700PinOutput(6, 18, false) != kIOReturnSuccess) { return false; }
 	for (unsigned pin = 0; pin < 6; pin++) {
@@ -507,20 +539,31 @@ H700SDIO::prepareClocks(void)
 bool
 H700SDIO::fanoutOn(void)
 {
-	uint32_t losc = rtc[RTC_LOSC / 4], calibration = rtc[RTC_CALIBRATION / 4];
-	uint32_t dcxo = rtc[RTC_DCXO / 4], before = rtc[RTC_FANOUT / 4];
-	if (losc & 1U) {
-		IOLog("H700SDIO: osc32k selects an unavailable external crystal\n");
-		IOLog("H700SDIO: RTC LOSC %08x\n", losc);
+	uint32_t losc = rtc[RTC_LOSC_CTRL / 4] & 0xffffU;
+	uint32_t status = rtc[RTC_LOSC_AUTO_SWT_STA / 4], before = rtc[RTC_FANOUT / 4];
+	if (losc & RTC_LOSC_EXT) {
+		if (!externalLogged) {
+			IOLog("H700SDIO: losc ext c%04x s%x fanout %s, unsupported\n",
+			    losc, status, before & RTC_FANOUT_GATE ? "on" : "off");
+			externalLogged = true;
+		}
 		return false;
 	}
-	if (!rtcSaved) { oldFanout = before & RTC_FANOUT_MASK; rtcSaved = true; }
-	rtc[RTC_DCXO / 4] = dcxo | 1U;
-	rtc[RTC_CALIBRATION / 4] = calibration | 3U;
-	rtc[RTC_FANOUT / 4] = (before & ~RTC_FANOUT_MASK) | 1U;
-	uint32_t after = rtc[RTC_FANOUT / 4];
+	uint32_t dcxo = rtc[RTC_DCXO / 4], calibration = rtc[RTC_CALIBRATION / 4];
+	rtc[RTC_DCXO / 4] = dcxo | RTC_DCXO_ENABLE;
+	rtc[RTC_CALIBRATION / 4] = calibration | RTC_CALIBRATION_MASK;
 	uint32_t foundCalibration = rtc[RTC_CALIBRATION / 4], foundDCXO = rtc[RTC_DCXO / 4];
-	if ((after & RTC_FANOUT_MASK) != 1 || (foundCalibration & 3) != 3 || (foundDCXO & 1) == 0) {
+	bool configured = (foundDCXO & RTC_DCXO_ENABLE) &&
+	    (foundCalibration & RTC_CALIBRATION_MASK) == RTC_CALIBRATION_MASK;
+	if (configured) {
+		if (!rtcSaved) { oldFanout = before & RTC_FANOUT_MASK; rtcSaved = true; }
+		rtc[RTC_FANOUT / 4] = (before & ~RTC_FANOUT_MASK) | RTC_FANOUT_GATE;
+	}
+	uint32_t after = rtc[RTC_FANOUT / 4];
+	IOLog("H700SDIO: losc int c%04x s%x cal %x fanout %s %x>%x\n",
+	    losc, status, foundCalibration, after & RTC_FANOUT_GATE ? "on" : "off",
+	    before & RTC_FANOUT_MASK, after & RTC_FANOUT_MASK);
+	if (!configured || (after & RTC_FANOUT_MASK) != RTC_FANOUT_GATE) {
 		IOLog("H700SDIO: RTC fanout readback failed\n");
 		IOLog("H700SDIO: fanout %08x -> %08x\n", before, after);
 		IOLog("H700SDIO: calibration %08x -> %08x\n", calibration, foundCalibration);
@@ -537,7 +580,12 @@ H700SDIO::waitForPower(void)
 	IOReturn ret;
 	do {
 		if (isStopping()) { return false; }
-		ret = AXP717WiFiIOReady();
+		if (pmic == NULL) {
+			OSDictionary *match = IOService::serviceMatching("AXP717");
+			pmic = match != NULL ? IOService::copyMatchingService(match) : NULL;
+			OSSafeReleaseNULL(match);
+		}
+		ret = AXP717WiFiIOReady(pmic);
 		if (ret != kIOReturnNoDevice && ret != kIOReturnBusy) { break; }
 		IOSleep(20);
 	} while (microseconds(NULL) - started < 5000000);
@@ -549,25 +597,49 @@ H700SDIO::waitForPower(void)
 }
 
 bool
+H700SDIO::waitPowerDelay(uint32_t ms)
+{
+	while (ms != 0 && !isStopping()) {
+		uint32_t step = ms > 50 ? 50 : ms;
+		IOSleep(step);
+		ms -= step;
+	}
+	return !isStopping();
+}
+
+bool
 H700SDIO::sdioPowerUp(void)
 {
+	const bool recovery = powerUpAttempted;
+	powerUpAttempted = true;
 	sdioInterruptEnable(false);
 	if (isStopping() || !waitForPower() || !prepareVoltage()) { powerDown(); return false; }
 	sdioClock = 0;
 	wide = false;
 	if (H700PinOutput(6, 18, false) != kIOReturnSuccess || !fanoutOn() ||
 	    !prepareClocks() || !core.initialize() || !core.clock(false)) { powerDown(); return false; }
+	if (recovery) {
+		IOReturn off = AXP717WiFiPower(pmic, false);
+		if (off != kIOReturnSuccess) {
+			IOLog("H700SDIO: CLDO4 off failed: 0x%x\n", off);
+			powerDown();
+			return false;
+		}
+		powerOn = false;
+		if (!waitPowerDelay(recoveryOffMs)) { powerDown(); return false; }
+	}
 	powerOn = true;
-	IOReturn ret = AXP717WiFiPower(true);
+	bool changed = false;
+	IOReturn ret = AXP717WiFiPower(pmic, true, &changed);
 	if (ret != kIOReturnSuccess) {
 		IOLog("H700SDIO: CLDO4 enable failed: 0x%x\n", ret);
 		powerDown();
 		return false;
 	}
-	IOSleep(20);
-	if (isStopping()) { powerDown(); return false; }
+	if (!waitPowerDelay((recovery || changed) ? recoveryOnMs : 20)) { powerDown(); return false; }
 	if (H700PinOutput(6, 18, true) != kIOReturnSuccess) { powerDown(); return false; }
-	IOSleep(powerDelay);
+	if (!waitPowerDelay(powerDelay)) { return false; }
+	if (recovery) { IOLog("H700SDIO: vcc-wifi cycled, off %u ms\n", recoveryOffMs); }
 	return !isStopping();
 }
 
@@ -806,6 +878,7 @@ H700SDIO::start(IOService *provider)
 	}
 	haltNotice = registerPrioritySleepWakeInterest(haltRestart, this);
 	if (haltNotice == NULL) { return false; }
+	powerUpAttempted = false;
 	busStarted = true;
 	if (!sdioStartBus()) { busStarted = false; removePoll(); return false; }
 	if (intAdded) { intSource->enable(); }
@@ -888,6 +961,10 @@ H700SDIO::shutdown(const char *why, bool hold)
 	if (!dmaIdle) { IOLog("H700SDIO: DMA not stopped, mappings retained\n"); }
 	IOReturn reset = pinsOwned ? H700TryPinOutput(6, 18, false) : kIOReturnNotReady;
 	if (pinsOwned && reset != kIOReturnSuccess) { IOLog("H700SDIO: PG18 reset failed: 0x%x\n", reset); }
+	if (pinsOwned && bluetoothEnable) {
+		IOReturn bt = H700TryPinOutput(6, 19, false);
+		if (bt != kIOReturnSuccess) { IOLog("H700SDIO: PG19 off failed: 0x%x\n", bt); }
+	}
 	if (dmaIdle && controllerOn) {
 		IOReturn ret = H700TryUpdate(PIE_SUNXI_CCU, CCU_MMC_BGR, MMC1_GATE | MMC1_RESET, 0);
 		if (ret == kIOReturnSuccess) {
@@ -941,7 +1018,7 @@ H700SDIO::powerDown(void)
 		if (reset != kIOReturnSuccess) { IOLog("H700SDIO: PG18 reset failed: 0x%x\n", reset); }
 	}
 	if (powerOn) {
-		IOReturn ret = AXP717WiFiPower(false);
+		IOReturn ret = AXP717WiFiPower(pmic, false);
 		if (ret != kIOReturnSuccess) { IOLog("H700SDIO: CLDO4 disable failed: 0x%x\n", ret); }
 		powerOn = false;
 	}
@@ -979,6 +1056,7 @@ H700SDIO::free(void)
 	OSSafeReleaseNULL(workLoop);
 	if (irqLock != NULL) { IOSimpleLockFree(irqLock); irqLock = NULL; }
 	OSSafeReleaseNULL(pioNode);
+	OSSafeReleaseNULL(pmic);
 	OSSafeReleaseNULL(rtcMap);
 	OSSafeReleaseNULL(regsMap);
 	super::free();

@@ -25,6 +25,8 @@
  * SUCH DAMAGE.
  */
 /* Modified 2026-11-01: the xnu kernel's interfaces are used. */
+/* Modified 2026-12-15: Set mode 0600 and group wheel on /dev/uinput. */
+/* Modified 2026-12-16: Restore event node permissions after destruction. */
 
 #include <sys/param.h>
 #include <sys/systm.h>
@@ -543,6 +545,7 @@ uinput_ioctl_sub(struct uinput_cdev_state *state, u_long cmd, caddr_t data)
 
 		evdev_unregister(state->ucs_evdev);
 		bzero(state->ucs_evdev, sizeof(struct evdev_dev));
+		evdev_set_default_mode(state->ucs_evdev);
 		state->ucs_state = UINPUT_NEW;
 		return (0);
 
@@ -710,7 +713,7 @@ uinput_cdev_create(void)
 	if (cdevsw_setkqueueok(uinput_major, &uinput_cdevsw, 0) == -1)
 		printf("uinput: no kqueue\n");
 	uinput_cdev = devfs_make_node_clone(makedev(uinput_major, 0),
-	    DEVFS_CHAR, UID_ROOT, EVDEV_GID_INPUT, 0660, uinput_clone,
+	    DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0600, uinput_clone,
 	    "uinput");
 	return (uinput_cdev != NULL ? 0 : ENXIO);
 }

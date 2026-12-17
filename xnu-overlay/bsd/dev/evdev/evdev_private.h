@@ -25,6 +25,10 @@
  * SUCH DAMAGE.
  */
 /* Modified 2026-11-01: the xnu kernel's interfaces are used. */
+/* Modified 2026-12-15: Use group wheel and mode 0600 for event nodes.
+ * Publish read-only device information under kern.evdev.input. */
+/* Modified 2026-12-16: Share the default event node permissions with uinput. */
+/* Modified 2026-12-16: Publish device information for the lifetime of each event node. */
 
 #ifndef	_DEV_EVDEV_EVDEV_PRIVATE_H
 #define	_DEV_EVDEV_EVDEV_PRIVATE_H
@@ -107,6 +111,7 @@ struct evdev_dev
 	int			ev_cdev_mode;
 	dev_t			ev_devnum;
 	int			ev_unit;
+	struct evdev_sysctl *	ev_sysctl;
 	enum evdev_lock_type	ev_lock_type;
 	struct mtx *		ev_state_lock;	/* State lock */
 	struct mtx		ev_mtx;		/* Internal state lock */
@@ -253,6 +258,9 @@ bit_change(bitstr_t *bitstr, int bit, int value)
 /* Input device interface: */
 void evdev_send_event(struct evdev_dev *, uint16_t, uint16_t, int32_t);
 int evdev_inject_event(struct evdev_dev *, uint16_t, uint16_t, int32_t);
+void evdev_set_default_mode(struct evdev_dev *);
+void evdev_sysctl_create(struct evdev_dev *);
+void evdev_sysctl_destroy(struct evdev_dev *);
 int evdev_cdev_create(struct evdev_dev *);
 int evdev_cdev_destroy(struct evdev_dev *);
 bool evdev_event_supported(struct evdev_dev *, uint16_t);
@@ -284,7 +292,6 @@ bool evdev_mt_record_event(struct evdev_dev *, uint16_t, uint16_t, int32_t);
 void evdev_client_dumpqueue(struct evdev_client *);
 void evdev_send_nfingers(struct evdev_dev *, int);
 
-#define	EVDEV_GID_INPUT		97
 void evdev_init(void);
 void uinput_init(void);
 void evdev_cdev_release_client(struct evdev_client *);

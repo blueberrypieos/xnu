@@ -5,6 +5,7 @@ _RPiDMAAddress
 _RPiDTFindCompatible
 _RPiFirmwareProperty
 _RPiFirmwarePropertyResponse
+_RPiFirmwarePropertySized
 _RPiGPIOUpdate
 _cdevsw_set_mmap
 _pie_mmap_memory

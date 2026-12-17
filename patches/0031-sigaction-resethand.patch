@@ -1,0 +1,26 @@
+Description: Return SA_RESETHAND in the old signal action
+ Include the signal's reset flag in both sizes of the sigaction result.
+Author: The Blueberry Pie OS Authors
+Forwarded: not-needed
+Last-Update: 2026-12-15
+
+--- a/xnu/bsd/kern/kern_sig.c
++++ b/xnu/bsd/kern/kern_sig.c
+@@ -25,6 +25,7 @@
+  *
+  * @APPLE_OSREFERENCE_LICENSE_HEADER_END@
+  */
++/* Modified 2026-12-15: sigaction reports SA_RESETHAND in the old action (APSL 2.0 section 2.2(b)). */
+ /*
+  * Copyright (c) 1982, 1986, 1989, 1991, 1993
+  *	The Regents of the University of California.  All rights reserved.
+@@ -498,6 +499,9 @@
+ 		if (ps->ps_siginfo & bit) {
+ 			sa->sa_flags |= SA_SIGINFO;
+ 		}
++		if (ps->ps_sigreset & bit) {
++			sa->sa_flags |= SA_RESETHAND;
++		}
+ 		if (ps->ps_signodefer & bit) {
+ 			sa->sa_flags |= SA_NODEFER;
+ 		}
