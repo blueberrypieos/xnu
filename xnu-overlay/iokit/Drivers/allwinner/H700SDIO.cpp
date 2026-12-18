@@ -871,6 +871,7 @@ H700SDIO::start(IOService *provider)
 	if (intSource != NULL && workLoop->addEventSource(intSource) == kIOReturnSuccess) { intAdded = true; }
 	else { OSSafeReleaseNULL(intSource); }
 	setProperty("pie,short-sdio-log", kOSBooleanTrue);
+	if (!setProperty("pie,sdio-default-speed", kOSBooleanTrue)) { return false; }
 	if (!setProperty("pie,bounded-sdio-shutdown", kOSBooleanTrue)) { return false; }
 	uint32_t oneBit = 0;
 	if (PE_parse_boot_argn("h700sdio_1bit", &oneBit, sizeof(oneBit)) && oneBit != 0) {

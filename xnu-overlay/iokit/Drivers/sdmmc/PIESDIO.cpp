@@ -559,9 +559,10 @@ PIESDIOHost::initCard(void)
 	if (!sdioSetClock(kSDIOClockRunHz)) {
 		return false;
 	}
-	uint32_t hsOn = 1;
+	uint32_t hsOn = getProperty("pie,sdio-default-speed") == kOSBooleanTrue ? 0 : 1;
 	bool hs = false;
-	if (!(PE_parse_boot_argn("sdio_hs", &hsOn, sizeof(hsOn)) && hsOn == 0) &&
+	(void)PE_parse_boot_argn("sdio_hs", &hsOn, sizeof(hsOn));
+	if (hsOn != 0 &&
 	    io52(0, CCCR_SPEED, false, 0, &v) == 0 && (v & SPEED_SHS) &&
 	    io52(0, CCCR_SPEED, true, (uint8_t)(v | SPEED_EHS), NULL) == 0) {
 		hs = sdioSetHighSpeed(true) && sdioSetClock(kSDIOClockHighSpeedHz) &&

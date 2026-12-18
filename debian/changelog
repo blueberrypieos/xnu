@@ -1,3 +1,11 @@
+xnu (12377.121.6+pie20) blueberry-pie-os; urgency=medium
+
+  * Run the RG40XX H's WiFi SDIO bus at 25 MHz. At 50 MHz some boots lost
+    every transmission until the next boot. The boot argument sdio_hs=1
+    selects 50 MHz.
+
+ -- Maxwell <maxwell@blueberrypieos.com>  Fri, 18 Dec 2026 05:30:00 +0000
+
 xnu (12377.121.6+pie19) blueberry-pie-os; urgency=medium
 
   * On the RG40XX H, root and trusted programs with the boolean
