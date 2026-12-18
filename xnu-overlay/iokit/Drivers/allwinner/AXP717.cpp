@@ -3,6 +3,7 @@
  * Copyright (c) 2026 The Blueberry Pie OS Authors
  */
 
+#include <IOKit/IOBSD.h>
 #include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOPlatformExpert.h>
@@ -14,6 +15,7 @@
 #include <libkern/OSByteOrder.h>
 #include <mach/mach_time.h>
 #include <sys/errno.h>
+#include <sys/proc.h>
 #include <sys/sysctl.h>
 
 #include "AXP717.h"
@@ -83,9 +85,31 @@ BAT_OID(cal_offset, BAT_CAL_OFFSET, "charge current ADC code with no charge curr
 BAT_OID(boost, BAT_BOOST, "1 host VBUS boost and PI16 on, 0 both off; -1 unconfirmed");
 BAT_OID(current_valid, BAT_CURRENT_VALID, "1 charge current available while charging, 0 unavailable");
 BAT_OID(axp_state, BAT_AXP_STATE, "battery current direction: 0 standby, 1 charge, 2 discharge, 3 unknown; -1 unread");
+
 static int sBoostAllowed;
-SYSCTL_OID_MANUAL(_hw_battery, OID_AUTO, boost_allowed, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
-    &sBoostAllowed, 0, sysctl_handle_int, "I",
+
+static int
+sysctl_boost_allowed SYSCTL_HANDLER_ARGS
+{
+	if (req->newptr != USER_ADDR_NULL) {
+		if (req->p == NULL) { return EPERM; }
+		if (proc_suser(req->p) != 0 && !IOCurrentTaskHasEntitlement("com.blueberrypieos.power.usb-host")) {
+			return EPERM;
+		}
+		if (req->newlen != sizeof(int) && req->newlen != sizeof(long long)) { return EINVAL; }
+	}
+	int value = __atomic_load_n(&sBoostAllowed, __ATOMIC_RELAXED), changed = 0;
+	int err = sysctl_io_number(req, value, sizeof(value), &value, &changed);
+	if (err == ERANGE) { return EINVAL; }
+	if (err != 0 || !changed) { return err; }
+	if (value != 0 && value != 1) { return EINVAL; }
+	__atomic_store_n(&sBoostAllowed, value, __ATOMIC_RELAXED);
+	return 0;
+}
+
+SYSCTL_OID_MANUAL(_hw_battery, OID_AUTO, boost_allowed,
+    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+    NULL, 0, sysctl_boost_allowed, "I",
     "1 host VBUS boost on while there is no external VBUS, 0 off (default)");
 
 static struct sysctl_oid *const sOIDs[] = {

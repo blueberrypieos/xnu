@@ -20,6 +20,9 @@ abort-install|abort-upgrade)
 remove|purge)
 	if [ -z "${DPKG_ROOT:-}" ] && [ "$(uname -s)" = Darwin ]; then
 		rm -f /var/db/blueberry-pie-os-kernel.unpacking /var/db/blueberry-pie-os-kernel.unpacking.new
+		if [ "$1" = purge ]; then
+			rm -f /var/db/blueberry-pie-os-kernel.configured /var/db/blueberry-pie-os-kernel.configured.new
+		fi
 	fi
 	;;
 esac

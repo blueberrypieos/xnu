@@ -305,12 +305,35 @@ pie_trust_proc_check_set_thread_exception_port(kauth_cred_t cred, struct proc_id
 	return pie_trust_check_exception_port(cred, pident);
 }
 
+static int
+pie_trust_vnode_check_link(kauth_cred_t cred, struct vnode *dvp __unused, struct label *dlabel __unused,
+    struct vnode *vp, struct label *label __unused, struct componentname *cnp __unused)
+{
+	struct vnode_attr va;
+	int error;
+
+	if (kauth_cred_issuser(cred)) {
+		return 0;
+	}
+	VATTR_INIT(&va);
+	VATTR_WANTED(&va, va_uid);
+	error = vnode_getattr(vp, &va, vfs_context_current());
+	if (error != 0) {
+		return error;
+	}
+	if (!VATTR_IS_SUPPORTED(&va, va_uid) || va.va_uid != kauth_cred_getuid(cred)) {
+		return EPERM;
+	}
+	return 0;
+}
+
 SECURITY_READ_ONLY_EARLY(static struct mac_policy_ops) pie_trust_ops = {
 	.mpo_cred_check_label_update_execve = pie_trust_cred_check_label_update_execve,
 	.mpo_cred_label_update_execve = pie_trust_cred_label_update_execve,
 	.mpo_proc_check_set_task_exception_port = pie_trust_proc_check_set_task_exception_port,
 	.mpo_proc_check_set_thread_exception_port = pie_trust_proc_check_set_thread_exception_port,
 	.mpo_proc_notify_exec_complete = pie_trust_proc_notify_exec_complete,
+	.mpo_vnode_check_link = pie_trust_vnode_check_link,
 };
 
 SECURITY_READ_ONLY_LATE(static struct mac_policy_conf) pie_trust_conf = {
