@@ -48,8 +48,8 @@ jobs:
         if: github.ref_type == 'tag'
         run: |
           version=$(dpkg-parsechangelog -SVersion)
-          if [ "$GITHUB_REF_NAME" != "$version" ]; then
-            echo "tag $GITHUB_REF_NAME is not $version, debian/changelog's version" >&2
+          if [ "$GITHUB_REF_NAME" != "blueberry-pie-os/$version" ]; then
+            echo "tag $GITHUB_REF_NAME is not blueberry-pie-os/$version, from debian/changelog's version" >&2
             exit 1
           fi
 

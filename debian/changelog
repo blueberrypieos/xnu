@@ -1,3 +1,44 @@
+xnu (12377.121.6+pie21) blueberry-pie-os; urgency=medium
+
+  * At boot the RG40XX H's AXP717 driver makes up to 3 tries per step,
+    10 ms apart. It retries boost takeover, the status read, charge
+    limits, the CC sink and the ADCs. It also retries the halt notice,
+    the power key and each worker thread. The log names any step that
+    still fails.
+  * The driver still starts if it cannot enable the ADCs or install the
+    power-off hook. It also starts if the power key, the halt notice or
+    a worker thread fails. The WiFi supply and hw.battery stay available.
+  * If the halt notice or the boost thread is missing, USB host power
+    stays off.
+  * The key thread retries a failed power key each second. If the key
+    thread cannot start, the key device is removed and the driver tries
+    up to 3 times to restore the key interrupt mask.
+  * If the battery thread cannot start, the changing hw.battery readings
+    read -1.
+  * A halt or restart before startup commits ends it. Startup commits
+    just before it publishes the driver.
+  * At halt or restart the driver tries to switch off PI16 and the
+    boost. It retries a busy PI16 lock and spaces PMIC retries 10 ms
+    apart. If either step fails, a later halt notice or stop tries
+    again, even after the driver has stopped. The driver makes up to
+    4 attempts in all.
+  * A stop that comes before startup keeps the driver from starting.
+  * A stop waits for startup to finish. If it arrives during publication,
+    it waits for registration and the ready log. Startup returns failure
+    in that case.
+  * Outside a system halt, a stop waits for the workers to exit. It
+    removes the key device, the hw.battery sysctls and the power-off
+    hook. It tries up to 3 times to restore the key interrupt mask.
+    During a halt, a stop only switches off the boost and PI16.
+  * A second instance cannot start until the first has stopped.
+  * hw.battery.gauge reads 1 while the battery voltage and charge current
+    ADCs are on, and 0 while either is off. It reads -1 when no battery is
+    present or the register cannot be read.
+  * An R_I2C transfer checks once more for a completed byte before it
+    reports a timeout.
+
+ -- Maxwell <maxwell@blueberrypieos.com>  Sat, 19 Dec 2026 03:49:00 +0000
+
 xnu (12377.121.6+pie20) blueberry-pie-os; urgency=medium
 
   * Run the RG40XX H's WiFi SDIO bus at 25 MHz. At 50 MHz some boots lost

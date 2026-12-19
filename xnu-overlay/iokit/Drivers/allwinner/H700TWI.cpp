@@ -117,7 +117,10 @@ H700TWI::step(uint32_t flags, uint8_t expected, uint64_t deadline)
 	clock_interval_to_deadline(1000, kMicrosecondScale, &byteEnd);
 	if (deadline < byteEnd) { byteEnd = deadline; }
 	while ((rd(TWI_CONTROL) & CONTROL_PENDING) == 0) {
-		if (mach_absolute_time() >= byteEnd) { return kIOReturnTimeout; }
+		if (mach_absolute_time() >= byteEnd) {
+			if ((rd(TWI_CONTROL) & CONTROL_PENDING) != 0) { break; }
+			return kIOReturnTimeout;
+		}
 		IODelay(2);
 	}
 	uint8_t status = (uint8_t)rd(TWI_STATUS);

@@ -2,6 +2,8 @@ This package contains Covered Code under the Apple Public Source License
 2.0 and Covered Software under the Common Development and Distribution
 License 1.0, among other code. The Source Code of both is available under
 the terms of those Licenses from
-https://github.com/blueberrypieos/xnu/releases: the release whose tag is
-this package's version holds the source package (the .dsc and its
-tarball), and the repository holds the same tree with its submodules.
+https://github.com/blueberrypieos/xnu/releases.
+
+Release tags are blueberry-pie-os/VERSION. VERSION is the package
+version. Each release holds the source package as a .dsc and a tarball.
+The repository holds the same tree with its submodules.

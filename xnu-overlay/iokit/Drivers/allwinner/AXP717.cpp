@@ -34,6 +34,7 @@ enum {
 	BOOST_5126MV = 9U << 4, CLDO4_ENABLE = 1U << 3, CLDO4_3300MV = 28,
 	ADC_BATTERY_VOLTAGE = 1U << 0, ADC_CHARGE_CURRENT = 1U << 5, ADC_DATA_MASK = 0x3fff,
 	TYPEC_CC_MODE = 0xe3, BOOST_HOLD_MS = 1500,
+	HALT_LIMIT_MS = 100, BOOST_UPDATE_RESERVE_MS = 25,
 	CHARGE_CURRENT = 0x62, CHARGE_CURRENT_MASK = 0x3f, CHARGE_1472MA = 23,
 	CHARGE_VOLTAGE = 0x64, CHARGE_VOLTAGE_MASK = 0x07, CHARGE_4100MV = 1,
 	CC_PORT_MASK = 3U, CC_PORT_SINK = 1U, CHARGE_ADC_OFFSET = 440,
@@ -48,6 +49,7 @@ enum {
 
 static IOLock *sBatteryLock;
 static int sBattery[BAT_VALUES];
+static void *sOwner;
 
 static int
 sysctl_axp717 SYSCTL_HANDLER_ARGS
@@ -211,12 +213,14 @@ class AXP717 : public IOService
 {
 	OSDeclareDefaultStructors(AXP717);
 	H700TWI *fBus;
-	IOLock *fLock;
+	IOLock *fLock, *fGate;
 	AXP717Battery *fBattery;
 	struct evdev_dev *fKey;
 	IONotifier *fHalt;
 	bool fStopping, fPowerOffSet, fOIDs, fKeyTouched, fKeyDown, fKeyError, fBoostError, fFollowError;
-	bool fBatteryPublished, fShutdownHeld, fCleanupHeld;
+	bool fBatteryPublished, fHalting, fHalted, fHaltBusy, fOwner, fKeyEnableRead, fKeyReady;
+	unsigned fHaltTries;
+	enum { kNew, kStarting, kPublishing, kRunning, kStopping, kStopped } fState;
 	unsigned fThreads;
 	uint8_t fAddress, fKeyEnable, fKeyPending;
 	int fBoost;
@@ -228,23 +232,36 @@ class AXP717 : public IOService
 	IOReturn update(uint8_t reg, uint8_t mask, uint8_t value, bool *changed = nullptr);
 	void setBoostState(int state);
 	bool setChargeLimits();
-	bool boostOff(const char *why);
+	bool boostOff(const char *why, uint64_t deadline = 0);
 	void boostFailure(const char *why);
 	void boostPoll(void);
-	bool keyStart(void);
+	const char *keyStart(void);
+	const char *keyEnable(void);
+	void keyStop(bool starting);
 	void keyPoll(void);
 	void keyReport(bool down);
 	bool enableADC(void);
-	void batteryPoll(void);
+	void batteryPoll(bool unknown = false);
 	void readWiFi(IOService *provider);
 	bool startThread(void (*fn)(void *, wait_result_t), const char *name);
 	bool pauseUntil(uint64_t deadline);
 	void threadDone(void);
-	bool endThreads(const char *why);
-	bool cleanup(bool freeing = false);
+	void endThreads(const char *why);
+	bool startSteps(IOService *provider, const char **ready);
+	void finishStop(bool freeing = false);
+	void teardown(bool freeing);
 	void shutdown(const char *why, bool hold = true);
-	bool isStopping(void) { return __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) || IOPMRootDomainGetWillShutdown(); }
+	bool halting(void) { return __atomic_load_n(&fHalting, __ATOMIC_ACQUIRE) || IOPMRootDomainGetWillShutdown(); }
+	bool isStopping(void) { return __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) || halting(); }
 	bool lockFor(uint32_t ms);
+	bool lockUntil(uint64_t end)
+	{
+		while (!IOLockTryLock(fLock)) {
+			if (mach_absolute_time() >= end) { return false; }
+			IOSleep(1);
+		}
+		return true;
+	}
 	static void boostThread(void *arg, wait_result_t result);
 	static void keyThread(void *arg, wait_result_t result);
 	static void batteryThread(void *arg, wait_result_t result);
@@ -253,6 +270,7 @@ class AXP717 : public IOService
 	static bool powerOff(void *arg);
 
 public:
+	virtual bool init(OSDictionary *dictionary = NULL) APPLE_KEXT_OVERRIDE;
 	virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
 	virtual void stop(IOService *provider) APPLE_KEXT_OVERRIDE;
 	virtual void free(void) APPLE_KEXT_OVERRIDE;
@@ -290,13 +308,25 @@ AXP717::setBoostState(int state)
 }
 
 bool
-AXP717::boostOff(const char *why)
+AXP717::boostOff(const char *why, uint64_t deadline)
 {
+	if (!__atomic_load_n(&fOwner, __ATOMIC_ACQUIRE)) { return false; }
 	bool ending = isStopping();
-	bool pin = (ending ? H700TryPinOutput(8, 16, false) : H700PinOutput(8, 16, false)) == kIOReturnSuccess;
+	auto retry = [&](unsigned ms) {
+		if (mach_absolute_time() >= deadline) { return false; }
+		IOSleep(ms);
+		return mach_absolute_time() < deadline;
+	};
+	IOReturn result = ending ? H700TryPinOutput(8, 16, false) : H700PinOutput(8, 16, false);
+	for (unsigned n = 1; deadline && result == kIOReturnBusy && n < 3; n++) {
+		if (!retry(1)) { break; }
+		result = H700TryPinOutput(8, 16, false);
+	}
+	bool pin = result == kIOReturnSuccess;
 	uint8_t value = 0xff;
 	bool off = false;
 	for (unsigned n = 0; !off && n < 3; n++) {
+		if (deadline && n != 0 && !retry(10)) { break; }
 		off = update(MODULE_ENABLE, BOOST_ENABLE, 0) == kIOReturnSuccess &&
 		    read(MODULE_ENABLE, &value) == kIOReturnSuccess && (value & BOOST_ENABLE) == 0;
 	}
@@ -305,7 +335,7 @@ AXP717::boostOff(const char *why)
 	int next = off && pin ? 0 : -1;
 	if (ending) {
 		fBoost = next;
-		if (IOLockTryLock(sBatteryLock)) { sBattery[BAT_BOOST] = next; IOLockUnlock(sBatteryLock); }
+		if (sBatteryLock != NULL && IOLockTryLock(sBatteryLock)) { sBattery[BAT_BOOST] = next; IOLockUnlock(sBatteryLock); }
 	} else { setBoostState(next); }
 	if ((!off || !pin) && !fBoostError) { IOLog("AXP717: boost off not confirmed: %s\n", why); }
 	fBoostError = !off || !pin;
@@ -365,23 +395,70 @@ AXP717::boostPoll(void)
 	setBoostState(1);
 }
 
-bool
+const char *
 AXP717::keyStart(void)
 {
-	if (read(KEY_ENABLE, &fKeyEnable) != kIOReturnSuccess) { return false; }
-	fKey = evdev_alloc();
-	if (fKey == NULL) { return false; }
-	evdev_set_name(fKey, "AXP717 Power Key");
-	evdev_set_phys(fKey, "axp717");
-	evdev_set_id(fKey, BUS_I2C, 0, 0, 0);
-	evdev_support_event(fKey, EV_SYN);
-	evdev_support_event(fKey, EV_KEY);
-	evdev_support_key(fKey, KEY_POWER);
-	if (evdev_register(fKey) != 0) { evdev_free(fKey); fKey = NULL; return false; }
+	if (fKey == NULL) {
+		struct evdev_dev *key = evdev_alloc();
+		if (key == NULL) { return "no memory"; }
+		evdev_set_name(key, "AXP717 Power Key");
+		evdev_set_phys(key, "axp717");
+		evdev_set_id(key, BUS_I2C, 0, 0, 0);
+		evdev_support_event(key, EV_SYN);
+		evdev_support_event(key, EV_KEY);
+		evdev_support_key(key, KEY_POWER);
+		if (evdev_register(key) != 0) { evdev_free(key); return "evdev"; }
+		IOLockLock(fLock);
+		bool stopping = isStopping();
+		if (!stopping) { fKey = key; }
+		IOLockUnlock(fLock);
+		if (stopping) { evdev_free(key); return "stopping"; }
+	}
+	IOLockLock(fLock);
+	const char *failed = isStopping() ? "stopping" : keyEnable();
+	IOLockUnlock(fLock);
+	return failed;
+}
+
+const char *
+AXP717::keyEnable(void)
+{
+	if (!fKeyEnableRead) {
+		if (read(KEY_ENABLE, &fKeyEnable) != kIOReturnSuccess) { return "mask unread"; }
+		fKeyEnableRead = true;
+	}
 	fKeyTouched = true;
-	if (write(KEY_STATUS, KEY_MASK) != kIOReturnSuccess ||
-	    update(KEY_ENABLE, KEY_MASK, KEY_MASK) != kIOReturnSuccess) { return false; }
-	return true;
+	if (write(KEY_STATUS, KEY_MASK) != kIOReturnSuccess) { return "status clear"; }
+	if (update(KEY_ENABLE, KEY_MASK, KEY_MASK) != kIOReturnSuccess) { return "mask write"; }
+	fKeyReady = true;
+	return NULL;
+}
+
+void
+AXP717::keyStop(bool starting)
+{
+	if (fLock == NULL) { return; }
+	auto ended = [&] { return starting ? isStopping() : halting(); };
+	bool restored = false;
+	for (unsigned n = 0; !restored && !ended() && n < 3; n++) {
+		if (n != 0) {
+			IOSleep(10);
+			if (ended()) { break; }
+		}
+		IOLockLock(fLock);
+		if (!ended()) {
+			restored = !fKeyTouched || update(KEY_ENABLE, KEY_MASK, fKeyEnable) == kIOReturnSuccess;
+			if (restored) { fKeyTouched = false; }
+		}
+		IOLockUnlock(fLock);
+	}
+	IOLockLock(fLock);
+	struct evdev_dev *key = fKey;
+	fKey = NULL;
+	fKeyReady = false;
+	IOLockUnlock(fLock);
+	if (!restored && !ended()) { IOLog("AXP717: key mask restore failed\n"); }
+	if (key != NULL) { evdev_free(key); }
 }
 
 void
@@ -462,7 +539,7 @@ AXP717::enableADC(void)
 }
 
 void
-AXP717::batteryPoll(void)
+AXP717::batteryPoll(bool unknown)
 {
 	IOLockLock(fLock);
 	if (isStopping()) { IOLockUnlock(fLock); return; }
@@ -472,7 +549,7 @@ AXP717::batteryPoll(void)
 	values[BAT_CURRENT_VALID] = 0;
 	values[BAT_CAL_OFFSET] = CHARGE_ADC_OFFSET;
 	uint8_t status[2], percent, adc, voltage[2], current[2];
-	if (fBus->readRegisters(fAddress, POWER_STATUS, status, 2) == kIOReturnSuccess) {
+	if (!unknown && fBus->readRegisters(fAddress, POWER_STATUS, status, 2) == kIOReturnSuccess) {
 		int direction = (status[1] >> 5) & 3;
 		int charger = status[1] & 7;
 		values[BAT_AXP_STATE] = direction;
@@ -487,6 +564,8 @@ AXP717::batteryPoll(void)
 			values[BAT_PERCENT] = percent & 0x7f;
 		}
 		if (values[BAT_INSTALLED] && read(ADC_ENABLE, &adc) == kIOReturnSuccess) {
+			values[BAT_GAUGE] = (adc & (ADC_BATTERY_VOLTAGE | ADC_CHARGE_CURRENT)) ==
+			    (ADC_BATTERY_VOLTAGE | ADC_CHARGE_CURRENT);
 			if ((adc & ADC_BATTERY_VOLTAGE) != 0 &&
 			    fBus->readRegisters(fAddress, BATTERY_VOLTAGE, voltage, 2) == kIOReturnSuccess) {
 				values[BAT_RAW_VOLTAGE] = OSReadBigInt16(voltage, 0) & ADC_DATA_MASK;
@@ -513,20 +592,25 @@ AXP717::batteryPoll(void)
 bool
 AXP717::startThread(void (*fn)(void *, wait_result_t), const char *name)
 {
-	thread_t thread;
-	IOLockLock(fLock);
-	fThreads++;
-	retain();
-	IOLockUnlock(fLock);
-	if (kernel_thread_start(fn, this, &thread) == KERN_SUCCESS) {
-		thread_set_thread_name(thread, name);
-		thread_deallocate(thread);
-		return true;
+	for (unsigned n = 0; n < 3; n++) {
+		if (n != 0) { IOSleep(10); }
+		IOLockLock(fLock);
+		bool stopping = isStopping();
+		if (!stopping) {
+			fThreads++;
+			retain();
+		}
+		IOLockUnlock(fLock);
+		if (stopping) { return false; }
+		thread_t thread;
+		if (kernel_thread_start(fn, this, &thread) == KERN_SUCCESS) {
+			thread_set_thread_name(thread, name);
+			thread_deallocate(thread);
+			return true;
+		}
+		threadDone();
 	}
-	IOLockLock(fLock);
-	fThreads--;
-	IOLockUnlock(fLock);
-	release();
+	IOLog("AXP717: no %s thread\n", name);
 	return false;
 }
 
@@ -572,10 +656,13 @@ AXP717::keyThread(void *arg, wait_result_t)
 	AXP717 *me = (AXP717 *)arg;
 	uint64_t next = 0;
 	while (me->pauseUntil(next)) {
-		clock_interval_to_deadline(20, kMillisecondScale, &next);
-		IOLockLock(me->fLock);
-		if (!me->isStopping()) { me->keyPoll(); }
-		IOLockUnlock(me->fLock);
+		bool ready = me->fKeyReady;
+		if (ready) {
+			IOLockLock(me->fLock);
+			if (!me->isStopping()) { me->keyPoll(); }
+			IOLockUnlock(me->fLock);
+		} else if ((ready = me->keyStart() == NULL)) { IOLog("AXP717: power key ready\n"); }
+		clock_interval_to_deadline(ready ? 20 : 1000, kMillisecondScale, &next);
 	}
 	me->threadDone();
 }
@@ -598,43 +685,57 @@ AXP717::lockFor(uint32_t ms)
 {
 	uint64_t end;
 	clock_interval_to_deadline(ms, kMillisecondScale, &end);
-	while (!IOLockTryLock(fLock)) {
-		if (mach_absolute_time() >= end) { return false; }
-		IOSleep(1);
-	}
-	return true;
+	return lockUntil(end);
 }
 
-bool
+void
 AXP717::endThreads(const char *why)
 {
-	if (fLock == NULL || fBus == NULL) { return true; }
+	if (fLock == NULL || fBus == NULL) { return; }
 	__atomic_store_n(&fStopping, true, __ATOMIC_RELEASE);
-	if (!lockFor(250)) {
-		IOReturn pin = H700TryPinOutput(8, 16, false);
-		IOLog("AXP717: stop mutex timeout, PI16 off: 0x%x\n", pin);
-		return false;
-	}
+	IOLockLock(fLock);
 	IOLockWakeup(fLock, &fStopping, false);
 	boostOff(why);
-	uint64_t end;
-	clock_interval_to_deadline(750, kMillisecondScale, &end);
-	while (fThreads != 0 && mach_absolute_time() < end) {
-		IOLockSleepDeadline(fLock, &fThreads, end, THREAD_UNINT);
-	}
-	unsigned pending = fThreads;
-	if (!IOPMRootDomainGetWillShutdown() && pending == 0) { keyReport(false); }
+	while (fThreads != 0) { IOLockSleep(fLock, &fThreads, THREAD_UNINT); }
+	keyReport(false);
 	IOLockUnlock(fLock);
-	if (pending != 0) { IOLog("AXP717: worker drain timed out, %u pending\n", pending); }
-	return pending == 0;
 }
 
 void
 AXP717::shutdown(const char *why, bool hold)
 {
-	if (__atomic_exchange_n(&fShutdownHeld, true, __ATOMIC_ACQ_REL)) { return; }
-	if (hold) { retain(); }
-	(void)endThreads(why);
+	if (fGate == NULL) { return; }
+	uint64_t end, deadline;
+	clock_interval_to_deadline(HALT_LIMIT_MS - BOOST_UPDATE_RESERVE_MS, kMillisecondScale, &deadline);
+	clock_interval_to_deadline(HALT_LIMIT_MS, kMillisecondScale, &end);
+	IOLockLock(fGate);
+	if (!fHalting) {
+		if (hold) { retain(); }
+		__atomic_store_n(&fHalting, true, __ATOMIC_RELEASE);
+	}
+	while (fHaltBusy && mach_absolute_time() < end) {
+		IOLockSleepDeadline(fGate, &fHalted, end, THREAD_UNINT);
+	}
+	bool attempt = !fHaltBusy && !fHalted && fHaltTries < 4 && mach_absolute_time() < deadline;
+	if (attempt) {
+		fHaltBusy = true;
+		fHaltTries++;
+	}
+	IOLockUnlock(fGate);
+	if (!attempt) { return; }
+	bool off = !__atomic_load_n(&fOwner, __ATOMIC_ACQUIRE);
+	if (!off && fLock != NULL && fBus != NULL) {
+		if (lockUntil(deadline)) {
+			IOLockWakeup(fLock, &fStopping, false);
+			off = boostOff(why, deadline);
+			IOLockUnlock(fLock);
+		} else { IOLog("AXP717: %s lock timeout\n", why); }
+	}
+	IOLockLock(fGate);
+	fHalted = off;
+	fHaltBusy = false;
+	IOLockWakeup(fGate, &fHalted, false);
+	IOLockUnlock(fGate);
 }
 
 IOReturn
@@ -656,9 +757,11 @@ bool
 AXP717::setChargeLimits()
 {
 	for (unsigned n = 0; n < 3; n++) {
+		if (n != 0) { IOSleep(10); }
+		if (isStopping()) { return false; }
 		IOReturn ret = update(CHARGE_VOLTAGE, CHARGE_VOLTAGE_MASK, CHARGE_4100MV);
 		if (ret == kIOReturnSuccess) { ret = update(CHARGE_CURRENT, CHARGE_CURRENT_MASK, CHARGE_1472MA); }
-		uint8_t voltage, current;
+		uint8_t voltage = 0, current = 0;
 		IOReturn voltageRead = read(CHARGE_VOLTAGE, &voltage);
 		IOReturn currentRead = read(CHARGE_CURRENT, &current);
 		if (ret == kIOReturnSuccess && voltageRead == kIOReturnSuccess && currentRead == kIOReturnSuccess &&
@@ -669,65 +772,147 @@ AXP717::setChargeLimits()
 }
 
 bool
-AXP717::start(IOService *provider)
+AXP717::init(OSDictionary *dictionary)
 {
-	if (!IOService::start(provider)) { return false; }
-	fBoost = -1;
-	fLock = IOLockAlloc();
-	if (sBatteryLock == NULL) { sBatteryLock = IOLockAlloc(); }
-	fBus = OSDynamicCast(H700TWI, provider->getProvider());
-	OSData *reg = OSDynamicCast(OSData, provider->getProperty("pieboot,bus-reg"));
-	uint64_t address = reg != NULL && reg->getLength() >= 16 ? OSReadLittleInt64(reg->getBytesNoCopy(), 0) : ~0ULL;
-	if (fBus == NULL || address != 0x34 || fLock == NULL || sBatteryLock == NULL) { fBus = NULL; return false; }
-	fBus->retain();
-	fAddress = (uint8_t)address;
-	for (unsigned i = 0; i < BAT_VALUES; i++) { sBattery[i] = -1; }
-	if (!boostOff("takeover")) { return false; }
-	uint8_t state;
-	if (read(POWER_STATUS, &state) != kIOReturnSuccess) { return false; }
-	if (!setChargeLimits()) { IOLog("AXP717: charge limits not confirmed\n"); }
-	if (update(TYPEC_CC_MODE, CC_PORT_MASK, CC_PORT_SINK) != kIOReturnSuccess) { IOLog("AXP717: CC sink failed\n"); }
-	readWiFi(provider);
-	if (!enableADC()) { IOLog("AXP717: ADC enable failed\n"); cleanup(); return false; }
-	fBattery = OSTypeAlloc(AXP717Battery);
-	if (fBattery == NULL || !fBattery->init() || !fBattery->attach(this)) { cleanup(); return false; }
-	batteryPoll();
-	fBattery->registerService();
-	fBatteryPublished = true;
-	for (unsigned i = 0; i < sizeof(sOIDs) / sizeof(sOIDs[0]); i++) { sysctl_register_oid(sOIDs[i]); }
-	fOIDs = true;
-	fHalt = registerPrioritySleepWakeInterest(&AXP717::haltRestart, this);
-	fPowerOffSet = rpi_set_power_off(&AXP717::powerOff, this);
-	if (fHalt == NULL || !fPowerOffSet || !keyStart() || !startThread(boostThread, "AXP717 boost") ||
-	    !startThread(keyThread, "AXP717 key") || !startThread(batteryThread, "AXP717 battery")) {
-		IOLog("AXP717: start failed, host VBUS disabled\n");
-		cleanup();
-		return false;
-	}
-	IOLog("AXP717: battery and power key ready\n");
-	registerService();
-	return true;
+	if (!IOService::init(dictionary)) { return false; }
+	fGate = IOLockAlloc();
+	return fGate != NULL;
 }
 
 bool
-AXP717::cleanup(bool freeing)
+AXP717::start(IOService *provider)
 {
-	if (IOPMRootDomainGetWillShutdown() || __atomic_load_n(&fShutdownHeld, __ATOMIC_ACQUIRE)) {
-		shutdown("stop", !freeing); return false;
-	}
-	if (!endThreads("stop")) {
-		if (!freeing && !fCleanupHeld) { fCleanupHeld = true; retain(); }
-		IOLog("AXP717: cleanup deferred, resources retained\n");
+	if (fGate == NULL) { return false; }
+	IOLockLock(fGate);
+	bool fresh = fState == kNew;
+	if (fresh) { fState = kStarting; }
+	IOLockUnlock(fGate);
+	if (!fresh) { return false; }
+	const char *ready = NULL;
+	bool ok = IOService::start(provider) && startSteps(provider, &ready);
+	IOLockLock(fGate);
+	bool late = ok && isStopping();
+	fState = ok && !late ? kPublishing : kStopping;
+	IOLockUnlock(fGate);
+	if (late) { IOLog("AXP717: start stopped: commit\n"); }
+	if (!ok || late) {
+		finishStop();
 		return false;
 	}
-	if (IOPMRootDomainGetWillShutdown()) { shutdown("stop", !freeing); return false; }
+	registerService(kIOServiceSynchronous);
+	IOLog("AXP717: %s\n", ready);
+	IOLockLock(fGate);
+	fState = kRunning;
+	ok = !__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE);
+	IOLockWakeup(fGate, &fState, false);
+	IOLockUnlock(fGate);
+	return ok;
+}
+
+bool
+AXP717::startSteps(IOService *provider, const char **ready)
+{
+	fBoost = -1;
+	fLock = IOLockAlloc();
+	fBus = OSDynamicCast(H700TWI, provider->getProvider());
+	OSData *reg = OSDynamicCast(OSData, provider->getProperty("pieboot,bus-reg"));
+	uint64_t address = reg != NULL && reg->getLength() >= 16 ? OSReadLittleInt64(reg->getBytesNoCopy(), 0) : ~0ULL;
+	if (fBus == NULL || address != 0x34 || fLock == NULL) { fBus = NULL; return false; }
+	fBus->retain();
+	fAddress = (uint8_t)address;
+	if (__atomic_load_n(&sBatteryLock, __ATOMIC_ACQUIRE) == NULL) {
+		IOLock *lock = IOLockAlloc(), *unset = NULL;
+		if (lock != NULL &&
+		    !__atomic_compare_exchange_n(&sBatteryLock, &unset, lock, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+			IOLockFree(lock);
+		}
+	}
+	if (__atomic_load_n(&sBatteryLock, __ATOMIC_ACQUIRE) == NULL) {
+		IOLog("AXP717: start failed: no memory\n");
+		return false;
+	}
+	void *none = NULL;
+	if (!__atomic_compare_exchange_n(&sOwner, &none, this, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+		IOLog("AXP717: start refused, PMIC busy\n");
+		return false;
+	}
+	__atomic_store_n(&fOwner, true, __ATOMIC_RELEASE);
+	auto failed = [&](const char *why) {
+		IOLog("AXP717: start %s: %s\n", isStopping() ? "stopped" : "failed", why);
+		return false;
+	};
+	IOLockLock(sBatteryLock);
+	for (unsigned i = 0; i < BAT_VALUES; i++) { sBattery[i] = -1; }
+	IOLockUnlock(sBatteryLock);
+	auto retry = [&](auto step) {
+		for (unsigned n = 0; n < 3; n++) {
+			if (n != 0) { IOSleep(10); }
+			if (isStopping()) { return false; }
+			if (step()) { return true; }
+		}
+		return false;
+	};
+	uint8_t state;
+	if (!retry([&] { return boostOff("takeover"); })) { return failed("boost off"); }
+	if (!retry([&] { return read(POWER_STATUS, &state) == kIOReturnSuccess; })) { return failed("status unread"); }
+	if (!setChargeLimits() && !isStopping()) { IOLog("AXP717: charge limits not confirmed\n"); }
+	if (!retry([&] { return update(TYPEC_CC_MODE, CC_PORT_MASK, CC_PORT_SINK) == kIOReturnSuccess; }) &&
+	    !isStopping()) {
+		IOLog("AXP717: CC sink failed\n");
+	}
+	readWiFi(provider);
+	if (!retry([&] { return enableADC(); }) && !isStopping()) { IOLog("AXP717: ADC enable failed\n"); }
+	if (isStopping()) { return failed("setup"); }
+	fBattery = OSTypeAlloc(AXP717Battery);
+	if (fBattery == NULL || !fBattery->init() || !fBattery->attach(this)) { return failed("battery"); }
+	batteryPoll();
+	if (isStopping()) { return failed("battery"); }
+	fBattery->registerService();
+	fBatteryPublished = true;
+	if (isStopping()) { return failed("battery"); }
+	for (unsigned i = 0; i < sizeof(sOIDs) / sizeof(sOIDs[0]); i++) { sysctl_register_oid(sOIDs[i]); }
+	fOIDs = true;
+	retry([&] { return (fHalt = registerPrioritySleepWakeInterest(&AXP717::haltRestart, this)) != NULL; });
+	if (isStopping()) { return failed("notice"); }
+	if (fHalt == NULL) { IOLog("AXP717: no halt notice, host VBUS off\n"); }
+	fPowerOffSet = rpi_set_power_off(&AXP717::powerOff, this);
+	if (!fPowerOffSet) { IOLog("AXP717: no power-off hook\n"); }
+	const char *key = NULL;
+	retry([&] { return (key = keyStart()) == NULL; });
+	if (isStopping()) { return failed("key"); }
+	if (key != NULL) { IOLog("AXP717: power key failed: %s\n", key); }
+	bool boost = fHalt != NULL && startThread(boostThread, "AXP717 boost");
+	bool keyThreadRuns = !isStopping() && startThread(keyThread, "AXP717 key");
+	bool battery = !isStopping() && startThread(batteryThread, "AXP717 battery");
+	if (isStopping()) { return failed("threads"); }
+	if (!keyThreadRuns) { keyStop(true); }
+	if (!battery) { batteryPoll(true); }
+	if (isStopping()) { return failed("publish"); }
+	if (key == NULL && boost && keyThreadRuns && battery && fPowerOffSet) { *ready = "battery and power key ready"; }
+	else { *ready = key != NULL && keyThreadRuns ? "ready, key pending" : "ready, degraded"; }
+	return true;
+}
+
+void
+AXP717::finishStop(bool freeing)
+{
+	teardown(freeing);
+	IOLockLock(fGate);
+	fState = kStopped;
+	IOLockWakeup(fGate, &fState, false);
+	IOLockUnlock(fGate);
+}
+
+void
+AXP717::teardown(bool freeing)
+{
+	if (!__atomic_load_n(&fOwner, __ATOMIC_ACQUIRE)) { return; }
+	if (halting()) { shutdown("stop", !freeing); return; }
+	endThreads("stop");
+	if (halting()) { shutdown("stop", !freeing); return; }
 	if (fHalt != NULL) { fHalt->remove(); fHalt = NULL; }
 	if (fPowerOffSet) { rpi_set_power_off(NULL, NULL); fPowerOffSet = false; }
-	if (fKeyTouched) {
-		if (update(KEY_ENABLE, KEY_MASK, fKeyEnable) != kIOReturnSuccess) { IOLog("AXP717: key mask restore failed\n"); }
-		fKeyTouched = false;
-	}
-	if (fKey != NULL) { evdev_free(fKey); fKey = NULL; }
+	keyStop(false);
 	if (fOIDs) {
 		for (unsigned i = sizeof(sOIDs) / sizeof(sOIDs[0]); i > 0; i--) { sysctl_unregister_oid(sOIDs[i - 1]); }
 		fOIDs = false;
@@ -737,18 +922,46 @@ AXP717::cleanup(bool freeing)
 		else { fBattery->detach(this); }
 	}
 	fBatteryPublished = false;
-	return true;
+	__atomic_store_n(&fOwner, false, __ATOMIC_RELEASE);
+	__atomic_store_n(&sOwner, NULL, __ATOMIC_RELEASE);
 }
 
-void AXP717::stop(IOService *provider) { cleanup(); IOService::stop(provider); }
+void
+AXP717::stop(IOService *provider)
+{
+	if (fGate != NULL) {
+		__atomic_store_n(&fStopping, true, __ATOMIC_RELEASE);
+		IOLockLock(fGate);
+		while (fState == kStarting || fState == kPublishing || fState == kStopping) {
+			IOLockSleep(fGate, &fState, THREAD_UNINT);
+		}
+		if (fState == kNew) { fState = kStopped; }
+		bool mine = fState == kRunning;
+		bool retry = fState == kStopped && fHalting && __atomic_load_n(&fOwner, __ATOMIC_ACQUIRE);
+		if (mine) { fState = kStopping; }
+		IOLockUnlock(fGate);
+		if (mine) { finishStop(); }
+		else if (retry) { shutdown("stop"); }
+	}
+	IOService::stop(provider);
+}
 
 void
 AXP717::free(void)
 {
-	if (!cleanup(true)) { return; }
+	bool mine = false;
+	if (fGate != NULL) {
+		IOLockLock(fGate);
+		mine = fState == kRunning;
+		if (mine) { fState = kStopping; }
+		IOLockUnlock(fGate);
+	}
+	if (mine) { finishStop(true); }
+	if (__atomic_load_n(&fOwner, __ATOMIC_ACQUIRE)) { return; }
 	OSSafeReleaseNULL(fBattery);
 	OSSafeReleaseNULL(fBus);
 	if (fLock != NULL) { IOLockFree(fLock); }
+	if (fGate != NULL) { IOLockFree(fGate); }
 	IOService::free();
 }
 
