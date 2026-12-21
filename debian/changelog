@@ -1,3 +1,20 @@
+xnu (12377.121.6+pie22) blueberry-pie-os; urgency=medium
+
+  * pie_root=POOL/root/LEAF selects the root filesystem for one boot. The
+    pool's bootfs stays as it was. An invalid or missing root panics. It
+    never falls back to bootfs.
+  * With pie_trial=1 the kernel requires pie_root and a deadline of 60 to
+    86400 s in pie_watchdog_boot. It keeps that deadline after user space
+    checks in, and resets the board when it passes.
+  * A trial also requires pie_watchdog=1 or none. ZFS mounts a trial root
+    only once the kernel or the watchdog driver has armed the hardware
+    watchdog. A trial without an armed watchdog within 60 s is denied, and
+    the pool's bootfs boots. The watchdog driver keeps it armed for the
+    whole trial.
+  * The kernel package ships pie-root-trial.version for pie-boot try.
+
+ -- Maxwell <maxwell@blueberrypieos.com>  Mon, 21 Dec 2026 00:00:00 +0000
+
 xnu (12377.121.6+pie21) blueberry-pie-os; urgency=medium
 
   * At boot the RG40XX H's AXP717 driver makes up to 3 tries per step,

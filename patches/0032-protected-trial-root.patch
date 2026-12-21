@@ -1,0 +1,254 @@
+Description: Select a protected per-boot ZFS root
+ One validated pie_root selects the pool for discovery and the filesystem
+ for publication and mount. An invalid or absent explicit pie_root panics.
+ The persistent bootfs and next-root properties stay as they were. A
+ protected trial requires an explicit filesystem override, pie_watchdog=1
+ or none, and an armed watchdog. A trial without one within
+ 60 s is denied, and the pool's bootfs boots.
+Author: The Blueberry Pie OS Authors
+Forwarded: not-needed
+Last-Update: 2026-12-21
+
+diff --git a/src/openzfs/include/os/macos/zfs/sys/zfs_boot.h b/src/openzfs/include/os/macos/zfs/sys/zfs_boot.h
+--- a/src/openzfs/include/os/macos/zfs/sys/zfs_boot.h
++++ b/src/openzfs/include/os/macos/zfs/sys/zfs_boot.h
+@@ -18,6 +18,7 @@
+  *
+  * CDDL HEADER END
+  */
++/* Modified 2026-11-28 by The Blueberry Pie OS Authors: share the per-boot root resolver (CDDL-1.0 section 3.3). */
+ /*
+  * Copyright (c) 2016, Evan Susarret.  All rights reserved.
+  */
+@@ -32,6 +33,9 @@
+ /* Link data vdevs to virtual devices */
+ int zfs_boot_update_bootinfo(spa_t *spa);
+ 
++/* Resolve pie_root or the existing pool bootfs. An invalid or absent explicit pie_root is an error. */
++int zfs_boot_get_root(char *name, size_t capacity, int *explicit_root);
++
+ int zfs_attach_devicedisk(zfsvfs_t *zfsvfs);
+ int zfs_detach_devicedisk(zfsvfs_t *zfsvfs);
+ int zfs_devdisk_get_path(void *, char *, int);
+diff --git a/src/openzfs/module/os/macos/zfs/zfs_boot.cpp b/src/openzfs/module/os/macos/zfs/zfs_boot.cpp
+--- a/src/openzfs/module/os/macos/zfs/zfs_boot.cpp
++++ b/src/openzfs/module/os/macos/zfs/zfs_boot.cpp
+@@ -18,6 +18,8 @@
+  *
+  * CDDL HEADER END
+  */
++/* Modified 2026-12-20 by The Blueberry Pie OS Authors: a protected trial root needs pie_watchdog=1 or none, and an armed watchdog, else bootfs boots (CDDL-1.0 section 3.3). */
++/* Modified 2026-11-28 by The Blueberry Pie OS Authors: select one validated per-boot root and keep bootfs (CDDL-1.0 section 3.3). */
+ /* Modified 2026-11-14 by The Blueberry Pie OS Authors: only zfs_boot= names the pool to import for the root, not rd= or rootdev=, and a pool without bootfs says so (CDDL-1.0 section 3.3). */
+ /* Modified 2026-11-17 by The Blueberry Pie OS Authors: only leaf media are probed, a whole disk is probed only once its partitions are known, and the list of pool configs is freed after each pass (CDDL-1.0 section 3.3). */
+ /*
+@@ -81,6 +83,8 @@
+  */
+ 
+ #include <sys/types.h>
++#include <pie/trial_boot.h>
++#include <pie/watchdog.h>
+ #include <IOKit/IOLib.h>
+ #include <IOKit/IOBSD.h>
+ #include <IOKit/IOKitKeys.h>
+@@ -100,6 +104,8 @@
+ #include <sys/vdev_disk_os.h>
+ #include <sys/spa_impl.h>
+ #include <sys/spa.h>
++#include <sys/dmu_objset.h>
++#include <zfs_namecheck.h>
+ 
+ #include <sys/zfs_context.h>
+ #include <sys/mount.h>
+@@ -1474,6 +1480,74 @@
+ #define	kBootUUIDKey		"boot-uuid"
+ #define	kBootUUIDMediaKey	"boot-uuid-media"
+ 
++static int
++zfs_boot_trial_root(char *root, char *pool)
++{
++	int trial = pie_boot_trial_mode(PE_boot_args());
++	if (trial < 0) panic("ZFS: invalid pie_trial argument");
++	int present = pie_boot_arg_value(PE_boot_args(), "pie_root", root,
++	    PIE_BOOT_ROOT_MAX + 1);
++	if (present == PIE_BOOT_ARG_ABSENT) {
++		if (trial != 0) panic("ZFS: protected trial requires pie_root");
++		return (0);
++	}
++	if (present != PIE_BOOT_ARG_PRESENT ||
++	    !pie_boot_root_name(root, pool, PIE_BOOT_POOL_MAX + 1) ||
++	    pool_namecheck(pool, NULL, NULL) != 0 || dataset_namecheck(root, NULL, NULL) != 0)
++		panic("ZFS: invalid pie_root argument");
++	char boot[ZFS_MAX_DATASET_NAME_LEN];
++	present = pie_boot_arg_value(PE_boot_args(), "zfs_boot", boot, sizeof (boot));
++	if (present == PIE_BOOT_ARG_INVALID) panic("ZFS: invalid zfs_boot with pie_root");
++	if (present == PIE_BOOT_ARG_PRESENT) {
++		char *slash = strchr(boot, '/');
++		size_t len = slash != NULL ? (size_t)(slash - boot) : strlen(boot);
++		if (len != strlen(pool) || strncmp(boot, pool, len) != 0)
++			panic("ZFS: pie_root and zfs_boot select different pools");
++	}
++	if (trial != 0) {
++		if (!pie_boot_trial_watchdog(PE_boot_args()))
++			panic("ZFS: protected trial requires pie_watchdog=1 or none");
++		int selected;
++		for (int wait = 0; (selected = pie_watchdog_trial_select(wait >= 120)) < 0; wait++)
++			IOSleep(500);
++		if (selected == 0) {
++			printf("ZFS: protected trial has no armed watchdog; booting bootfs\n");
++			return (2);
++		}
++	}
++	return (1);
++}
++
++int
++zfs_boot_get_root(char *name, size_t capacity, int *explicit_root)
++{
++	char root[PIE_BOOT_ROOT_MAX + 1], pool[PIE_BOOT_POOL_MAX + 1];
++	int requested = zfs_boot_trial_root(root, pool) == 1;
++	if (explicit_root != NULL) *explicit_root = requested;
++	if (name == NULL || capacity < ZFS_MAX_DATASET_NAME_LEN) return (EINVAL);
++	name[0] = '\0';
++	if (requested != 0) {
++		objset_t *os = NULL;
++		int error = dmu_objset_hold(root, FTAG, &os);
++		if (error != 0) panic("ZFS: explicit pie_root is unavailable, error %d", error);
++		if (dmu_objset_type(os) != DMU_OST_ZFS || dmu_objset_is_snapshot(os) ||
++		    strcmp(spa_name(dmu_objset_spa(os)), pool) != 0) error = EINVAL;
++		dmu_objset_rele(os, FTAG);
++		if (error != 0) panic("ZFS: explicit pie_root is not a filesystem in the selected pool");
++		strlcpy(name, root, capacity);
++		return (0);
++	}
++	int error = ENODEV;
++	spa_namespace_enter(FTAG);
++	spa_t *spa = spa_next(NULL);
++	if (spa != NULL) {
++		uint64_t bootfs = spa_bootfs(spa);
++		error = bootfs == 0 ? ENOENT : dsl_dsobj_to_dsname(spa_name(spa), bootfs, name);
++	}
++	spa_namespace_exit(FTAG);
++	return (error);
++}
++
+ DSTATIC int
+ zfs_boot_publish_bootfs(IOService *zfs_hl, pool_list_t *pools)
+ {
+@@ -1481,9 +1555,8 @@
+ 	IOMedia *media;
+ 	IOService *resourceService = NULL;
+ 	OSDictionary *properties = NULL;
+-	spa_t *spa = NULL;
+ 	char *zfs_bootfs = NULL;
+-	uint64_t bootfs = 0ULL;
++	int explicit_root = 0;
+ 	int error, len = ZFS_MAX_DATASET_NAME_LEN;
+ 
+ 	dprintf("%s\n", __func__);
+@@ -1507,33 +1580,13 @@
+ 	}
+ 	zfs_bootfs[0] = '\0';
+ 
+-	spa_namespace_enter(FTAG);
+-	spa = spa_next(NULL);
+-	if (spa) {
+-		bootfs = spa_bootfs(spa);
+-	}
+-	if (bootfs == 0) {
+-		spa_namespace_exit(FTAG);
++	error = zfs_boot_get_root(zfs_bootfs, len, &explicit_root);
++	if (error == ENOENT && !explicit_root) {
+ 		printf("%s: pool %s has no bootfs\n", __func__, pools->pool_name);
+ 		kmem_free(zfs_bootfs, len);
+ 		return (0);
+ 	}
+ 
+-#if 0
+-	/* Get pool proxy */
+-	if (!spa->spa_iokit_proxy ||
+-	    (pool_proxy = spa->spa_iokit_proxy->proxy) == NULL) {
+-		spa_namespace_exit(FTAG);
+-		dprintf("%s no spa_pool_proxy\n", __func__);
+-		kmem_free(zfs_bootfs, len);
+-		return (0);
+-	}
+-#endif
+-
+-	error = dsl_dsobj_to_dsname(spa_name(spa),
+-	    spa_bootfs(spa), zfs_bootfs);
+-	spa_namespace_exit(FTAG);
+-
+ 	if (error != 0) {
+ 		dprintf("%s bootfs to name failed\n", __func__);
+ 		kmem_free(zfs_bootfs, len);
+@@ -2024,6 +2077,15 @@
+ 		return (false);
+ 	}
+ 
++	char root[PIE_BOOT_ROOT_MAX + 1], pool[PIE_BOOT_POOL_MAX + 1];
++	if (zfs_boot_trial_root(root, pool) != 0) {
++		len = strlen(pool);
++		*pool_name = (char *)kmem_alloc(len + 1, KM_SLEEP);
++		strlcpy(*pool_name, pool, len + 1);
++		*pool_guid = 0;
++		return (true);
++	}
++
+ 	/* XXX Ugly hack to determine if this is early boot */
+ 	/*
+ 	 * Could just check if boot-uuid (or rd= or rootdev=)
+diff --git a/src/openzfs/module/os/macos/zfs/zfs_vfsops.c b/src/openzfs/module/os/macos/zfs/zfs_vfsops.c
+--- a/src/openzfs/module/os/macos/zfs/zfs_vfsops.c
++++ b/src/openzfs/module/os/macos/zfs/zfs_vfsops.c
+@@ -18,6 +18,7 @@
+  *
+  * CDDL HEADER END
+  */
++/* Modified 2026-11-28 by The Blueberry Pie OS Authors: mount the same per-boot filesystem that discovery selected (CDDL-1.0 section 3.3). */
+ /* Modified 2026-11-15 by The Blueberry Pie OS Authors: the root mount names its dataset as the mount's source (CDDL-1.0 section 3.3). */
+ /* Modified 2026-11-16 by The Blueberry Pie OS Authors: a remount holds the teardown lock, does not make a dataset writable while its readonly property is on, must name the dataset mounted, and keeps the mount's source (CDDL-1.0 section 3.3). */
+ /* Modified 2026-11-17 by The Blueberry Pie OS Authors: a remount holds the teardown lock as a reader, and the snapdir callback purges the name cache only when the value changes and the teardown lock is not held as a writer (CDDL-1.0 section 3.3). */
+@@ -42,6 +43,7 @@
+ #include <sys/sa_impl.h>
+ #include <sys/zfs_ctldir.h>
+ #include <sys/dmu_objset.h>
++#include <sys/zfs_boot.h>
+ #include <sys/zfs_quota.h>
+ 
+ #include "zfs_comutil.h"
+@@ -1272,7 +1274,6 @@
+ 	 * static int zfsrootdone = 0;
+ 	 */
+ 	zfsvfs_t *zfsvfs = NULL;
+-	spa_t *spa = 0;
+ 	char *zfs_bootfs = 0;
+ 	dev_t dev = 0;
+ 	int error = EINVAL;
+@@ -1295,24 +1296,11 @@
+ 		return (ENOMEM);
+ 	}
+ 
+-	spa_namespace_enter(FTAG);
+-	spa = spa_next(NULL);
+-	if (!spa) {
+-		spa_namespace_exit(FTAG);
+-		cmn_err(CE_NOTE, "%s: no pool available",
+-		    __func__);
+-		goto out;
+-	}
+-
+-	error = dsl_dsobj_to_dsname(spa_name(spa),
+-	    spa_bootfs(spa), zfs_bootfs);
++	error = zfs_boot_get_root(zfs_bootfs, MAXPATHLEN, NULL);
+ 	if (error != 0) {
+-		spa_namespace_exit(FTAG);
+-		cmn_err(CE_NOTE, "%s: bootfs to name error %d",
+-		    __func__, error);
++		cmn_err(CE_NOTE, "%s: root filesystem selection error %d", __func__, error);
+ 		goto out;
+ 	}
+-	spa_namespace_exit(FTAG);
+ 
+ 	/*
+ 	 * By setting the dev_t value in the mount vfsp,

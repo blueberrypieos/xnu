@@ -10,6 +10,7 @@
 
 #include "RPiPlatform.h"
 #include "../../pie/watchdog.h"
+#include "../../pie/trial_boot.h"
 
 extern "C" {
 #include <kern/clock.h>
@@ -38,6 +39,7 @@ enum {
 #define kBootMaxS       86400
 
 enum Owner { kOwnerUndecided, kOwnerNone, kOwnerKernel, kOwnerKext };
+enum TrialState { kTrialOpen, kTrialSelected, kTrialDenied };
 
 static IOService *sNub;
 static IOLock *sLock;
@@ -52,6 +54,9 @@ static uint32_t sBootS;
 static uint64_t sBootDeadline;
 static bool sDW;
 static bool sSun6i;
+static bool sTrial;
+static bool sKextArmed;
+static int sTrialState = kTrialOpen;
 
 static void
 wr(unsigned off, uint32_t v)
@@ -114,7 +119,31 @@ static void
 setOwner(Owner owner)
 {
 	sOwner = owner;
+	sKextArmed = false;
 	sNub->setProperty("WatchdogOwner", owner == kOwnerKernel ? "kernel" : owner == kOwnerKext ? "kext" : "none");
+}
+
+/* Under sLock, or before it is published. */
+static void
+dropTrial(const char *why)
+{
+	if (sTrial) {
+		IOLog("RPiWatchdog: protected trial denied, %s; the normal root boots\n", why);
+	}
+	sTrial = false;
+	sBootDeadline = 0;
+	sBootS = 0;
+}
+
+static bool
+denyTrial(const char *why)
+{
+	int open = kTrialOpen;
+	if (os_atomic_cmpxchgv(&sTrialState, open, kTrialDenied, &open, seq_cst) || open == kTrialDenied) {
+		dropTrial(why);
+		return true;
+	}
+	return false;
 }
 
 static bool
@@ -200,7 +229,8 @@ tick(thread_call_param_t, thread_call_param_t)
 		IOLockUnlock(sLock);
 		return;
 	}
-	if (sBootDeadline != 0 && sOwner != kOwnerKext && mach_absolute_time() >= sBootDeadline) {
+	if (sBootDeadline != 0 && (sTrial || sOwner != kOwnerKext) && mach_absolute_time() >= sBootDeadline) {
+		if (sTrial) panic("RPiWatchdog: protected trial expired after %u s", sBootS);
 		panic("RPiWatchdog: no check-in from user space within %u s of boot (pie_watchdog_boot)", sBootS);
 	}
 	if (sOwner == kOwnerUndecided) {
@@ -210,6 +240,9 @@ tick(thread_call_param_t, thread_call_param_t)
 			thread_call_enter_delayed(sCall, deadline);
 			IOLockUnlock(sLock);
 			return;
+		}
+		if (sTrial && !sMayArm && !denyTrial("no hardware watchdog")) {
+			panic("RPiWatchdog: protected trial has no hardware watchdog");
 		}
 		if (sMayArm) {
 			setCount();
@@ -227,7 +260,7 @@ tick(thread_call_param_t, thread_call_param_t)
 	} else if (sOwner == kOwnerKernel && !os_atomic_load(&sStopped, relaxed)) {
 		setCount();
 	}
-	if ((sOwner == kOwnerKernel || (sBootDeadline != 0 && sOwner == kOwnerNone)) &&
+	if ((sOwner == kOwnerKernel || (sBootDeadline != 0 && (sTrial || sOwner == kOwnerNone))) &&
 	    !os_atomic_load(&sStopped, relaxed)) {
 		uint64_t deadline;
 		clock_interval_to_deadline(kPetMs, kMillisecondScale, &deadline);
@@ -242,13 +275,20 @@ rpi_watchdog_early_start(IOService *nub)
 	if (!os_atomic_cmpxchg(&sNub, (IOService *)NULL, nub, acq_rel)) {
 		return;
 	}
+	int trialMode = pie_boot_trial_mode(PE_boot_args());
+	if (trialMode < 0) panic("RPiWatchdog: invalid pie_trial argument");
+	sTrial = trialMode == 1 && os_atomic_load(&sTrialState, seq_cst) != kTrialDenied;
+	if (sTrial && !pie_boot_trial_watchdog(PE_boot_args())) panic("RPiWatchdog: protected trial requires pie_watchdog=1 or none");
 	nub->retain();
 	sDW = IODTMatchNubWithKeys(nub, "'snps,dw-wdt'");
 	sSun6i = IODTMatchNubWithKeys(nub, "('allwinner,sun50i-h616-wdt', 'allwinner,sun6i-a31-wdt')");
-	sLock = IOLockAlloc();
+	IOLock *lock = IOLockAlloc();
 	sCall = thread_call_allocate_with_priority(tick, NULL, THREAD_CALL_PRIORITY_KERNEL_HIGH);
-	if (sLock == NULL || sCall == NULL) {
+	if (lock == NULL || sCall == NULL) {
 		IOLog("RPiWatchdog: no lock or thread call; the kernel does not arm it\n");
+		if (sTrial) {
+			denyTrial("no lock or thread call");
+		}
 		return;
 	}
 	char arg[128];
@@ -277,13 +317,27 @@ rpi_watchdog_early_start(IOService *nub)
 		}
 		sBootS = (uint32_t)bootS;
 	}
+	if (sTrial) {
+		char root[PIE_BOOT_ROOT_MAX + 1], pool[PIE_BOOT_POOL_MAX + 1];
+		if (pie_boot_arg_value(PE_boot_args(), "pie_root", root, sizeof(root)) != PIE_BOOT_ARG_PRESENT ||
+		    !pie_boot_root_name(root, pool, sizeof(pool))) panic("RPiWatchdog: protected trial requires a valid pie_root");
+		if (pie_boot_arg_value(PE_boot_args(), "pie_watchdog_boot", arg, sizeof(arg)) != PIE_BOOT_ARG_PRESENT ||
+		    !pie_boot_trial_seconds(arg, &sBootS)) panic("RPiWatchdog: protected trial requires a deadline from 60 to 86400 s");
+	}
 	if (sBootS != 0) {
 		/* From now, early in boot: after a reset the counter need not start at 0. */
 		clock_interval_to_deadline(sBootS, kSecondScale, &sBootDeadline);
 		if (!sSun6i) {
-			IOLog("RPiWatchdog: pie_watchdog_boot: user space must check in within %u s of boot\n", sBootS);
+			IOLog(sTrial ? "RPiWatchdog: protected trial has an absolute deadline of %u s\n" :
+			    "RPiWatchdog: pie_watchdog_boot: user space must check in within %u s of boot\n", sBootS);
 		}
 	}
+	os_atomic_store(&sLock, lock, seq_cst);
+	IOLockLock(lock);
+	if (os_atomic_load(&sTrialState, seq_cst) == kTrialDenied) {
+		dropTrial("ZFS chose the normal root");
+	}
+	IOLockUnlock(lock);
 	thread_call_enter(sCall);
 }
 
@@ -337,6 +391,56 @@ rpi_watchdog_panic(void)
 }
 
 bool
+pie_watchdog_trial(void)
+{
+	return os_atomic_load(&sLock, acquire) != NULL && sTrial;
+}
+
+int
+pie_watchdog_trial_select(bool final)
+{
+	IOLock *lock = os_atomic_load(&sLock, seq_cst);
+	if (lock != NULL) {
+		IOLockLock(lock);
+		bool armed = sTrial && sBootDeadline != 0 && !os_atomic_load(&sStopped, relaxed) &&
+		    ((sOwner == kOwnerKernel && sMayArm && hardwareArmed()) || (sOwner == kOwnerKext && sKextArmed));
+		int open = kTrialOpen;
+		if (armed) {
+			os_atomic_cmpxchg(&sTrialState, open, kTrialSelected, seq_cst);
+		}
+		IOLockUnlock(lock);
+	}
+	int state = os_atomic_load(&sTrialState, seq_cst);
+	if (state == kTrialOpen && final) {
+		int open = kTrialOpen;
+		if (os_atomic_cmpxchg(&sTrialState, open, kTrialDenied, seq_cst)) {
+			lock = os_atomic_load(&sLock, seq_cst);
+			if (lock != NULL) {
+				IOLockLock(lock);
+				dropTrial("no armed watchdog");
+				IOLockUnlock(lock);
+			}
+		}
+		state = os_atomic_load(&sTrialState, seq_cst);
+	}
+	return state == kTrialSelected ? 1 : state == kTrialDenied ? 0 : -1;
+}
+
+void
+pie_watchdog_kext_armed(bool armed)
+{
+	IOLock *lock = os_atomic_load(&sLock, acquire);
+	if (lock == NULL) {
+		return;
+	}
+	IOLockLock(lock);
+	if (sOwner == kOwnerKext) {
+		sKextArmed = armed;
+	}
+	IOLockUnlock(lock);
+}
+
+bool
 pie_watchdog_takeover(void)
 {
 	if (sLock == NULL || sCall == NULL) {
@@ -347,13 +451,20 @@ pie_watchdog_takeover(void)
 	setOwner(kOwnerKext);
 	IOLockUnlock(sLock);
 	thread_call_cancel_wait(sCall);
+	IOLockLock(sLock);
+	if (sTrial && sBootDeadline != 0 && !os_atomic_load(&sStopped, relaxed)) {
+		uint64_t deadline;
+		clock_interval_to_deadline(kPetMs, kMillisecondScale, &deadline);
+		thread_call_enter_delayed(sCall, deadline);
+	}
+	IOLockUnlock(sLock);
 	return had;
 }
 
 void
 pie_watchdog_boot_restore(uint64_t deadline, uint32_t seconds)
 {
-	if (sLock == NULL || sCall == NULL || deadline == 0) {
+	if (sLock == NULL || sCall == NULL || deadline == 0 || sTrial) {
 		return;
 	}
 	IOLockLock(sLock);
@@ -370,7 +481,11 @@ pie_watchdog_boot_deadline(uint32_t *seconds)
 	}
 	IOLockLock(sLock);
 	uint64_t deadline = sBootDeadline;
-	*seconds = sBootS;
+	*seconds = sTrial ? 0 : sBootS;
+	if (sTrial) {
+		IOLockUnlock(sLock);
+		return 0;
+	}
 	sBootDeadline = 0;
 	IOLockUnlock(sLock);
 	return deadline;

@@ -85,6 +85,7 @@ install:
 		-k "h700=$(patsubst $(CURDIR)/%,%,$(call KERNEL,h700)):allwinner,sun50i-h700:allwinner,sun50i-h616:allwinner,sun50i-h618" \
 		-k "bcm2711=$(patsubst $(CURDIR)/%,%,$(call KERNEL,bcm2711))"
 	install -D -m 644 $(W)/xnu.bundle $(ROOT)/$(BOOT)/xnu.bundle
+	printf '1\n' > $(ROOT)/$(BOOT)/pie-root-trial.version
 	set -e; for soc in $(SOCS); do \
 		SOC=$$(echo $$soc | tr a-z A-Z); \
 		$(K)/mksystemkext.sh $(KB)/$$soc/obj/DEVELOPMENT_ARM64_$$SOC/config $(ROOT)/$(DEV)/$$soc; \

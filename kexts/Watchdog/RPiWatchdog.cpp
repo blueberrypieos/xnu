@@ -57,6 +57,10 @@
  * With the boot-arg pie_watchdog_boot=N, the kernel's deadline of N s
  * from boot becomes a check-in due when this starts: user space must set
  * a number, or 0, by then.
+ * In a protected trial, pie_trial=1, it arms the watchdog, and
+ * hw.watchdog.enabled=0, a stop and pie_watchdog=0 leave it armed. A trial
+ * it cannot arm panics. It tells the kernel after every arm and disarm
+ * whether the hardware is armed: until then, a trial does not count it.
  *
  * Registry property WatchdogState: armed, disarmed, qemu (not armed: QEMU),
  * expiring (hw.watchdog.test_expire). The hw.watchdog sysctls: enabled
@@ -144,7 +148,7 @@ private:
 	uint64_t fUserDeadline;
 	uint64_t fPetTime;
 	char fUserName[32];
-	bool fQEMU, fExpiring, fSysctls, fDW, fSun6i;
+	bool fQEMU, fExpiring, fSysctls, fDW, fSun6i, fTrial;
 	bool fOwnInstance, fGateAdded, fTimerAdded, fUserShutdown, fUserSet, fBootDue, fRestarting;
 	volatile bool fStopping;
 	thread_t volatile fInternal;
@@ -227,6 +231,10 @@ RPiWatchdog::start(IOService *provider)
 	fTimeoutS = fTimeoutS < kMinTimeoutS ? kMinTimeoutS : fTimeoutS > maxTimeoutS() ? maxTimeoutS() : fTimeoutS;
 	uint32_t bootArg = 1;
 	PE_parse_boot_argn("pie_watchdog", &bootArg, sizeof(bootArg));
+	fTrial = pie_watchdog_trial();
+	if (fTrial) {
+		bootArg = 1;
+	}
 	uint32_t revision = 0;
 	fQEMU = !fSun6i && !fDW && (RPiFirmwareProperty(FW_GET_FIRMWARE_REVISION, &revision, sizeof(revision)) != kIOReturnSuccess ||
 	    revision < FW_VIDEOCORE_SINCE);
@@ -315,6 +323,9 @@ RPiWatchdog::start(IOService *provider)
 		fTimer->setTimeoutMS(kPetMs);
 		return kIOReturnSuccess;
 	});
+	if (fTrial && !fArmed) {
+		panic("RPiWatchdog: protected trial has no hardware watchdog");
+	}
 	registerSysctls();
 	return true;
 }
@@ -343,7 +354,7 @@ RPiWatchdog::stop(IOService *provider)
 		}
 		/* Armed, it goes back to the kernel, which sets it from then on; else it stays disarmed. */
 		if (!(fArmed && !fExpiring && pie_watchdog_handback(true))) {
-			if (fArmed) {
+			if (fArmed && !fTrial) {
 				disarm();
 			}
 			pie_watchdog_handback(false);
@@ -423,6 +434,7 @@ RPiWatchdog::arm(void)
 	pet();
 	fArmed = true;
 	fExpiring = false;
+	pie_watchdog_kext_armed(hardwareArmed());
 }
 
 void
@@ -432,6 +444,7 @@ RPiWatchdog::disarm(void)
 		dwWr(SUN_MODE, rd(SUN_MODE) & ~SUN_ENABLE);
 		fArmed = false;
 		fExpiring = false;
+		pie_watchdog_kext_armed(false);
 		return;
 	}
 	if (fDW) {
@@ -439,11 +452,13 @@ RPiWatchdog::disarm(void)
 		dwWr(DW_CRR, DW_CRR_KICK);
 		fArmed = false;
 		fExpiring = false;
+		pie_watchdog_kext_armed(false);
 		return;
 	}
 	wr(PM_RSTC, PM_RSTC_RESET);
 	fArmed = false;
 	fExpiring = false;
+	pie_watchdog_kext_armed(false);
 }
 
 void
@@ -571,6 +586,9 @@ RPiWatchdog::setEnabled(bool on)
 {
 	if (!on && fDW && fArmed) {
 		return ENOTSUP;
+	}
+	if (!on && fTrial) {
+		return EPERM;
 	}
 	fGate->runActionBlock(^IOReturn {
 		if (on && !fArmed) {

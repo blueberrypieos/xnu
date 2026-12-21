@@ -7810,6 +7810,7 @@ Files: debian/build/libs/cc_kext/arm64/profile_unsupported.o
  debian/build/kexts/Thermal/kextinfo.o
  debian/build/kexts/USBEthernet/kextinfo.o
  debian/build/kexts/Watchdog/kextinfo.o
+ debian/build/root/usr/lib/blueberry-pie-os/boot/pie-root-trial.version
 Copyright: 2026 The Blueberry Pie OS Authors
 License: BSD-2-Clause
 
@@ -8040,6 +8041,17 @@ Copyright: 1995-2016 Apple Inc.
  UNIX System Laboratories, Inc.
  2026 The Blueberry Pie OS Authors
 License: LicenseRef-APSL-2.0-OS-reference AND BSD-4-Clause-UC
+
+Files: patches/0032-protected-trial-root.patch
+Copyright: 2005, 2010 Oracle and/or its affiliates
+ 2011 Pawel Jakub Dawidek <pawel@dawidek.net>
+ 2012, 2015 Delphix
+ 2016 Nexenta Systems, Inc
+ 2010 Robert Milkowski
+ 2013, 2020 Jorgen Lundman
+ 2015-2016 Evan Susarret
+ 2026 The Blueberry Pie OS Authors
+License: CDDL-1.0
 
 License: Apache-2.0
                                   Apache License

@@ -25,6 +25,12 @@
  * within N seconds of boot, armed or not. The driver takes the deadline
  * over as it starts, as a check-in due then. N=0 turns it off. Any
  * other value outside 60 to 86400, or not a number, gives 86400.
+ * With pie_trial=1, a valid pie_root and explicit 60 to 86400 second
+ * deadline are required, and pie_watchdog must be 1 or absent. The kernel
+ * keeps that absolute deadline through driver takeover and every user
+ * check-in. Reboot before it expires. A trial whose watchdog is not armed
+ * within 60 s is denied: the pool's bootfs boots, without the deadline.
+ * The driver never disarms a trial's watchdog.
  */
 
 #ifndef _PIE_WATCHDOG_H_
@@ -55,7 +61,8 @@ bool pie_watchdog_handback(bool armed);
  * The boot deadline, in mach_absolute_time units, for the driver to take
  * over. *seconds gets its length. It returns 0 if there is none. The
  * kernel no longer checks it once this has returned it, so the driver
- * keeps the same deadline.
+ * keeps the same deadline. Protected trials return zero and keep their
+ * deadline in the kernel.
  */
 uint64_t pie_watchdog_boot_deadline(uint32_t *seconds);
 
@@ -64,6 +71,28 @@ uint64_t pie_watchdog_boot_deadline(uint32_t *seconds);
  * pie_watchdog_handback, as it stops. The kernel checks it again.
  */
 void pie_watchdog_boot_restore(uint64_t deadline, uint32_t seconds);
+
+/*
+ * True from the start of a protected trial boot, pie_trial=1, once the
+ * kernel has its watchdog: the driver keeps the watchdog armed and refuses
+ * to disarm it.
+ */
+bool pie_watchdog_trial(void);
+
+/*
+ * ZFS asks before it selects a trial root. 1: the trial's deadline runs
+ * and the hardware watchdog is armed, by the kernel or the driver; the
+ * trial root boots. 0: the trial is denied; the deadline is dropped and
+ * bootfs boots. -1: neither yet. With final, -1 becomes a denial. The
+ * first answer of 1 or 0 holds for the boot.
+ */
+int pie_watchdog_trial_select(bool final);
+
+/*
+ * The driver says whether its arm took effect in the hardware, after
+ * every arm and disarm. A trial counts the driver's watchdog only then.
+ */
+void pie_watchdog_kext_armed(bool armed);
 
 __END_DECLS
 
