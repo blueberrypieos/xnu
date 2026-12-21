@@ -406,6 +406,7 @@ RPiPlatformExpert::haltRestart(unsigned int type)
 	}
 #if CONFIG_H700
 	if (type == kPERestartCPU) { rpi_watchdog_restart(); }
+	if (type == kPEPanicRestartCPU || type == kPEPanicRestartCPUNoCallouts) { rpi_watchdog_panic_restart(); }
 #endif
 	if (!psci_ready) {
 		return super::haltRestart(type);

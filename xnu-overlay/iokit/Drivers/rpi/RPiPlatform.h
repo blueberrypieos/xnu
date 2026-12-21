@@ -177,6 +177,7 @@ void rpi_watchdog_early_start(IOService *nub);
 void rpi_watchdog_halt(void);
 void rpi_watchdog_restart(void);
 void rpi_watchdog_panic(void);
+void rpi_watchdog_panic_restart(void);
 
 /*
  * The board's power-off at a halt: the platform expert calls fn(arg) last,

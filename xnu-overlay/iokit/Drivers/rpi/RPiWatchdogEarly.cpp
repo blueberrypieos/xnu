@@ -390,6 +390,18 @@ rpi_watchdog_panic(void)
 	}
 }
 
+void
+rpi_watchdog_panic_restart(void)
+{
+	os_atomic_store(&sStopped, true, relaxed);
+	volatile uint32_t *regs = os_atomic_load(&sRegs, acquire);
+	if (regs != NULL && sSun6i) {
+		regs[SUN_CFG / 4] = (regs[SUN_CFG / 4] & ~3U) | 1U;
+		regs[SUN_MODE / 4] = (regs[SUN_MODE / 4] & ~0xf0U) | SUN_ENABLE;
+		regs[SUN_CTRL / 4] = SUN_RELOAD;
+	}
+}
+
 bool
 pie_watchdog_trial(void)
 {

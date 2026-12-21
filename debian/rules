@@ -114,9 +114,15 @@ install:
 		[ -n "$$uuid" ]; \
 		echo "$$soc $$uuid"; \
 	done > $(ROOT)/usr/lib/blueberry-pie-os/kernels
-	set -e; for s in preinst postinst postrm; do \
+	set -e; for s in postinst postrm; do \
 		install -D -m 755 debian/blueberry-pie-os-kernel.$$s $(ROOT)/DEBIAN/$$s; \
 	done
+	install -D -m 755 debian/blueberry-pie-os-kernel.preinst.in $(ROOT)/DEBIAN/preinst
+	set -e; size=$$(stat -c %s $(ROOT)/$(BOOT)/xnu.bundle); \
+	sum=$$(sha256sum < $(ROOT)/$(BOOT)/xnu.bundle | cut -d ' ' -f 1); \
+	sed -i -e "s/@BUNDLE_SIZE@/$$size/" -e "s/@BUNDLE_SHA256@/$$sum/" $(ROOT)/DEBIAN/preinst; \
+	grep -q "^bundle_size=[1-9][0-9]*$$" $(ROOT)/DEBIAN/preinst; \
+	grep -q "^bundle_sum=[0-9a-f]\{64\}$$" $(ROOT)/DEBIAN/preinst
 	set -e; for p in blueberry-pie-os-kernel blueberry-pie-os-kernel-dev; do \
 		install -D -m 644 debian/README.source $(ROOT)/usr/share/doc/$$p/README.source; \
 	done

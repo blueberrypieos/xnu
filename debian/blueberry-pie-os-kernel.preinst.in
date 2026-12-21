@@ -1,0 +1,90 @@
+#!/bin/sh
+set -e
+
+bundle_size=@BUNDLE_SIZE@
+bundle_sum=@BUNDLE_SHA256@
+
+refuse() {
+	echo "blueberry-pie-os-kernel: $1; the kernel is not installed" >&2
+	exit 1
+}
+
+tmp=
+cleanup() {
+	if [ -n "$tmp" ]; then
+		umount "$tmp" 2> /dev/null || :
+		rmdir "$tmp" 2> /dev/null || :
+	fi
+}
+
+check_boot() {
+	boot=$(/usr/libexec/pie-boot-partition) || refuse "no boot partition found"
+	line=$(mount | grep "^$boot on " | head -n 1)
+	trap cleanup EXIT
+	trap 'exit 1' HUP INT TERM
+	if [ -n "$line" ]; then
+		case $line in
+		*read-only*) refuse "$boot is mounted read-only" ;;
+		esac
+		mnt=${line#"$boot on "}
+		mnt=${mnt% (*}
+	else
+		tmp=$(mktemp -d /var/run/blueberry-pie-os-kernel.XXXXXX)
+		mount_msdos -o rdonly "$boot" "$tmp" || refuse "cannot mount $boot"
+		mnt=$tmp
+	fi
+	need=$(( (bundle_size + 1023) / 1024 + 4096 ))
+	if [ -f "$mnt/xnu.bundle" ]; then
+		sum=$(sha256sum < "$mnt/xnu.bundle") || sum=
+		if [ "${sum%% *}" = "$bundle_sum" ]; then
+			need=0
+		fi
+	fi
+	avail=$(df -k "$mnt" | awk 'NR == 2 { print $4 }')
+	for f in xnu.bundle.old xnu.bundle.new; do
+		if [ -n "$avail" ] && [ -f "$mnt/$f" ]; then
+			avail=$(( avail + $(wc -c < "$mnt/$f") / 1024 ))
+		fi
+	done
+	if [ -n "$tmp" ]; then
+		umount "$tmp" || refuse "cannot unmount $boot"
+		rmdir "$tmp" || :
+		tmp=
+	fi
+	trap - EXIT HUP INT TERM
+	[ -n "$avail" ] || refuse "cannot read the free space of $boot"
+	[ "$avail" -ge "$need" ] || refuse "$boot has $avail KiB free, $need KiB are needed"
+}
+
+case "$1" in
+install|upgrade)
+	if [ -z "${DPKG_ROOT:-}" ] && [ "$(uname -s)" = Darwin ]; then
+		if [ -x /usr/libexec/blueberry-pie-os-update-boot ]; then
+			check_boot
+		fi
+		m=/var/db/blueberry-pie-os-kernel.unpacking
+		rm -f "$m.new"
+		session=$(sysctl -n kern.bootsessionuuid)
+		if [ -e "$m" ]; then
+			found=0
+			owner=$(grep -m 1 '^owner ' "$m") || found=$?
+			[ "$found" -le 1 ]
+			case $owner in
+			"owner $session $PPID"|"owner $session $PPID "*)
+				owner=
+				;;
+			esac
+			if [ -n "$owner" ]; then
+				printf '%s\n%s\n' "$session" "$owner" > "$m.new"
+			else
+				printf '%s\n' "$session" > "$m.new"
+			fi
+			mv "$m.new" "$m"
+		else
+			printf '%s\nowner %s %s %s %s\n' "$session" "$session" "$PPID" "${2-}" "${3-}" > "$m.new"
+			ln "$m.new" "$m"
+			rm -f "$m.new"
+		fi
+	fi
+	;;
+esac

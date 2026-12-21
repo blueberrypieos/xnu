@@ -1,3 +1,13 @@
+xnu (12377.121.6+pie24) blueberry-pie-os; urgency=medium
+
+  * The RG40XX H restarts its watchdog count before the firmware reset
+    after a panic, so the board resets instead of stopping.
+  * The kernel package is not installed when the boot partition cannot be
+    found or mounted, is mounted read-only, or has too little free space
+    for the new kernel, so the kernel and its extensions stay matched.
+
+ -- Maxwell <maxwell@blueberrypieos.com>  Mon, 21 Dec 2026 20:21:20 +0000
+
 xnu (12377.121.6+pie23) blueberry-pie-os; urgency=medium
 
   * Input events read with the monotonic clock now carry the same time as
