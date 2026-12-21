@@ -1,3 +1,12 @@
+xnu (12377.121.6+pie23) blueberry-pie-os; urgency=medium
+
+  * Input events read with the monotonic clock now carry the same time as
+    clock_gettime(CLOCK_MONOTONIC), including time spent asleep. The times
+    never go backwards. Events that the owner of a uinput device reads
+    carry this time too.
+
+ -- Maxwell <maxwell@blueberrypieos.com>  Mon, 21 Dec 2026 11:33:59 +0000
+
 xnu (12377.121.6+pie22) blueberry-pie-os; urgency=medium
 
   * pie_root=POOL/root/LEAF selects the root filesystem for one boot. The

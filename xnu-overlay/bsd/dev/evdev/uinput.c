@@ -27,6 +27,7 @@
 /* Modified 2026-11-01: the xnu kernel's interfaces are used. */
 /* Modified 2026-12-15: Set mode 0600 and group wheel on /dev/uinput. */
 /* Modified 2026-12-16: Restore event node permissions after destruction. */
+/* Modified 2026-12-21: Stamp events for the owner with the monotonic time. */
 
 #include <sys/param.h>
 #include <sys/systm.h>
@@ -109,6 +110,7 @@ struct uinput_cdev_state
 	struct sx		ucs_lock;
 	size_t			ucs_buffer_head;
 	size_t			ucs_buffer_tail;
+	struct timeval		ucs_monotonic_last;
 	struct selinfo		ucs_selp;
 	bool			ucs_blocked;
 	bool			ucs_selected;
@@ -218,7 +220,8 @@ uinput_enqueue_event(struct uinput_cdev_state *state, uint16_t type,
 	head = state->ucs_buffer_head;
 	tail = (state->ucs_buffer_tail + 1) % UINPUT_BUFFER_SIZE;
 
-	microtime(&state->ucs_buffer[tail].time);
+	evdev_monotonic_time(&state->ucs_buffer[tail].time,
+	    &state->ucs_monotonic_last);
 	state->ucs_buffer[tail].type = type;
 	state->ucs_buffer[tail].code = code;
 	state->ucs_buffer[tail].value = value;

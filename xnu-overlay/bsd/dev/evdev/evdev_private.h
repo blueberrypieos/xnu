@@ -29,6 +29,7 @@
  * Publish read-only device information under kern.evdev.input. */
 /* Modified 2026-12-16: Share the default event node permissions with uinput. */
 /* Modified 2026-12-16: Publish device information for the lifetime of each event node. */
+/* Modified 2026-12-21: Keep the last monotonic event time of each reader. */
 
 #ifndef	_DEV_EVDEV_EVDEV_PRIVATE_H
 #define	_DEV_EVDEV_EVDEV_PRIVATE_H
@@ -220,6 +221,7 @@ struct evdev_client
 	size_t			ec_buffer_tail;		/* (q) */
 	size_t			ec_buffer_ready;	/* (q) */
 	enum evdev_clock_id	ec_clock_id;
+	struct timeval		ec_monotonic_last;	/* (q) */
 	struct selinfo		ec_selp;		/* (q) */
 	dev_t			ec_dev;
 	int			ec_unit;
@@ -274,6 +276,7 @@ void evdev_dispose_client(struct evdev_dev *, struct evdev_client *);
 int evdev_grab_client(struct evdev_dev *, struct evdev_client *);
 int evdev_release_client(struct evdev_dev *, struct evdev_client *);
 void evdev_client_push(struct evdev_client *, uint16_t, uint16_t, int32_t);
+void evdev_monotonic_time(struct timeval *, struct timeval *);
 void evdev_notify_event(struct evdev_client *);
 void evdev_revoke_client(struct evdev_client *);
 

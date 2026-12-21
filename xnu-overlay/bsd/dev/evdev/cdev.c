@@ -27,6 +27,7 @@
 /* Modified 2026-11-01: the xnu kernel's interfaces are used. */
 /* Modified 2026-12-15: Reject force feedback changes and report zero effects. */
 /* Modified 2026-12-16: Publish device information for the lifetime of each event node. */
+/* Modified 2026-12-21: Stamp monotonic events with the calendar time since boot. */
 
 #include <sys/param.h>
 #include <sys/systm.h>
@@ -910,6 +911,23 @@ evdev_init(void)
 	uinput_init();
 }
 
+void
+evdev_monotonic_time(struct timeval *tv, struct timeval *last)
+{
+	struct timeval boot, check, now;
+
+	do {
+		boottime_timeval(&boot);
+		microtime(&now);
+		boottime_timeval(&check);
+	} while (timercmp(&boot, &check, !=));
+	timersub(&now, &boot, tv);
+	if (timercmp(tv, last, <))
+		*tv = *last;
+	else
+		*last = *tv;
+}
+
 static void
 evdev_client_gettime(struct evdev_client *client, struct timeval *tv)
 {
@@ -921,7 +939,7 @@ evdev_client_gettime(struct evdev_client *client, struct timeval *tv)
 		 *      So aliase EV_CLOCK_BOOTTIME to EV_CLOCK_MONOTONIC.
 		 */
 	case EV_CLOCK_MONOTONIC:
-		microuptime(tv);
+		evdev_monotonic_time(tv, &client->ec_monotonic_last);
 		break;
 
 	case EV_CLOCK_REALTIME:
