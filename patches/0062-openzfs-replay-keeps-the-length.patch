@@ -1,0 +1,82 @@
+Description: The replay of a write in a file's last block keeps the length
+ A large write is in the intent log as a pointer to its whole block, and the
+ replay writes the whole block. The end of the file was put right only when
+ the record ends behind the end of the file. A record that ends at it, or
+ before it, made the file as long as its last block, with zeros at the end.
+ The end is now the greater of the file's end and the record's end.
+ The record of an older kernel for a mapped file can end behind the file's
+ only block. Only the data of the block is written then. The file ends with
+ the block, or the block grows with the file. When it cannot grow, the file
+ ends with the block: a read behind the block panics the kernel. The growth is
+ tried again after the open changes are on the disk, and when that fails too,
+ the log names the file and the replay goes on.
+Author: The Blueberry Pie OS Authors
+Forwarded: not-needed
+Last-Update: 2026-12-27
+
+--- a/src/openzfs/module/zfs/zfs_replay.c
++++ b/src/openzfs/module/zfs/zfs_replay.c
+@@ -19,6 +19,7 @@
+  *
+  * CDDL HEADER END
+  */
++/* Modified 2026-12-26 by The Blueberry Pie OS Authors: the replay of a write in the last block does not make the file longer (CDDL-1.0 section 3.3). */
+ /*
+  * Copyright (c) 2005, 2010, Oracle and/or its affiliates. All rights reserved.
+  * Copyright (c) 2012 Cyril Plisko. All rights reserved.
+@@ -856,12 +857,12 @@ zfs_replay_write(void *arg1, void *arg2,
+ 	/* If it's a dmu_sync() block, write the whole block */
+ 	if (lr->lr_common.lrc_reclen == sizeof (lr_write_t)) {
+ 		uint64_t blocksize = BP_GET_LSIZE(&lr->lr_blkptr);
+-		if (length < blocksize) {
++		if (blocksize != 0 && length != blocksize) {
+ 			offset -= offset % blocksize;
+ 			length = blocksize;
+ 		}
+-		if (zp->z_size < eod)
+-			zfsvfs->z_replay_eof = eod;
++		zfsvfs->z_replay_eof = MAX(zp->z_size,
++		    MIN(eod, offset + length));
+ 	}
+ 	error = zfs_write_simple(zp, data, length, offset, NULL);
+ 	zrele(zp);
+@@ -884,6 +885,7 @@ zfs_replay_write2(void *arg1, void *arg2
+ 	znode_t	*zp;
+ 	int error;
+ 	uint64_t end;
++	boolean_t cut = B_FALSE;
+ 
+ 	ASSERT3U(lr->lr_common.lrc_reclen, >=, sizeof (*lr));
+ 
+@@ -893,8 +895,21 @@ zfs_replay_write2(void *arg1, void *arg2
+ 	if ((error = zfs_zget(zfsvfs, lr->lr_foid, &zp)) != 0)
+ 		return (error);
+ 
+-top:
+ 	end = lr->lr_offset + lr->lr_length;
++	if (end > zp->z_size && end > zp->z_blksz && !ISP2(zp->z_blksz) &&
++	    (error = zfs_freesp(zp, end, 0, 0, B_FALSE)) != 0) {
++		txg_wait_synced(dmu_objset_pool(zfsvfs->z_os), 0);
++		error = zfs_freesp(zp, end, 0, 0, B_FALSE);
++		if (error != 0) {
++			cmn_err(CE_WARN, "ZFS replay: object %llu is cut to "
++			    "its block, error %d",
++			    (u_longlong_t)zp->z_id, error);
++			end = zp->z_blksz;
++			cut = B_TRUE;
++			error = 0;
++		}
++	}
++top:
+ 	if (end > zp->z_size) {
+ 		dmu_tx_t *tx = dmu_tx_create(zfsvfs->z_os);
+ 
+@@ -909,7 +924,7 @@ top:
+ 				goto top;
+ 			}
+ 			dmu_tx_abort(tx);
+-			return (error);
++			return (cut ? 0 : error);
+ 		}
+ 		(void) sa_update(zp->z_sa_hdl, SA_ZPL_SIZE(zfsvfs),
+ 		    (void *)&zp->z_size, sizeof (uint64_t), tx);

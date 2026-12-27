@@ -1,0 +1,43 @@
+Description: Do not log a write past the end of the file
+ The kernel asks for whole pages when it writes back a mapping. When the file
+ ends inside the last page, only the data up to the end is written, but the
+ record in the intent log had the length of the whole pages. The replay after
+ a sudden restart then made the file longer, with zeros up to the end of the
+ page. The record now ends where the file ends.
+Author: Sean Doran <smd@use.net>
+Origin: upstream, https://github.com/openzfsonosx/openzfs-fork/commit/7f36bdbe3a5db3f4cdf54b8ca31b3eed3be95b55
+Last-Update: 2026-12-26
+
+--- a/src/openzfs/module/os/macos/zfs/zfs_vnops_osx.c
++++ b/src/openzfs/module/os/macos/zfs/zfs_vnops_osx.c
+@@ -18,6 +18,7 @@
+  *
+  * CDDL HEADER END
+  */
++/* Modified 2026-12-26 by The Blueberry Pie OS Authors: a write through a mapping is logged up to the end of the file only (CDDL-1.0 section 3.3). */
+ /* Modified 2026-11-14 by The Blueberry Pie OS Authors: a read-only dataset passes the kernel's root check that pivot_root makes (CDDL-1.0 section 3.3). */
+ /* Modified 2026-11-15 by The Blueberry Pie OS Authors: a write through a mapping by a user without the privilege clears the set-user-ID and set-group-ID bits of an executable file (CDDL-1.0 section 3.3). */
+ /*
+@@ -3175,9 +3176,19 @@ zfs_vnop_pageoutv2(struct vnop_pageout_args *ap)
+ 			    (cred_t *)vfs_context_ucred(ap->a_context),
+ 			    &setid_txg, tx);
+ 		}
+-		zfs_log_write(zfsvfs->z_log, tx, TX_WRITE, zp, ap->a_f_offset,
+-		    a_size, (a_flags & UPL_IOSYNC) ? B_TRUE : B_FALSE, B_FALSE,
+-		    NULL, NULL);
++		/*
++		 * XNU asks for whole pages, but the file may end inside the
++		 * last one. bluster_pageout() wrote up to filesize only, so
++		 * log no more than that: a longer record would make replay
++		 * extend the file to the page boundary.
++		 */
++		if (ap->a_f_offset < filesize) {
++			zfs_log_write(zfsvfs->z_log, tx, TX_WRITE, zp,
++			    ap->a_f_offset,
++			    MIN(a_size, filesize - ap->a_f_offset),
++			    (a_flags & UPL_IOSYNC) ? B_TRUE : B_FALSE, B_FALSE,
++			    NULL, NULL);
++		}
+ 	}
+ 	dmu_tx_commit(tx);
+ 	tx = NULL;

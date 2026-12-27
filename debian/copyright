@@ -8042,6 +8042,44 @@ Copyright: 1995-2016 Apple Inc.
  2026 The Blueberry Pie OS Authors
 License: LicenseRef-APSL-2.0-OS-reference AND BSD-4-Clause-UC
 
+Files: patches/0058-openzfs-pageout-log-ends-with-the-file.patch
+Copyright: 2013 Will Andrews <will@firepipe.net>
+ 2013, 2020 Jorgen Lundman <lundman@lundman.net>
+ 2026 The Blueberry Pie OS Authors
+License: CDDL-1.0
+
+Files: patches/0062-openzfs-replay-keeps-the-length.patch
+Copyright: 2005, 2010 Oracle and/or its affiliates
+ 2012 Cyril Plisko
+ 2013, 2017 Delphix
+ 2021-2022 Pawel Jakub Dawidek
+ 2026 The Blueberry Pie OS Authors
+License: CDDL-1.0
+
+Files: patches/0064-openzfs-attribute-with-a-bad-address.patch
+Copyright: 2011 Lawrence Livermore National Security, LLC
+ 2013 Will Andrews <will@firepipe.net>
+ 2013, 2020 Jorgen Lundman <lundman@lundman.net>
+ 2026 The Blueberry Pie OS Authors
+License: CDDL-1.0
+
+Files: patches/0065-openzfs-chunk-of-a-page.patch
+Copyright: 2014 Chunwei Chen
+ 2016 Delphix
+ 2020 Jorgen Lundman
+ 2021 Sean Doran
+ 2026 The Blueberry Pie OS Authors
+License: CDDL-1.0
+
+Files: patches/0059-openzfs-writev-over-a-record.patch
+Copyright: 2010 Sun Microsystems, Inc
+ 1984, 1986-1989 AT&T
+ 1982, 1986, 1988 The Regents of the University of California
+ 2015 Chunwei Chen
+ 2021 Jorgen Lundman <lundman@lundman.net>
+ 2026 The Blueberry Pie OS Authors
+License: CDDL-1.0 AND BSD-4-Clause-UC
+
 Files: patches/0032-protected-trial-root.patch
 Copyright: 2005, 2010 Oracle and/or its affiliates
  2011 Pawel Jakub Dawidek <pawel@dawidek.net>

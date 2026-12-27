@@ -1,0 +1,86 @@
+Description: Write the right data from several pieces over a record's end
+ A write of whole records at the end of a file copies each record from a
+ duplicate of the request, and then advances the request itself. uio_update()
+ only advances in the present piece. When a record held the end of one piece
+ and the start of the next, the next piece was taken from its start again: its
+ first bytes were written twice, and the last bytes of the request were lost.
+ writev() and pwritev() gave no error, and the length was right. Each update
+ now covers at most the rest of one piece.
+Author: Akhil <akhile76@gmail.com>
+Origin: upstream, https://github.com/openzfsonosx/openzfs-fork/commit/b97c5f674e1127d3f4f6aab128f86c8948612ba7
+Last-Update: 2026-12-26
+
+--- a/src/openzfs/include/os/macos/spl/sys/uio.h
++++ b/src/openzfs/include/os/macos/spl/sys/uio.h
+@@ -18,6 +18,7 @@
+  *
+  * CDDL HEADER END
+  */
++/* Modified 2026-12-26 by The Blueberry Pie OS Authors: advancing a request goes over the ends of its pieces (CDDL-1.0 section 3.3). */
+ /*
+  * Copyright 2010 Sun Microsystems, Inc. All rights reserved.
+  * Use is subject to license terms.
+@@ -188,11 +189,13 @@ zfs_uio_setsoffset(zfs_uio_t *uio, offset_t off)
+ 	uio->uio_soffset = off;
+ }
+ 
++extern void zfs_uio_xnu_skip(struct uio *, size_t);
++
+ static inline void
+ zfs_uio_advance(zfs_uio_t *uio, size_t size)
+ {
+ 	if (uio->uio_iov == NULL) {
+-		uio_update(uio->uio_xnu, size);
++		zfs_uio_xnu_skip(uio->uio_xnu, size);
+ 	} else {
+ 		uio->uio_resid -= size;
+ 		uio->uio_loffset += size;
+--- a/src/openzfs/module/os/macos/spl/spl-uio.c
++++ b/src/openzfs/module/os/macos/spl/spl-uio.c
+@@ -18,6 +18,7 @@
+  *
+  * CDDL HEADER END
+  */
++/* Modified 2026-12-26 by The Blueberry Pie OS Authors: skipping a part of a request goes over the ends of its pieces (CDDL-1.0 section 3.3). */
+ 
+ /*
+  *
+@@ -121,11 +122,37 @@ zfs_uiocopy(const char *p, size_t n, enum uio_rw rw, zfs_uio_t *uio,
+ 	return (result);
+ }
+ 
++/*
++ * Advance an XNU uio by n bytes across iovec boundaries.
++ *
++ * uio_update() advances only the current iovec, but updates the residual
++ * and file offset by the requested count. Limit each update to the
++ * current iovec's remaining length so subsequent I/O resumes at the
++ * correct position.
++ */
++void
++zfs_uio_xnu_skip(struct uio *xuio, size_t n)
++{
++	while (n > 0 && uio_iovcnt(xuio) > 0) {
++		user_size_t cur = uio_curriovlen(xuio);
++
++		if (cur == 0) {
++			/* Skip over empty iovecs. */
++			uio_update(xuio, 0);
++			continue;
++		}
++		if (cur > n)
++			cur = n;
++		uio_update(xuio, cur);
++		n -= cur;
++	}
++}
++
+ void
+ zfs_uioskip(zfs_uio_t *uio, size_t n)
+ {
+ 	if (uio->uio_iov == NULL) {
+-		uio_update(uio->uio_xnu, n);
++		zfs_uio_xnu_skip(uio->uio_xnu, n);
+ 	} else {
+ 		if (n > uio->uio_resid)
+ 			return;

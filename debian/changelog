@@ -1,3 +1,30 @@
+xnu (12377.121.6+pie25) blueberry-pie-os; urgency=high
+
+  * A program that adds to a file on ZFS with one writev or pwritev call from
+    several pieces gets the right contents. When the pieces crossed a record
+    of the file, often 128 KB, a part was written twice and the end was lost,
+    without an error.
+  * A file that was written through a mapping keeps its length over a sudden
+    stop. It could come back up to 16 KB longer, with zeros at the end.
+  * A file keeps its length when its last block is written again just before
+    a sudden stop. It came back as long as the block, with zeros at the end.
+    A file of 33 to 128 KB could also come back longer than its block, most
+    often after a change through a mapping. Each read of it panicked the
+    kernel. A file that an older kernel left like this still does that, until
+    truncate cuts it to the size of its block.
+  * Setting, reading or listing the extended attributes of a file on ZFS
+    reports a bad address as an error.
+  * On the Raspberry Pi 4 and the RG40XX H, ZFS reads the right data from
+    blocks above 16 KB that it has split, as it does on a nearly full pool
+    and with raidz. On such a pool a file could come back with wrong
+    contents, and with raidz it often could not be read. The data on the disk
+    was right, and is read right now. Only files that were copied or changed
+    after a wrong read stay wrong. zpool scrub does not find them, so compare
+    important ones with a copy. Blocks above 16 KB also take a quarter of the
+    memory that they took.
+
+ -- Maxwell <maxwell@blueberrypieos.com>  Sun, 27 Dec 2026 04:09:09 +0000
+
 xnu (12377.121.6+pie24) blueberry-pie-os; urgency=medium
 
   * The RG40XX H restarts its watchdog count before the firmware reset

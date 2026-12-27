@@ -1,0 +1,69 @@
+Description: A chunk of a scattered buffer has the size of a page
+ The number of chunks of a buffer and the chunk of an offset are counted in
+ pages, but each chunk was allocated and gone through as 16 KB. With pages of
+ 4 KB a part of a buffer that starts at an offset which is not a multiple of
+ 16 KB was looked for in another chunk than the one with the data. Blocks that
+ are split were read wrong into the cache: gang blocks, which a nearly full
+ pool has, and blocks in raidz. Each buffer also took four times the memory it
+ was counted with. Nothing changes with pages of 16 KB.
+Author: The Blueberry Pie OS Authors
+Forwarded: no
+Last-Update: 2026-12-26
+
+--- a/src/openzfs/module/os/macos/zfs/abd_os.c
++++ b/src/openzfs/module/os/macos/zfs/abd_os.c
+@@ -8,6 +8,7 @@
+  * source.  A copy of the CDDL is also available via the Internet at
+  * http://www.illumos.org/license/CDDL.
+  */
++/* Modified 2026-12-26 by The Blueberry Pie OS Authors: a chunk of a scattered buffer has the size of a page (CDDL-1.0 section 3.3). */
+ 
+ /*
+  * Copyright (c) 2014 by Chunwei Chen. All rights reserved.
+@@ -94,15 +95,10 @@ struct {
+ 
+ #if defined(__arm64__)
+ /*
+- * On ARM macOS, PAGE_SIZE is not a runtime constant!  So here we have to
+- * guess at compile time.  There a balance between fewer kmem_caches, more
+- * memory use by "tails" of medium-sized ABDs, and more memory use by
+- * accounting structures if we use 4k versus 16k.
+- *
+- * Since the original *subpage* design expected PAGE_SIZE to be constant and
+- * the pre-subpage ABDs used PAGE_SIZE without requiring it to be a
+- * compile-time constant, let's use 16k initially and adjust downwards based
+- * on feedback.
++ * PAGE_SIZE is not a compile-time constant here.  ABD_PGSIZE is the largest
++ * page size, for the sizes that must be known at compile time: the smallest
++ * scattered buffer, the subpage caches and the zero buffer.  The chunks of a
++ * scattered buffer have PAGE_SIZE.
+  */
+ #define	ABD_PGSIZE	16384
+ #else
+@@ -217,7 +213,7 @@ abd_verify_scatter(abd_t *abd)
+ 	 * an error if the ABD has been marked as a linear page.
+ 	 */
+ 	ASSERT(!abd_is_linear_page(abd));
+-	ASSERT3U(ABD_SCATTER(abd).abd_offset, <, ABD_PGSIZE);
++	ASSERT3U(ABD_SCATTER(abd).abd_offset, <, PAGE_SIZE);
+ 	n = abd_scatter_chunkcnt(abd);
+ 
+ 	for (i = 0; i < n; i++) {
+@@ -347,7 +343,7 @@ abd_kstats_update(kstat_t *ksp, int rw)
+ void
+ abd_init(void)
+ {
+-	abd_chunk_cache = kmem_cache_create("abd_chunk", ABD_PGSIZE, 0,
++	abd_chunk_cache = kmem_cache_create("abd_chunk", PAGE_SIZE, 0,
+ 	    NULL, NULL, NULL, NULL, 0, KMC_NODEBUG | KMC_RECLAIMABLE);
+ 
+ 	wmsum_init(&abd_sums.abdstat_struct_size, 0);
+@@ -564,7 +560,7 @@ abd_iter_map(struct abd_iter *aiter)
+ 		offset += ABD_SCATTER(abd).abd_offset;
+ 		paddr = ABD_SCATTER(abd).abd_chunks[offset >> PAGE_SHIFT];
+ 		offset &= PAGE_MASK;
+-		aiter->iter_mapsize = MIN(ABD_PGSIZE - offset,
++		aiter->iter_mapsize = MIN(PAGE_SIZE - offset,
+ 		    abd->abd_size - aiter->iter_pos);
+ 	}
+ 	aiter->iter_mapaddr = (char *)paddr + offset;

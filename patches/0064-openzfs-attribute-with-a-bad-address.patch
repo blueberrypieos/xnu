@@ -1,0 +1,92 @@
+Description: Setting an extended attribute reports a bad address
+ The calls that set, read and list the extended attributes of a file ignored
+ the result of the copy from or to the program. With an address that is not
+ valid they reported success. They now return the error of the copy.
+Author: The Blueberry Pie OS Authors
+Forwarded: not-needed
+Last-Update: 2026-12-26
+
+--- a/src/openzfs/module/os/macos/zfs/zfs_vnops_osx.c
++++ b/src/openzfs/module/os/macos/zfs/zfs_vnops_osx.c
+@@ -21,6 +21,7 @@
+ /* Modified 2026-12-26 by The Blueberry Pie OS Authors: a write through a mapping is logged up to the end of the file only (CDDL-1.0 section 3.3). */
+ /* Modified 2026-11-14 by The Blueberry Pie OS Authors: a read-only dataset passes the kernel's root check that pivot_root makes (CDDL-1.0 section 3.3). */
+ /* Modified 2026-11-15 by The Blueberry Pie OS Authors: a write through a mapping by a user without the privilege clears the set-user-ID and set-group-ID bits of an executable file (CDDL-1.0 section 3.3). */
++/* Modified 2026-12-26 by The Blueberry Pie OS Authors: the calls for the Finder information return the error of a copy from or to the program (CDDL-1.0 section 3.3). */
+ /*
+  * Copyright (c) 2013 Will Andrews <will@firepipe.net>
+  * Copyright (c) 2013, 2020 Jorgen Lundman <lundman@lundman.net>
+@@ -3712,6 +3713,8 @@ zfs_vnop_getxattr(struct vnop_getxattr_args *ap)
+ 		} else {
+ 			error = zfs_uiomove(local_finderinfo, resid,
+ 			    UIO_READ, uio);
++			if (error != 0)
++				return (error);
+ 		}
+ 	}
+ 
+@@ -3779,6 +3782,8 @@ zfs_vnop_setxattr(struct vnop_setxattr_args *ap)
+ 		/* copyin finderinfo from userland */
+ 		error = zfs_uiomove(local_finderinfo, sizeof (local_finderinfo),
+ 		    UIO_WRITE, uio);
++		if (error != 0)
++			return (error);
+ 
+ 		/* According to HFS zero out some fields */
+ 		finderinfo_update((uint8_t *)local_finderinfo, zp);
+--- a/src/openzfs/module/os/macos/zfs/zfs_vnops_osx_xattr.c
++++ b/src/openzfs/module/os/macos/zfs/zfs_vnops_osx_xattr.c
+@@ -18,6 +18,7 @@
+  *
+  * CDDL HEADER END
+  */
++/* Modified 2026-12-26 by The Blueberry Pie OS Authors: the calls for extended attributes return the error of a copy from or to the program (CDDL-1.0 section 3.3). */
+ /*
+  * Copyright (c) 2011, Lawrence Livermore National Security, LLC.
+  *
+@@ -144,9 +145,7 @@ zpl_xattr_filldir(struct vnode *dvp, zfs_uio_t *uio, const char *name,
+ 	if (name_len + 1 > zfs_uio_resid(uio))
+ 		return (ERANGE);
+ 
+-	zfs_uiomove((void *)name, name_len + 1, UIO_READ, uio);
+-
+-	return (0);
++	return (zfs_uiomove((void *)name, name_len + 1, UIO_READ, uio));
+ }
+ 
+ /*
+@@ -356,7 +355,9 @@ zpl_xattr_get_sa(struct vnode *ip, const char *name, zfs_uio_t *uio,
+ 	if (zfs_uio_resid(uio) < nv_size)
+ 		return (ERANGE);
+ 
+-	zfs_uiomove(nv_value, nv_size, UIO_READ, uio);
++	error = zfs_uiomove(nv_value, nv_size, UIO_READ, uio);
++	if (error)
++		return (error);
+ 
+ 	if (size)
+ 		*size = nv_size - zfs_uio_resid(uio);
+@@ -608,7 +609,13 @@ zpl_xattr_set_sa(struct vnode *ip, const char *name, zfs_uio_t *uio,
+ 			allocated = 1;
+ 			buf = kmem_alloc(len, KM_SLEEP);
+ 			/* Don't consume uio yet; uiocopy, not uiomove */
+-			zfs_uiocopy(buf, len, UIO_WRITE, uio, &used);
++			error = zfs_uiocopy(buf, len, UIO_WRITE, uio, &used);
++			if (error == 0 && used != (size_t)len)
++				error = SET_ERROR(EFAULT);
++			if (error) {
++				kmem_free(buf, len);
++				return (error);
++			}
+ 		}
+ 
+ 		error = nvlist_add_byte_array(nvl, name,
+@@ -689,6 +696,8 @@ _zpl_xattr_set(struct vnode *ip, const char *name, zfs_uio_t *uio, int flags,
+ 	    (zfsvfs->z_xattr_sa ||
+ 	    (uio == NULL && where & XATTR_IN_SA))) {
+ 		error = zpl_xattr_set_sa(ip, name, uio, flags, cr);
++		if (error == EFAULT)
++			goto out;
+ 		if (error == 0) {
+ 			/*
+ 			 * Successfully put into SA, we need to clear the one
