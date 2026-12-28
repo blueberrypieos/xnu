@@ -38,7 +38,7 @@ enum {
 	CHIP_NAME_HIGH = 0x81, CHIP_NAME_LOW = 0x7,
 	ADC_CONFIG0_GG_EN = 1U << 7, ADC_CONFIG0_BAT_VOL = 1U << 3, ADC_CONFIG0_BAT_CUR = 1U << 2,
 	CHRG_STS_BAT_EXISTS = 1U << 7, CHRG_STS_USB_EXISTS = 1U << 1, SYS_STS_PLUG_IN = 1U << 6,
-	POWER_EN_BOOST = 1,
+	EN3_BOOST = 1U << 1, EN3_OTG = 1U << 2, EN3_WRITE = 4,
 	PMIC_POWER_EN0 = 0xb1, PMIC_BUCK2_ON_VSEL = 0xbe, BUCK2_ENABLED = 1U << 1,
 	PMIC_POWER_EN1 = 0xb2, PMIC_LDO1_ON_VSEL = 0xcc, LDOS = 9, LDO_ALL = (1U << LDOS) - 1,
 	PMIC_INT_STS0 = 0xf8, PMIC_INT_MSK0 = 0xf9, PMIC_INT_STS1 = 0xfa, PMIC_INT_MSK1 = 0xfb, PMIC_INT_STS2 = 0xfc,
@@ -61,57 +61,47 @@ enum {
 };
 
 /*
- * The power switches this driver controls when their device tree node says
- * regulator-always-on. An enable register's upper four bits are write
- * enables for the lower four. BOOST feeds the host USB-C socket. The RK817
- * datasheet, sections 1.2 and 4.7, says it cannot be used with the charger,
- * and names no hardware rule that turns it off when USB power comes. So
- * from start to stop the charger's USB power is checked every 50 ms, and
- * BOOST is turned off when it comes, or once the charger's status has not
- * read for 50 ms. It is turned on while the charger has no USB power, as a
- * check reads, from the boot volume on or a minute after start, and never
- * once stop has begun. It is turned off as at stop when the system halts
- * or restarts, and at a halt the board is then switched off, as powerOff
- * says. If BOOST's node is there but not always on, BOOST is kept off: it
- * is turned off at start, and again whenever it does not read off. It is
- * never turned on. hw.battery.boost shows its state as it reads back.
+ * BOOST feeds the host USB-C socket with 5 V, and the OTG switch passes it on
+ * to the charger's USB pin. The RK817 datasheet, sections 1.2 and 4.7, forbids
+ * both while the charger has USB power, and names no hardware rule that turns
+ * them off. Their enables are in POWER_EN3, whose upper four bits are write
+ * enables for the lower four. One write turns both off, and BOOST is taken as
+ * off only once both read off.
  *
- * Other bus use is bounded. After start, BOOST is off within 240 ms of USB
- * power that comes, also when the charger's status stops reading with it,
- * while POWER_EN3 reads and writes. Time that the CPU spends on other work
- * is not counted. The longest sum, with every transfer at its longest at
- * 100 kHz, is 229.52 ms: two pauses, eight one-byte transfers of the
- * follower, 55.04 ms, one battery poll, 60.72 ms, and one slot of
- * ldoSlot's, 13.76 ms. It is 233.52 ms if both pauses wake 2 ms late. The
- * LDOs and the key share ldoSlot's slots, 250 ms apart, so only one of them
- * counts. A codec burst takes up to 17.68 ms and adds nothing: it begins
- * only when it ends before the next check is due.
+ * With a BOOST node in the device tree a follower runs from start to stop.
+ * start does not end before it runs, and keeps BOOST off meanwhile. If the
+ * node says regulator-always-on, the follower reads the charger's USB power
+ * every 50 ms. It turns BOOST off when that comes or has not read for 50 ms,
+ * and on while a check reads none, from the boot volume on or a minute after
+ * start. It turns the OTG switch on only with BOOST, if it was on before it
+ * was turned off for the charger, and leaves it off if USB power shows within
+ * a second of that, which may be the switch's own 5 V. BOOST is kept off if
+ * the node does not say so, if the device tree cannot be walked, or if no
+ * notice of a halt or restart is to be had. It is off in a suspend, and is
+ * turned off at stop, halt and restart.
  *
- * A BOOST that is kept off and comes on again is off within 1.5 s. If a
- * check has seen that it does not turn off or does not read, it is off
- * within 0.3 s of its register working again. Both hold outside a suspend,
- * while the follower runs and gets the lock and the bus in turn, and at
- * most two callers at a time ask for codec registers. Until BOOST reads off
- * such requests wait for slots, and a suspend refuses them. If the follower
- * could not be started, the battery's thread turns BOOST off instead, once
- * in each of its rounds: within 6 s. No codec request gets a slot then
- * before BOOST reads off. Nobody but the driver is expected to turn BOOST
- * on. Where it follows the charger, one that comes on by itself may run with
- * USB power until it is read again, for a second.
+ * A check that is due goes before every other use of the bus. So while
+ * POWER_EN3 reads and writes, a BOOST that must be off is off
+ * - within 200 ms of USB power that comes after start, even if the status
+ *   stops reading with it: two pauses, seven one-byte transfers, 48.16 ms at
+ *   100 kHz, a battery read, 16.24 ms, and one of ldoSlot's slots, 13.76 ms.
+ *   A codec burst adds nothing, as it ends before the next check is due;
+ * - within a second if it came on by itself;
+ * - within 0.3 s of POWER_EN3 working again, once a check has seen it fail.
+ * A suspend and time that the CPU spends on other work are not counted.
+ *
+ * What remains: a chip that does not give its name within about a second of
+ * start is not written to, and BOOST stays as the firmware left it. While
+ * POWER_EN3 ignores writes BOOST stays on. From 2 s after a stop, halt or
+ * restart on nothing tries again but powerOff.
  */
 static int sBoost = -1;
 
-static const struct RK817Switch {
-	const char *node;
-	uint8_t reg, bit;
-	int *state;
-} rk817Switches[] = {
-	{ "BOOST", PMIC_POWER_EN3, POWER_EN_BOOST, &sBoost },
-};
-
-#define SWITCHES        (sizeof(rk817Switches) / sizeof(rk817Switches[0]))
-enum { FOLLOW_MS = 50, FOLLOW_TRIES = 3, BLIND_MS = 50, UNFOLLOW_MS = 2000, LDO_SLOT_MS = 250, CODEC_WAIT_MS = 1000 };
-enum { KEPT_OFF_MS = 1000, NAME_TRIES = 20, NAME_RETRY_MS = 50 };
+enum { BOOST_NONE, BOOST_FOLLOWS, BOOST_KEPT_OFF };
+enum { SUSPEND_NONE, SUSPEND_ASKED, SUSPEND_HELD, SUSPEND_REFUSED };
+enum { FOLLOW_MS = 50, FOLLOW_TRIES = 3, BLIND_MS = 50, LOOK_MS = 700, UNFOLLOW_MS = 2000, PARK_MS = 2000 };
+enum { LDO_SLOT_MS = 250, OTG_OWN_MS = 1000, CODEC_WAIT_MS = 1000 };
+enum { NAME_TRIES = 20, NAME_RETRY_MS = 50, WALK_TRIES = 4, WALK_RETRY_MS = 10 };
 enum { OFF_SETTLE_MS = 300, OFF_TRY_MS = 1000, OFF_RETRY_MS = 15, OFF_CHECK_MS = 100 };
 enum { GUARD_GRACE_MS = 120000, GUARD_POLLS = 6, GUARD_AGAIN_MS = 300000, GAUGE_AGE_MS = 40000, HALT_PERCENT_MAX = 50 };
 enum { REFUSED_BOOST = 1, REFUSED_UNREAD = 2 };
@@ -130,8 +120,8 @@ enum { SLOT_NONE, SLOT_OFF, SLOT_BOOST };
  * down and up as they say, and the line is read again, up to KEY_PASSES
  * times, until INT is released. Every key transfer is made under lock in a
  * slot that ldoSlot gives, as the LDOs' are, two one-byte transfers at most
- * while BOOST may be on; a run waits for slots and makes passes for
- * KEY_RUN_MS at most, KEY_ARM_MS while arming. When no slot comes, a
+ * in each; a run waits for slots and makes passes for KEY_RUN_MS at most,
+ * KEY_ARM_MS while arming. When no slot comes, a
  * transfer fails or INT stays asserted, the work is tried again KEY_RETRY_MS
  * later, until KEY_BUDGET_MS have passed since the first such try; then the
  * key is masked, its line released and its device removed, and it is armed
@@ -148,9 +138,9 @@ enum { SLOT_NONE, SLOT_OFF, SLOT_BOOST };
  * without a report. A state evdev already has is not sent again. Edges,
  * controller notices and retries reach the work through sKeySink, so no
  * later retry delays a run already asked for. At halt, restart and stop the
- * key work ends first; at stop the key is masked while the switches read
- * off. Without piegpio the PMIC's interrupts are left as they are. A long
- * press still switches the PMIC off by itself.
+ * key work ends too; at stop the key is masked while BOOST reads off.
+ * Without piegpio the PMIC's interrupts are left as they are. A long press
+ * still switches the PMIC off by itself.
  */
 #define KEY_CONSUMER    "rk817-int"
 enum {
@@ -286,9 +276,10 @@ class RK817 : public RKRegulators
 	unsigned threads;
 	IONotifier *haltNotifier;
 	bool powerOffSet;
-	uint32_t following, followed, failing, offOnly;
-	bool unwatched;
-	uint64_t blindUntil;
+	/* BOOST. All but boostRule, which start sets before the follower runs, change under lock. */
+	uint8_t boostRule, suspend;
+	bool failing, charged, otgWasOn;
+	uint64_t checkAt, lookAt, blindUntil, otgOwnUntil;
 	int lastUsb;
 	uint64_t ldoSlotNext;
 	struct RK817CodecSlot codec;
@@ -314,7 +305,7 @@ class RK817 : public RKRegulators
 	thread_call_t keyCall;
 	struct evdev_dev *keyDev;
 	uint8_t keyCells[12];
-	bool keyActiveLow, keyStopping, keyDetach, keyArmed, keyLine, keyTouched, keyFailed, keyDown;
+	bool keyActiveLow, keyDetach, keyArmed, keyLine, keyTouched, keyFailed, keyDown;
 	bool keyMaskGiven, keyFresh, keyShown;
 	uint8_t keyBits;
 	uint64_t keyGiveUp, keyRearmAt, keyRunEnd, keyArmedAt;
@@ -323,16 +314,13 @@ class RK817 : public RKRegulators
 	uint8_t rtcIntOff;
 	bool sleepSet;
 	uint16_t sleepOff;
-	volatile bool suspendHeld;
-	uint32_t parkWant, parkSeq;
-	int32_t parkDone;
 	bool pmicArmed, pmicTouched, cpuCut, alarmOn;
 	uint8_t cpuAddr, cpuSleepReg, sysCfg3Saved;
 	int cpuVsel;
 	IOLock *rtcLock;
 	bool boostSuspend(bool entering);
 	void keyHold(bool held);
-	int park(int32_t want);
+	bool park(void);
 	uint8_t intMask(void);
 
 	IOReturn read(uint8_t reg, uint8_t *value);
@@ -377,26 +365,25 @@ private:
 	IOReturn readBuck2(uint32_t *microvolt);
 	IOReturn voteBuck2(IORegistryEntry *node, const struct PieRegulatorVoteRequest *request,
 	    IOService *client, struct PieRegulatorVoteResult *result);
-	bool switchesOff(void);
-	bool switchesKnown(void);
-	bool leftOff(void);
-	int ldoSlot(uint64_t keyEnd = 0);
+	bool boostOff(void) const;
+	bool checkDue(void) const;
+	int ldoSlot(uint64_t end = 0);
 	bool readLDOs(void);
 	bool readLDO(unsigned n);
 	bool firstRefusal(unsigned n, uint8_t why);
 	void logLDOs(bool tried);
-	IOReturn setSwitch(const struct RK817Switch *sw, bool on);
-	int switchState(const struct RK817Switch *sw);
+	int readBoost(void);
 	int usbPower(uint64_t until);
 	int checkPower(void);
-	void settle(const struct RK817Switch *sw, int state, bool on, bool wrote, const char *why);
-	int turnOff(const struct RK817Switch *sw, const char *why);
-	int turnOn(const struct RK817Switch *sw);
-	void unfollow(const char *why);
-	void keepOff(void);
+	bool turnOff(const char *why, bool charger = false);
+	void turnOn(void);
+	void check(bool booted);
+	void unfollow(void);
+	void startFollower(void);
 	bool startThread(void (*fn)(void *, wait_result_t), const char *name);
 	bool pause(uint32_t ms);
-	bool followPause(uint32_t ms, bool checked);
+	void followPause(uint32_t ms);
+	IOReturn pollRead(uint8_t reg, uint8_t *data, uint32_t length);
 	IOReturn codecRegisters(struct PieRK817CodecRequest *request);
 	void threadDone(void);
 	void endThreads(const char *why);
@@ -411,7 +398,6 @@ private:
 	int ocvCharge(int millivolt);
 	void batteryStart(void);
 	bool batteryPoll(bool gauge);
-	bool pollBattery(bool gauge);
 	void guard(bool polled);
 	static void batteryThread(void *arg, wait_result_t wr);
 
@@ -455,8 +441,11 @@ RK817::keyStart(IOService *provider)
 	OSWriteBigInt32(keyCells, 0, phandle);
 	OSWriteBigInt32(keyCells, 4, line);
 	OSWriteBigInt32(keyCells, 8, keyActiveLow ? 1 : 0);
-	keyCall = thread_call_allocate_with_options(&RK817::keyWork, this, THREAD_CALL_PRIORITY_KERNEL,
+	thread_call_t call = thread_call_allocate_with_options(&RK817::keyWork, this, THREAD_CALL_PRIORITY_KERNEL,
 	    THREAD_CALL_OPTIONS_ONCE);
+	IOLockLock(lock);
+	keyCall = call;
+	IOLockUnlock(lock);
 	if (sKeySink.lock == NULL) {
 		sKeySink.lock = IOSimpleLockAlloc();
 	}
@@ -470,16 +459,21 @@ RK817::keyStart(IOService *provider)
 	const OSSymbol *key = OSSymbol::withCStringNoCopy(kPieGPIOPHandleKey);
 	OSNumber *value = OSNumber::withNumber(phandle, 32);
 	OSDictionary *match = key != NULL && value != NULL ? IOService::propertyMatching(key, value) : NULL;
+	IONotifier *gone = NULL, *published = NULL;
 	if (keyCall != NULL && match != NULL) {
-		keyGoneNotifier = addMatchingNotification(gIOTerminatedNotification, match, &RK817::keyTerminated, this);
-		if (keyGoneNotifier != NULL) {
-			keyNotifier = addMatchingNotification(gIOFirstPublishNotification, match, &RK817::keyPublished, this);
+		gone = addMatchingNotification(gIOTerminatedNotification, match, &RK817::keyTerminated, this);
+		if (gone != NULL) {
+			published = addMatchingNotification(gIOFirstPublishNotification, match, &RK817::keyPublished, this);
 		}
 	}
+	IOLockLock(lock);
+	keyGoneNotifier = gone;
+	keyNotifier = published;
+	IOLockUnlock(lock);
 	OSSafeReleaseNULL(match);
 	OSSafeReleaseNULL(value);
 	OSSafeReleaseNULL(key);
-	if (keyNotifier == NULL) {
+	if (published == NULL) {
 		IOLog("RK817: cannot wait for GPIO controller %u; no power key\n", phandle);
 	}
 }
@@ -489,7 +483,7 @@ RK817::keyPublished(void *target, void *refCon, IOService *service, IONotifier *
 {
 	RK817 *me = (RK817 *)target;
 	IOLockLock(me->lock);
-	if (!me->keyStopping && !service->isInactive()) {
+	if (!me->stopping && !service->isInactive()) {
 		if (me->keyController == NULL) {
 			service->retain();
 			me->keyController = service;
@@ -537,10 +531,9 @@ RK817::keyEdge(void *refcon, uint32_t line, bool rising)
 }
 
 /*
- * The ops in order, under lock in ldoSlot's slots: all in one while the
- * switches read off, two at most in each while BOOST may be on. 1 when all
- * were made, 0 when no slot came or the key work is ending, -1 when a
- * transfer failed.
+ * The ops in order, two at most in each of ldoSlot's slots. 1 when all were
+ * made, 0 when no slot came or the driver is stopping, -1 when a transfer
+ * failed.
  */
 int
 RK817::keyRun(const struct RK817KeyOp *ops, unsigned n)
@@ -554,13 +547,12 @@ RK817::runOps(const struct RK817KeyOp *ops, unsigned n, uint64_t end)
 	unsigned i = 0;
 	while (i < n) {
 		IOLockLock(lock);
-		int slot = ldoSlot(end);
-		if (slot == SLOT_NONE) {
+		if (ldoSlot(end) == SLOT_NONE) {
 			IOLockUnlock(lock);
 			return 0;
 		}
-		unsigned end = slot == SLOT_OFF || n - i < 2 ? n : i + 2;
-		for (; i < end; i++) {
+		unsigned last = n - i < 2 ? n : i + 2;
+		for (; i < last; i++) {
 			IOReturn ret = ops[i].write ? write(ops[i].reg, ops[i].value) : read(ops[i].reg, ops[i].out);
 			if (ret != kIOReturnSuccess) {
 				IOLockUnlock(lock);
@@ -583,7 +575,7 @@ RK817::keyWork(thread_call_param_t p0, thread_call_param_t p1)
 	}
 	IOSimpleLockUnlock(sKeySink.lock);
 	IOLockLock(me->lock);
-	bool stop = me->keyStopping || held, detach = me->keyDetach, bound = me->keyController != NULL;
+	bool stop = me->stopping || held, detach = me->keyDetach, bound = me->keyController != NULL;
 	if (me->keyFresh && !detach) {
 		me->keyFresh = false;
 		me->keyFailed = false;
@@ -646,7 +638,7 @@ bool
 RK817::keyEnding(void)
 {
 	IOLockLock(lock);
-	bool ending = keyStopping;
+	bool ending = stopping;
 	IOLockUnlock(lock);
 	return ending;
 }
@@ -1216,26 +1208,21 @@ RK817::cpuSleepVsel(int value)
 
 /*
  * A suspend: the key work held, so the key and the RTC alarm stay armed,
- * the follow thread held, BOOST off, the PMIC's sleep mode set and the CPU
- * regulator's sleep VSEL off, all put back after the wake. Codec requests
- * are refused from its start until BOOST has read off for it, and served
- * from then on until the follow thread is let go. That thread is woken from
- * its long pause while it only keeps a switch off. With no switch to follow
- * or keep off they are served throughout, if leftOff says so. No suspend
- * while the key is off, since its interrupt is then masked with the
- * alarm's, or while a key or alarm edge waits for the work. Without a
- * follower there is none either while BOOST has not read off.
+ * BOOST off and the follower held, the PMIC's sleep mode set and the CPU
+ * regulator's sleep VSEL off, all put back after the wake. No suspend while
+ * the key is off, since its interrupt is then masked with the alarm's, or
+ * while a key or alarm edge waits for the work, or if BOOST does not read
+ * off. Codec requests are refused from its start until BOOST has read off
+ * for it, and served from then on. Without a BOOST to switch they are served
+ * throughout. Only the RG353V registers this.
  */
 bool
 RK817::boostSuspend(bool entering)
 {
 	if (entering) {
 		IOLockLock(lock);
-		RK817CodecSuspend(&codec);
-		if (leftOff()) {
-			RK817CodecHeld(&codec);
-		}
-		IOLockWakeup(lock, &codec, false);
+		RK817CodecSuspend(&codec, boostRule == BOOST_NONE);
+		IOLockWakeup(lock, &checkAt, false);
 		IOLockUnlock(lock);
 		keyHold(true);
 		if (keyCall != NULL) {
@@ -1258,33 +1245,9 @@ RK817::boostSuspend(bool entering)
 			IOLog("RK817: no suspend: a key or alarm event waits\n");
 			return false;
 		}
-		parkSeq = parkSeq % 0x7fffffffU + 1;
-		int32_t want = (int32_t)parkSeq;
-		os_atomic_store(&parkWant, (uint32_t)want, release);
-		suspendHeld = true;
-		if (unwatched) {
-			IOLockLock(lock);
-			bool off = switchesOff();
-			IOLockUnlock(lock);
-			if (!off) {
-				IOLog("RK817: no suspend: BOOST has not read off\n");
-				return false;
-			}
-		} else if ((following | offOnly) & 1U) {
-			int32_t done = 0;
-			for (int t = 0; done != want && done != -want && t < 2000 / FOLLOW_MS; t++) {
-				if (offOnly != 0) {
-					IOLockLock(lock);
-					IOLockWakeup(lock, &stopping, false);
-					IOLockUnlock(lock);
-				}
-				IOSleep(FOLLOW_MS);
-				done = os_atomic_load(&parkDone, acquire);
-			}
-			if (done != want) {
-				IOLog("RK817: BOOST not held for the suspend\n");
-				return false;
-			}
+		if (!park()) {
+			IOLog("RK817: no suspend: BOOST has not read off\n");
+			return false;
 		}
 		pmicArmed = pmicSleep(true);
 		if (pmicArmed && cpuAddr != 0) {
@@ -1310,7 +1273,11 @@ RK817::boostSuspend(bool entering)
 	pmicArmed = false;
 	IOLockLock(lock);
 	RK817CodecResume(&codec);
-	suspendHeld = false;
+	if (boostRule != BOOST_NONE) {
+		suspend = SUSPEND_NONE;
+		checkAt = 0;
+		IOLockWakeup(lock, &stopping, false);
+	}
 	IOLockUnlock(lock);
 	if (!back) {
 		IOLog("RK817: the sleep mode was not all put back\n");
@@ -1333,34 +1300,27 @@ RK817::keyHold(bool held)
 }
 
 /*
- * On the follow thread: BOOST off for the suspend want. 1 when done, -1 when
- * not. The thread turns it on again after the wake, as it follows the
- * charger. Codec requests are served from here on, unless that suspend has
- * been given up in the meantime.
+ * The follower asked to turn BOOST off and to leave it so until the suspend
+ * ends; true once BOOST has read off for this suspend.
  */
-int
-RK817::park(int32_t want)
+bool
+RK817::park(void)
 {
-	const struct RK817Switch *sw = &rk817Switches[0];
-	if (!((following | offOnly) & 1U)) {
-		return 1;
+	if (boostRule == BOOST_NONE) {
+		return true;
 	}
-	int state = switchState(sw);
-	if (offOnly & 1U) {
-		*sw->state = state;
-	}
-	if (state == 1 && turnOff(sw, " for a suspend") != 0) {
-		return -1;
-	}
-	if (state < 0) {
-		return -1;
-	}
+	uint64_t until;
+	clock_interval_to_deadline(PARK_MS, kMillisecondScale, &until);
 	IOLockLock(lock);
-	if (suspendHeld && (int32_t)os_atomic_load(&parkWant, relaxed) == want) {
-		RK817CodecHeld(&codec);
+	suspend = SUSPEND_ASKED;
+	checkAt = 0;
+	IOLockWakeup(lock, &stopping, false);
+	while (suspend == SUSPEND_ASKED && !stopping && mach_absolute_time() < until) {
+		IOLockSleepDeadline(lock, &suspend, until, THREAD_UNINT);
 	}
+	bool held = suspend == SUSPEND_HELD && !stopping;
 	IOLockUnlock(lock);
-	return 1;
+	return held;
 }
 
 bool
@@ -1449,7 +1409,7 @@ RK817::keyDrop(const char *why, bool gone)
 		}
 		clock_interval_to_deadline(keyRearmS, kSecondScale, &keyRearmAt);
 		IOLockLock(lock);
-		if (!keyStopping) {
+		if (!stopping) {
 			if (keyTouched) {
 				keyLater();
 			} else {
@@ -1471,7 +1431,7 @@ RK817::keyDrop(const char *why, bool gone)
 	keyDetach = false;
 	keyFailed = false;
 	keyRearmS = 0;
-	if ((keyController != NULL || keyTouched) && !keyStopping) {
+	if ((keyController != NULL || keyTouched) && !stopping) {
 		keyKick();
 	}
 	IOLockUnlock(lock);
@@ -1480,16 +1440,15 @@ RK817::keyDrop(const char *why, bool gone)
 }
 
 /*
- * The key work ended: no notices taken, slot waits woken and the running
- * call waited for; again as halt, restart and stop come.
+ * The key work ended, after endThreads: no notices taken and the running
+ * call waited for.
  */
 void
 RK817::keyQuiesce(void)
 {
 	IOLockLock(lock);
-	keyStopping = true;
-	IOLockWakeup(lock, &stopping, false);
 	IONotifier *published = keyNotifier, *gone = keyGoneNotifier;
+	thread_call_t call = keyCall;
 	keyNotifier = keyGoneNotifier = NULL;
 	IOLockUnlock(lock);
 	if (published != NULL) {
@@ -1498,8 +1457,8 @@ RK817::keyQuiesce(void)
 	if (gone != NULL) {
 		gone->remove();
 	}
-	if (keyCall != NULL) {
-		thread_call_cancel_wait(keyCall);
+	if (call != NULL) {
+		thread_call_cancel_wait(call);
 	}
 }
 
@@ -1524,7 +1483,7 @@ RK817::keyFinish(void)
 		keyCall = NULL;
 	}
 	IOLockLock(lock);
-	bool off = switchesOff();
+	bool off = boostOff();
 	if (keyTouched && off && write(PMIC_INT_MSK0, 0xff) == kIOReturnSuccess) {
 		keyTouched = false;
 	}
@@ -1543,19 +1502,18 @@ RK817::keyFinish(void)
 	OSSafeReleaseNULL(keyController);
 }
 
-IOReturn
-RK817::setSwitch(const struct RK817Switch *sw, bool on)
-{
-	uint8_t v = (uint8_t)((1U << (sw->bit + 4)) | (on ? 1U << sw->bit : 0));
-	return bus->writeRegisters(address, sw->reg, &v, 1);
-}
-
-/* The switch as its enable register reads: 1 on, 0 off, -1 unknown. */
+/*
+ * BOOST's and the OTG switch's enables as they read, 0 when both are off,
+ * -1 when they do not read. Under lock, as all that follows about BOOST.
+ */
 int
-RK817::switchState(const struct RK817Switch *sw)
+RK817::readBoost(void)
 {
 	uint8_t v;
-	return read(sw->reg, &v) == kIOReturnSuccess ? (v >> sw->bit) & 1 : -1;
+	clock_interval_to_deadline(LOOK_MS, kMillisecondScale, &lookAt);
+	int on = read(PMIC_POWER_EN3, &v) == kIOReturnSuccess ? v & (EN3_BOOST | EN3_OTG) : -1;
+	os_atomic_store(&sBoost, on > 0 ? 1 : on, relaxed);
+	return on;
 }
 
 /*
@@ -1601,124 +1559,145 @@ RK817::checkPower(void)
 }
 
 /*
- * The switch's state, read back after a write or read before one that was
- * not needed, kept in sw->state. A change is logged with why after it, and
- * a write that did not take once, until the switch reads as wanted.
+ * BOOST and the OTG switch turned off, unless they read off already; true
+ * once they do. A write that does not read back off is tried again at once,
+ * three tries in all. charger says it is for the charger: the first reading
+ * since BOOST was last turned on then says whether the OTG switch was on. One
+ * that came back less than OTG_OWN_MS ago counts as off.
+ */
+bool
+RK817::turnOff(const char *why, bool charger)
+{
+	int on, tries = 0;
+	for (;; tries++) {
+		on = readBoost();
+		if (charger && !charged && on >= 0) {
+			charged = true;
+			otgWasOn = (on & EN3_OTG) && mach_absolute_time() >= otgOwnUntil;
+		}
+		if (on == 0 || tries == FOLLOW_TRIES) {
+			break;
+		}
+		write(PMIC_POWER_EN3, (EN3_BOOST | EN3_OTG) << EN3_WRITE);
+	}
+	if (on == 0) {
+		if (tries != 0) {
+			IOLog("RK817: BOOST turned off%s\n", why);
+		}
+		failing = false;
+	} else if (!failing) {
+		IOLog("RK817: BOOST did not turn off\n");
+		failing = true;
+	}
+	return on == 0;
+}
+
+/*
+ * BOOST turned on, if the charger's USB power, read again just before the
+ * write, is still absent. It is read once more just after: if it has come in
+ * between, BOOST is turned off at once.
  */
 void
-RK817::settle(const struct RK817Switch *sw, int state, bool on, bool wrote, const char *why)
+RK817::turnOn(void)
 {
-	uint32_t bit = 1U << (unsigned)(sw - rk817Switches);
-	*sw->state = state;
-	if (state == (on ? 1 : 0)) {
-		if (wrote) {
-			IOLog("RK817: %s turned %s%s\n", sw->node, on ? "on" : "off", why);
-		}
-		failing &= ~bit;
-	} else if (wrote && !(failing & bit)) {
-		IOLog("RK817: %s did not turn %s\n", sw->node, on ? "on" : "off");
-		failing |= bit;
-	}
-}
-
-/*
- * The switch turned off, unless it reads off already. A write that does
- * not read back off is tried again at once, three tries in all.
- */
-int
-RK817::turnOff(const struct RK817Switch *sw, const char *why)
-{
-	int state = switchState(sw);
-	bool wrote = false;
-	for (int tries = 0; state != 0 && tries < FOLLOW_TRIES; tries++) {
-		wrote = true;
-		setSwitch(sw, false);
-		state = switchState(sw);
-	}
-	settle(sw, state, false, wrote, why);
-	return state;
-}
-
-/*
- * The switch turned on, unless it reads on already or cannot be read, and
- * only while the charger's USB power, read again just before the write,
- * is still absent. The write is made under lock, and not once stop has
- * begun, so none follows stop. The switch's state is unknown from the
- * write until it reads back. That power is read once more just after:
- * if it has come in between, the switch is turned off at once.
- */
-int
-RK817::turnOn(const struct RK817Switch *sw)
-{
-	int state = switchState(sw);
-	if (state != 0 || checkPower() != 0) {
-		settle(sw, state, true, false, "");
-		return state;
-	}
-	IOLockLock(lock);
-	bool stopped = stopping;
-	if (!stopped) {
-		setSwitch(sw, true);
-		*sw->state = -1;
-	}
-	IOLockUnlock(lock);
-	if (stopped) {
-		settle(sw, state, true, false, "");
-		return state;
-	}
-	if (checkPower() == 1) {
-		return turnOff(sw, ": the charger has USB power");
-	}
-	settle(sw, switchState(sw), true, true, "");
-	return *sw->state;
-}
-
-/*
- * The switches that follow the charger's USB power turned off, as nothing
- * follows it any more. One that does not read back off is tried again
- * every 50 ms for UNFOLLOW_MS, and logged if it still does not.
- */
-void
-RK817::unfollow(const char *why)
-{
-	for (unsigned i = 0; i < SWITCHES; i++) {
-		const struct RK817Switch *sw = &rk817Switches[i];
-		if (!((following | offOnly) & (1U << i))) {
-			continue;
-		}
-		uint64_t until;
-		clock_interval_to_deadline(UNFOLLOW_MS, kMillisecondScale, &until);
-		int state = turnOff(sw, why);
-		while (state != 0 && mach_absolute_time() < until) {
-			IOSleep(FOLLOW_MS);
-			state = turnOff(sw, why);
-		}
-		if (state != 0) {
-			IOLog("RK817: %s DID NOT TURN OFF in 2 s. Nothing follows the charger's USB power now, and %s may run "
-			    "with it.\n", sw->node, sw->node);
-		}
-	}
-	following = 0;
-}
-
-/*
- * On the battery's thread, once in each of its rounds: while no follower
- * could be started, the switches that do not read off are turned off. As
- * the follower, it leaves the bus alone in a suspend.
- */
-void
-RK817::keepOff(void)
-{
-	if (!unwatched) {
+	if (checkPower() != 0) {
 		return;
 	}
-	IOLockLock(lock);
-	for (unsigned i = 0; i < SWITCHES && !suspendHeld && !codec.suspended; i++) {
-		if (offOnly & (1U << i)) {
-			turnOff(&rk817Switches[i], ": nothing follows the charger's USB power");
+	uint8_t bits = charged && otgWasOn ? EN3_BOOST | EN3_OTG : EN3_BOOST;
+	if (bits & EN3_OTG) {
+		clock_interval_to_deadline(OTG_OWN_MS, kMillisecondScale, &otgOwnUntil);
+	}
+	write(PMIC_POWER_EN3, (uint8_t)(bits << EN3_WRITE | bits));
+	if (checkPower() == 1) {
+		charged = false;
+		turnOff(": the charger has USB power", true);
+		return;
+	}
+	int on = readBoost();
+	if (on > 0 && (on & EN3_BOOST)) {
+		IOLog("RK817: BOOST turned on\n");
+		charged = false;
+		failing = false;
+	} else if (!failing) {
+		IOLog("RK817: BOOST did not turn on\n");
+		failing = true;
+	}
+}
+
+/*
+ * One check, by the follower, and by start before there is one. POWER_EN3
+ * is read when BOOST is not known to be as it should, and LOOK_MS after it
+ * was last read. booted says that BOOST may be turned on.
+ */
+void
+RK817::check(bool booted)
+{
+	if (boostRule == BOOST_KEPT_OFF) {
+		if (!turnOff(": it is kept off")) {
+			checkPower();
+		}
+		return;
+	}
+	int usb = checkPower();
+	uint64_t now = mach_absolute_time();
+	bool look = now >= lookAt;
+	if (usb == 1 || (usb < 0 && now >= blindUntil)) {
+		if (sBoost != 0 || look) {
+			turnOff(usb == 1 ? ": the charger has USB power" : ": the charger's status cannot be read", true);
+		}
+	} else if (look || (usb == 0 && booted && sBoost != 1)) {
+		int on = readBoost();
+		if (usb == 0 && booted && on >= 0 && !(on & EN3_BOOST)) {
+			turnOn();
 		}
 	}
-	IOLockUnlock(lock);
+}
+
+/* BOOST turned off as the follower ends, tried again every 50 ms for UNFOLLOW_MS with the lock let go. */
+void
+RK817::unfollow(void)
+{
+	uint64_t until;
+	clock_interval_to_deadline(UNFOLLOW_MS, kMillisecondScale, &until);
+	bool off = turnOff(ending);
+	while (!off && mach_absolute_time() < until) {
+		IOLockUnlock(lock);
+		IOSleep(FOLLOW_MS);
+		IOLockLock(lock);
+		off = turnOff(ending);
+	}
+	if (!off) {
+		IOLog("RK817: BOOST DID NOT TURN OFF in 2 s. Nothing follows the charger's USB power now, and BOOST may run "
+		    "with it.\n");
+	}
+}
+
+/*
+ * The follower started. start has counted it in threads already, so a halt
+ * waits for BOOST meanwhile. Until it runs, start keeps BOOST off itself.
+ */
+void
+RK817::startFollower(void)
+{
+	for (bool first = true; !RKStartThread(this, &RK817::follow, "RK817 follow"); first = false) {
+		if (first) {
+			IOLog("RK817: no thread to follow the charger's USB power yet\n");
+		}
+		IOLockLock(lock);
+		bool end = stopping;
+		if (end) {
+			unfollow();
+			threads--;
+			IOLockWakeup(lock, &threads, false);
+		} else {
+			turnOff(": nothing follows the charger's USB power yet");
+		}
+		IOLockUnlock(lock);
+		if (end) {
+			return;
+		}
+		IOSleep(FOLLOW_MS);
+	}
 }
 
 /* Runs fn on a new thread named name, counted until it calls threadDone. */
@@ -1738,20 +1717,15 @@ RK817::startThread(void (*fn)(void *, wait_result_t), const char *name)
 	return false;
 }
 
-/*
- * Waits ms, or less once stop has begun; false once it has. A wakeup for
- * the key work does not end the wait, so battery polls stay 5 s apart.
- */
+/* Waits ms, or less once stop has begun; false once it has. */
 bool
 RK817::pause(uint32_t ms)
 {
+	uint64_t deadline;
+	clock_interval_to_deadline(ms, kMillisecondScale, &deadline);
 	IOLockLock(lock);
-	if (!stopping && ms != 0) {
-		uint64_t deadline;
-		clock_interval_to_deadline(ms, kMillisecondScale, &deadline);
-		while (!stopping && mach_absolute_time() < deadline) {
-			IOLockSleepDeadline(lock, &stopping, deadline, THREAD_UNINT);
-		}
+	while (!stopping && mach_absolute_time() < deadline) {
+		IOLockSleepDeadline(lock, &stopping, deadline, THREAD_UNINT);
 	}
 	bool go = !stopping;
 	IOLockUnlock(lock);
@@ -1759,25 +1733,20 @@ RK817::pause(uint32_t ms)
 }
 
 /*
- * The follower's pause, as pause. checked says that a check was made since
- * the last one. The codec's slot is open in it if that check read no USB
- * power and no switch is unknown. Requests that wait look again as it begins.
+ * The follower's wait under lock until its next check is due, in ms or as
+ * checkAt is set to 0. Others use the bus then. The codec's slot is open in
+ * it if the check before it could read BOOST, and read no USB power.
  */
-bool
-RK817::followPause(uint32_t ms, bool checked)
+void
+RK817::followPause(uint32_t ms)
 {
-	IOLockLock(lock);
-	if (!stopping && ms != 0) {
-		uint64_t deadline;
-		clock_interval_to_deadline(ms, kMillisecondScale, &deadline);
-		RK817CodecPause(&codec, checked && lastUsb == 0 && switchesKnown(), deadline, codecBurst);
-		IOLockWakeup(lock, &codec, false);
-		IOLockSleepDeadline(lock, &stopping, deadline, THREAD_UNINT);
+	clock_interval_to_deadline(ms, kMillisecondScale, &checkAt);
+	RK817CodecPause(&codec, lastUsb == 0 && sBoost >= 0, checkAt, codecBurst);
+	IOLockWakeup(lock, &checkAt, false);
+	while (!stopping && suspend != SUSPEND_ASKED && !checkDue()) {
+		IOLockSleepDeadline(lock, &stopping, checkAt, THREAD_UNINT);
 	}
-	RK817CodecCheck(&codec);
-	bool go = !stopping;
-	IOLockUnlock(lock);
-	return go;
+	checkAt = 0;
 }
 
 /* A thread's last call: stop may go on, and the thread's reference is released. */
@@ -1792,82 +1761,56 @@ RK817::threadDone(void)
 }
 
 /*
- * From start until stop, the charger's USB power is read every 50 ms for
- * the switches that follow it. While the charger has it, they are turned
- * off at once. So they are once its status has gone unread for BLIND_MS,
- * from the start of the first check that could not read it: a check stops
- * reading once a failed read finds that time passed, and they are turned
- * off in the same pass. One check that cannot read it leaves them as they
- * are. While a check reads no USB power, they are turned on, from the boot
- * volume on or a minute after start. Their states are read again every
- * second. They are turned off before this thread ends, so stop does not
- * leave them on unwatched while it waits for the battery's thread. A switch
- * kept off is only turned off, and its state is read in every check. While
- * no switch follows the charger's USB power and every switch kept off reads
- * off, the checks come every second.
+ * The follower. It holds the lock but in its pauses and while it looks for
+ * the boot volume, and a check is due then, so nobody sees half a check. A
+ * BOOST that is kept off and reads off is looked at every LOOK_MS. Held for
+ * a suspend, it makes no check. It turns BOOST off before it ends.
  */
 void
 RK817::follow(void *arg, wait_result_t wr)
 {
 	(void)wr;
 	RK817 *me = (RK817 *)arg;
-	bool booted = false, checked = false;
-	uint32_t wait = 0;
-	uint64_t giveUp, nextSecond = 0;
+	bool booted = me->boostRule != BOOST_FOLLOWS;
+	uint64_t giveUp, askAt = 0;
 	clock_interval_to_deadline(60000, kMillisecondScale, &giveUp);
-	while (me->followPause(wait, checked)) {
-		wait = FOLLOW_MS;
-		checked = false;
-		if (me->suspendHeld) {
-			int32_t want = (int32_t)os_atomic_load(&me->parkWant, acquire);
-			int32_t done = os_atomic_load(&me->parkDone, relaxed);
-			if (want != done && want != -done) {
-				os_atomic_store(&me->parkDone, me->park(want) == 1 ? want : -want, release);
+	IOLockLock(me->lock);
+	while (!me->stopping) {
+		if (me->suspend == SUSPEND_ASKED) {
+			me->suspend = me->turnOff(" for a suspend") ? SUSPEND_HELD : SUSPEND_REFUSED;
+			IOLockWakeup(me->lock, &me->suspend, false);
+		}
+		if (me->suspend == SUSPEND_HELD) {
+			RK817CodecHeld(&me->codec);
+			me->checkAt = UINT64_MAX;
+			IOLockWakeup(me->lock, &me->checkAt, false);
+			while (me->suspend == SUSPEND_HELD && !me->stopping) {
+				IOLockSleep(me->lock, &me->stopping, THREAD_UNINT);
 			}
+			me->checkAt = 0;
 			continue;
 		}
-		bool second = mach_absolute_time() >= nextSecond, now = false;
-		if (second) {
-			clock_interval_to_deadline(1000, kMillisecondScale, &nextSecond);
-		}
-		if (second && !booted) {
-			booted = now = RKWaitForBootVolume(0);
+		me->check(booted);
+		if (!booted && mach_absolute_time() >= askAt) {
+			IOLockUnlock(me->lock);
+			booted = RKWaitForBootVolume(0);
 			if (!booted && mach_absolute_time() >= giveUp) {
 				IOLog("RK817: no boot volume within a minute\n");
-				booted = now = true;
+				booted = true;
 			}
-		}
-		int usb = me->checkPower();
-		bool blind = usb < 0 && mach_absolute_time() >= me->blindUntil;
-		for (unsigned i = 0; i < SWITCHES; i++) {
-			const struct RK817Switch *sw = &rk817Switches[i];
-			if (!((me->following | me->offOnly) & (1U << i))) {
-				continue;
-			}
-			if (me->offOnly & (1U << i)) {
-				*sw->state = me->switchState(sw);
-				if (*sw->state != 0) {
-					me->turnOff(sw, ": it is not always on in the device tree");
+			clock_interval_to_deadline(1000, kMillisecondScale, &askAt);
+			IOLockLock(me->lock);
+			if (booted) {
+				if (me->lastUsb == 1 && sBoost == 0) {
+					IOLog("RK817: BOOST left off: the charger has USB power\n");
 				}
 				continue;
 			}
-			if ((usb == 1 || blind) && (*sw->state != 0 || second)) {
-				me->turnOff(sw, usb == 1 ? ": the charger has USB power" : ": the charger's status cannot be read");
-			} else if (usb == 0 && booted && (*sw->state != 1 || second)) {
-				me->turnOn(sw);
-			} else if (second) {
-				*sw->state = me->switchState(sw);
-			}
-			if (now && usb == 1 && *sw->state == 0) {
-				IOLog("RK817: %s left off: the charger has USB power\n", sw->node);
-			}
 		}
-		checked = true;
-		if (me->following == 0 && me->switchesOff()) {
-			wait = KEPT_OFF_MS;
-		}
+		me->followPause(me->boostRule == BOOST_KEPT_OFF && sBoost == 0 ? LOOK_MS : FOLLOW_MS);
 	}
-	me->unfollow(me->ending);
+	me->unfollow();
+	IOLockUnlock(me->lock);
 	me->threadDone();
 }
 
@@ -1968,7 +1911,7 @@ static int
 sysctl_boost SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
-	int value = sBoost;
+	int value = os_atomic_load(&sBoost, relaxed);
 	return sysctl_io_number(req, value, sizeof(value), NULL, NULL);
 }
 
@@ -2041,7 +1984,7 @@ BAT_OID(vcalib1, BAT_VCALIB1, "VCALIB1, the voltage code at the gauge's second r
 BAT_OID(ioffset, BAT_IOFFSET, "IOFFSET, the gauge's current offset");
 BAT_OID(cal_offset, BAT_CAL_OFFSET, "CAL_OFFSET, the board's current offset");
 SYSCTL_OID_MANUAL(_hw_battery, OID_AUTO, boost, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, sysctl_boost, "I",
-    "1: BOOST, the host USB-C socket's 5 V, is on, as POWER_EN3 reads back; 0: off; -1: unknown");
+    "1: BOOST, the host USB-C socket's 5 V, or its OTG switch is on, as POWER_EN3 reads back; 0: off; -1: unknown");
 BAT_SCALE(scale_vref0_mv, sVref0, SCALE_MILLIVOLT, "mV that VCALIB0 stands for, measured; 0 with scale_vref1_mv: 4600 mV per 65536 codes");
 BAT_SCALE(scale_vref1_mv, sVref1, SCALE_MILLIVOLT, "mV that VCALIB1 stands for");
 BAT_SCALE(scale_current_nv, sCurrentStep, SCALE_NANOVOLT, "nV across the sense resistor per BAT_CUR step");
@@ -2137,6 +2080,19 @@ RK817::ocvCharge(int millivolt)
 	return -1;
 }
 
+/* One transfer of a battery poll, under lock once no check is due. */
+IOReturn
+RK817::pollRead(uint8_t reg, uint8_t *data, uint32_t length)
+{
+	IOLockLock(lock);
+	while (!stopping && checkDue()) {
+		IOLockSleep(lock, &checkAt, THREAD_UNINT);
+	}
+	IOReturn ret = stopping ? kIOReturnOffline : bus->readRegisters(address, reg, data, length);
+	IOLockUnlock(lock);
+	return ret;
+}
+
 /*
  * One poll of the charger's state, and of the gauge with gauge; false if
  * the state does not read. A gauge reading that gives a charge keeps it
@@ -2154,7 +2110,7 @@ RK817::batteryPoll(bool gauge)
 	if (gauge) {
 		gaugeUntil = 0;
 	}
-	if (read(PMIC_CHRG_STS, &chrg) != kIOReturnSuccess || read(PMIC_SYS_STS, &sys) != kIOReturnSuccess) {
+	if (pollRead(PMIC_CHRG_STS, &chrg, 1) != kIOReturnSuccess || pollRead(PMIC_SYS_STS, &sys, 1) != kIOReturnSuccess) {
 		return false;
 	}
 	int state = (chrg >> 4) & 7;
@@ -2175,9 +2131,9 @@ RK817::batteryPoll(bool gauge)
 	v[BAT_STATE] = state;
 
 	uint8_t cfg, g[14], cal[8];
-	if (gauge && read(GG_ADC_CONFIG0, &cfg) == kIOReturnSuccess &&
-	    bus->readRegisters(address, GG_Q_PRES, g, sizeof(g)) == kIOReturnSuccess &&
-	    bus->readRegisters(address, GG_CAL_OFFSET, cal, sizeof(cal)) == kIOReturnSuccess) {
+	if (gauge && pollRead(GG_ADC_CONFIG0, &cfg, 1) == kIOReturnSuccess &&
+	    pollRead(GG_Q_PRES, g, sizeof(g)) == kIOReturnSuccess &&
+	    pollRead(GG_CAL_OFFSET, cal, sizeof(cal)) == kIOReturnSuccess) {
 		v[BAT_GAUGE] = (cfg & ADC_CONFIG0_GG_EN) || (cfg & (ADC_CONFIG0_BAT_VOL | ADC_CONFIG0_BAT_CUR)) ==
 		    (ADC_CONFIG0_BAT_VOL | ADC_CONFIG0_BAT_CUR);
 		v[BAT_RAW_CHARGE] = (int)OSReadBigInt32(g, 0);
@@ -2223,7 +2179,7 @@ RK817::batteryPoll(bool gauge)
 
 		if (!gaugeLogged) {
 			uint8_t otp[8];
-			bool haveOTP = bus->readRegisters(address, GG_VOL_ADC_B, otp, sizeof(otp)) == kIOReturnSuccess;
+			bool haveOTP = pollRead(GG_VOL_ADC_B, otp, sizeof(otp)) == kIOReturnSuccess;
 			IOLog("RK817: gauge: ADC_CONFIG0 0x%02x, BAT_VOL %d, BAT_CUR %d, Q_PRES %d, VCALIB0 %d, VCALIB1 %d, "
 			    "IOFFSET %d, CAL_OFFSET %d, VOL_ADC_B 0x%08x, CUR_ADC_K 0x%08x\n", cfg, v[BAT_RAW_VOLTAGE],
 			    v[BAT_RAW_CURRENT], v[BAT_RAW_CHARGE], v[BAT_VCALIB0], v[BAT_VCALIB1], v[BAT_IOFFSET],
@@ -2245,21 +2201,6 @@ RK817::batteryPoll(bool gauge)
 	};
 	battery->report(&r);
 	return true;
-}
-
-/* A poll as batteryPoll's. While BOOST may be on, no codec burst begins until it ends. */
-bool
-RK817::pollBattery(bool gauge)
-{
-	IOLockLock(lock);
-	codec.polling = true;
-	IOLockUnlock(lock);
-	bool polled = batteryPoll(gauge);
-	IOLockLock(lock);
-	codec.polling = false;
-	IOLockWakeup(lock, &codec, false);
-	IOLockUnlock(lock);
-	return polled;
 }
 
 /*
@@ -2310,7 +2251,7 @@ RK817::batteryStart(void)
 	sBattery[BAT_DESIGN] = (int)(designMicroAh / 1000);
 	smoothedCharge = -1;
 	battery->setDesign(designMicroAh / 1000);
-	pollBattery(true);
+	batteryPoll(true);
 	battery->registerService();
 	for (unsigned i = 0; i < sizeof(sBatteryOIDs) / sizeof(sBatteryOIDs[0]); i++) {
 		sysctl_register_oid(sBatteryOIDs[i]);
@@ -2334,16 +2275,12 @@ RK817::batteryThread(void *arg, wait_result_t wr)
 	bool found = false;
 	for (int s = 0; s < 60 && !found && me->pause(0); s++) {
 		found = RKWaitForBootVolume(1);
-		me->keepOff();
 	}
 	if (me->pause(0)) {
 		me->batteryStart();
 	}
-	for (uint32_t n = 1; (me->battery != NULL || me->unwatched) && me->pause(5000); n++) {
-		me->keepOff();
-		if (me->battery != NULL) {
-			me->guard(me->pollBattery(n % 6 == 0));
-		}
+	for (uint32_t n = 1; me->battery != NULL && me->pause(5000); n++) {
+		me->guard(me->batteryPoll(n % 6 == 0));
 	}
 	me->threadDone();
 }
@@ -2368,79 +2305,54 @@ RK817::ldo(IORegistryEntry *node)
 	return n;
 }
 
-/*
- * True while each switch that follows the charger's USB power or is kept
- * off read off last. turnOn marks a switch unknown as it writes it, under
- * lock, so the switches stay off while a caller that found them off holds
- * the lock.
- */
+/* Under lock: true while BOOST read off last, or is not the driver's to switch. */
 bool
-RK817::switchesOff(void)
+RK817::boostOff(void) const
 {
-	for (unsigned i = 0; i < SWITCHES; i++) {
-		if (((following | offOnly) & (1U << i)) && *rk817Switches[i].state != 0) {
-			return false;
-		}
-	}
-	return true;
+	return boostRule == BOOST_NONE || sBoost == 0;
 }
 
-/* True while no switch that follows the USB power or is kept off is unknown, as while turnOn writes it. */
+/* Under lock: true while the follower is about to check. Everybody else leaves the bus alone until &checkAt is woken. */
 bool
-RK817::switchesKnown(void)
+RK817::checkDue(void) const
 {
-	for (unsigned i = 0; i < SWITCHES; i++) {
-		if (((following | offOnly) & (1U << i)) && *rk817Switches[i].state < 0) {
-			return false;
-		}
-	}
-	return true;
+	return mach_absolute_time() >= checkAt;
 }
 
 /*
- * True when there is no follower, as no switch follows the charger's USB
- * power or is kept off or as it could not be started, and each switch that
- * it would have has read off last. keepOff looks at none in a suspend.
- */
-bool
-RK817::leftOff(void)
-{
-	for (unsigned i = 0; i < SWITCHES; i++) {
-		if ((followed & (1U << i)) && *rk817Switches[i].state != 0) {
-			return false;
-		}
-	}
-	return unwatched || (following | offOnly) == 0;
-}
-
-/*
- * Under lock, when a call may make LDO transfers: SLOT_OFF at once while
- * the switches that follow the charger's USB power read off; SLOT_BOOST,
- * for two one-byte transfers at most, while BOOST reads on, the last check
- * read no USB power and no switch is unknown, once LDO_SLOT_MS have passed
- * since the last such slot began, waited for with the lock let go;
- * SLOT_NONE otherwise, once stop has begun, and for key work, which gives
- * keyEnd, once it is ending or keyEnd has passed.
+ * Under lock, when a call may make transfers, once no check is due:
+ * SLOT_OFF at once while BOOST reads off; SLOT_BOOST, for two one-byte
+ * transfers at most, while BOOST reads on and the last check read no USB
+ * power, once LDO_SLOT_MS have passed since the last such slot began;
+ * SLOT_NONE otherwise, once stop has begun, and once end, if given, has
+ * passed. It waits with the lock let go.
  */
 int
-RK817::ldoSlot(uint64_t keyEnd)
+RK817::ldoSlot(uint64_t end)
 {
 	for (;;) {
-		if (stopping || (keyEnd != 0 && (keyStopping || mach_absolute_time() >= keyEnd))) {
+		uint64_t now = mach_absolute_time(), wake = end;
+		if (stopping || (end != 0 && now >= end)) {
 			return SLOT_NONE;
 		}
-		if (switchesOff()) {
-			return SLOT_OFF;
+		if (!checkDue()) {
+			if (boostOff()) {
+				return SLOT_OFF;
+			}
+			if (lastUsb != 0 || sBoost < 0) {
+				return SLOT_NONE;
+			}
+			if (now >= ldoSlotNext) {
+				clock_interval_to_deadline(LDO_SLOT_MS, kMillisecondScale, &ldoSlotNext);
+				return SLOT_BOOST;
+			}
+			wake = end != 0 && end < ldoSlotNext ? end : ldoSlotNext;
 		}
-		if (lastUsb != 0 || !switchesKnown()) {
-			return SLOT_NONE;
+		if (wake != 0) {
+			IOLockSleepDeadline(lock, &checkAt, wake, THREAD_UNINT);
+		} else {
+			IOLockSleep(lock, &checkAt, THREAD_UNINT);
 		}
-		if (mach_absolute_time() >= ldoSlotNext) {
-			clock_interval_to_deadline(LDO_SLOT_MS, kMillisecondScale, &ldoSlotNext);
-			return SLOT_BOOST;
-		}
-		IOLockSleepDeadline(lock, &stopping, keyEnd != 0 && keyEnd < ldoSlotNext ? keyEnd : ldoSlotNext,
-		    THREAD_UNINT);
 	}
 }
 
@@ -2636,12 +2548,12 @@ RK817::voteBuck2(IORegistryEntry *node, const struct PieRegulatorVoteRequest *in
 }
 
 /*
- * A codec request, one transfer under lock: at once while the switches that
- * follow the charger's USB power read off, else in the codec's own slot, as
- * RK817Codec.h says, waited for with the lock let go for CODEC_WAIT_MS at
- * most. Stop, halt, restart and a suspend end the wait. In a suspend a
- * request is served or refused at once, as boostSuspend says. The caller's
- * request is copied, so that the registers checked are the registers used.
+ * A codec request, one transfer under lock, once no check is due: at once
+ * while BOOST reads off, else in the codec's own slot, as RK817Codec.h says,
+ * waited for with the lock let go for CODEC_WAIT_MS at most. Stop, halt,
+ * restart and a suspend end the wait. In a suspend a request is served or
+ * refused at once, as boostSuspend says. The caller's request is copied, so
+ * that the registers checked are the registers used.
  */
 IOReturn
 RK817::codecRegisters(struct PieRK817CodecRequest *request)
@@ -2658,8 +2570,8 @@ RK817::codecRegisters(struct PieRK817CodecRequest *request)
 	clock_interval_to_deadline(CODEC_WAIT_MS, kMillisecondScale, &end);
 	IOLockLock(lock);
 	enum RK817CodecStep step;
-	while ((step = RK817CodecNext(&codec, stopping, switchesOff(), mach_absolute_time(), end)) == RK817CodecWait) {
-		IOLockSleepDeadline(lock, &codec, end, THREAD_UNINT);
+	while ((step = RK817CodecNext(&codec, stopping, checkDue(), boostOff(), mach_absolute_time(), end)) == RK817CodecWait) {
+		IOLockSleepDeadline(lock, &checkAt, end, THREAD_UNINT);
 	}
 	IOReturn ret = step == RK817CodecBusy ? kIOReturnBusy : kIOReturnNotReady;
 	if (step == RK817CodecGo) {
@@ -2700,11 +2612,10 @@ RK817::callPlatformFunction(const OSSymbol *name, bool wait, void *node, void *m
  * The LDOs' registers are read at start and kept, and getVoltage answers
  * from them. setVoltage writes and reads back. A call's transfers, and
  * reads that refill an LDO's registers once a transfer has failed, are
- * made under lock in a slot that ldoSlot gives: at once while the switches
- * that follow the charger's USB power read off, and while BOOST is on and
- * the charger has no USB power, in slots of two one-byte transfers at
- * least 250 ms apart. So within BOOST's bound they and the key's delay the
- * follower by at most one such slot. A call that gets no slot is refused with
+ * made under lock in a slot that ldoSlot gives: at once while BOOST reads
+ * off, and while BOOST is on and the charger has no USB power, in slots of
+ * two one-byte transfers at least 250 ms apart. So within BOOST's bound they
+ * and the key's delay the follower by at most one such slot. A call that gets no slot is refused with
  * kIOReturnBusy, and so is one whose refill fails. A write that waited for
  * its slot checks the copy again: one that another call cleared meanwhile
  * is read again in the slot while BOOST is off, and the call is refused
@@ -2854,6 +2765,54 @@ RK817::logLDOs(bool tried)
 
 #pragma mark IOService
 
+/* False if the children of parent cannot be walked. Else child is the one named name, retained, or NULL. */
+static bool
+childNamed(IORegistryEntry *parent, const char *name, IORegistryEntry **child)
+{
+	OSIterator *it = parent->getChildIterator(gIODTPlane);
+	*child = NULL;
+	if (it == NULL) {
+		return false;
+	}
+	do {
+		OSSafeReleaseNULL(*child);
+		it->reset();
+		for (OSObject *o; *child == NULL && (o = it->getNextObject()) != NULL;) {
+			IORegistryEntry *e = OSDynamicCast(IORegistryEntry, o);
+			const char *n = e != NULL ? e->getName(gIODTPlane) : NULL;
+			if (n != NULL && strcmp(n, name) == 0) {
+				*child = e;
+				e->retain();
+			}
+		}
+	} while (*child == NULL && !it->isValid());
+	it->release();
+	return true;
+}
+
+/* The rule for BOOST in the device tree. A walk that fails is not taken for a missing node. */
+static uint8_t
+findBoost(IORegistryEntry *pmic)
+{
+	for (int tries = 0; tries < WALK_TRIES; tries++) {
+		if (tries != 0) {
+			IOSleep(WALK_RETRY_MS);
+		}
+		IORegistryEntry *regulators = NULL, *node = NULL;
+		bool walked = childNamed(pmic, "regulators", &regulators) &&
+		    (regulators == NULL || childNamed(regulators, "BOOST", &node));
+		uint8_t rule = node == NULL ? BOOST_NONE : node->getProperty("regulator-always-on") != NULL ?
+		    BOOST_FOLLOWS : BOOST_KEPT_OFF;
+		OSSafeReleaseNULL(node);
+		OSSafeReleaseNULL(regulators);
+		if (walked) {
+			return rule;
+		}
+	}
+	IOLog("RK817: the device tree cannot be walked for BOOST\n");
+	return BOOST_KEPT_OFF;
+}
+
 bool
 RK817::start(IOService *provider)
 {
@@ -2903,56 +2862,43 @@ RK817::start(IOService *provider)
 		IOLog("RK817: %s at 0x%02x, version %u; POWER_EN3 0x%02x, SYS_STS 0x%02x, CHRG_STS 0x%02x\n",
 		    provider->getName(), address, id[1] & 0xf, en3, sys, chrg);
 	}
+
+	/*
+	 * BOOST first: turned off now if it must be, before anything else is
+	 * done. start counts as the follower from before a halt can be told of
+	 * until there is one. Nothing else calls in before that but that notice:
+	 * the service is not registered, and the key work, the battery's thread
+	 * and the suspend and power-off hooks come later.
+	 */
+	boostRule = findBoost(provider);
+	IOLockLock(lock);
+	if (boostRule == BOOST_NONE) {
+		checkAt = UINT64_MAX;
+	} else {
+		check(false);
+		threads++;
+	}
+	IOLockUnlock(lock);
+	haltNotifier = registerPrioritySleepWakeInterest(&RK817::haltRestart, this);
+	if (haltNotifier == NULL) {
+		IOLog("RK817: no notice of halt or restart; its threads run on through them\n");
+		boostRule = boostRule == BOOST_NONE ? BOOST_NONE : BOOST_KEPT_OFF;
+	}
+	if (boostRule == BOOST_KEPT_OFF) {
+		IOLog("RK817: BOOST is kept off%s\n", sBoost == 0 ? "" : ", but has not read off yet");
+	}
 	setInputLimit();
 
 	/*
-	 * A switch that must follow the charger's USB power is turned off now if
-	 * the charger has it, and followed whatever its state reads. BOOST, if
-	 * its node is there but not always on, is turned off, and turned off
-	 * again whenever it does not read off.
-	 */
-	IORegistryEntry *regulators = RKChildNamed(provider, "regulators");
-	int usb = checkPower();
-	for (unsigned i = 0; i < SWITCHES; i++) {
-		const struct RK817Switch *sw = &rk817Switches[i];
-		IORegistryEntry *node = RKChildNamed(regulators, sw->node);
-		bool present = node != NULL;
-		bool alwaysOn = present && node->getProperty("regulator-always-on") != NULL;
-		OSSafeReleaseNULL(node);
-		if (!alwaysOn) {
-			if (present) {
-				offOnly |= 1U << i;
-				followed |= 1U << i;
-				if (turnOff(sw, ": it is not always on in the device tree") == 0) {
-					IOLog("RK817: %s is kept off\n", sw->node);
-				}
-			}
-			continue;
-		}
-		following |= 1U << i;
-		followed |= 1U << i;
-		*sw->state = switchState(sw);
-		if (*sw->state < 0) {
-			IOLog("RK817: %s: cannot read its state\n", sw->node);
-		} else if (*sw->state == 1) {
-			IOLog("RK817: %s was on\n", sw->node);
-		}
-		if (usb == 1) {
-			turnOff(sw, ": the charger has USB power");
-		}
-	}
-	OSSafeReleaseNULL(regulators);
-
-	/*
 	 * The LDOs' registers, and SYS_CFG3, ON_SOURCE and OFF_SOURCE, are read
-	 * while the switches read off, or once the check above has read the
-	 * charger's status without USB power: USB power that comes after that
-	 * check meets fewer of start's transfers, these three included, than
-	 * its bound for BOOST counts. ON_SOURCE and OFF_SOURCE say what last
-	 * switched the PMIC on and off: OFF_SOURCE bit 3 is DEV_OFF.
+	 * while BOOST reads off, or once the check above has read the charger's
+	 * status without USB power: the follower's first check comes without a
+	 * pause, so BOOST's 200 ms hold from that check on. ON_SOURCE and
+	 * OFF_SOURCE say what last switched the PMIC on and off: OFF_SOURCE bit 3
+	 * is DEV_OFF.
 	 */
 	IOLockLock(lock);
-	bool tried = switchesOff() || usb == 0;
+	bool tried = boostOff() || lastUsb == 0;
 	uint8_t sources[3];
 	bool sourced = false;
 	if (tried) {
@@ -2968,21 +2914,11 @@ RK817::start(IOService *provider)
 		    tried ? "cannot be read" : "are not read while BOOST may be on");
 	}
 
-	if ((following | offOnly) != 0 && !startThread(&RK817::follow, "RK817 follow")) {
-		IOLog("RK817: no thread to follow the charger's USB power\n");
-		offOnly |= following;
-		unwatched = true;
-		unfollow(": nothing follows the charger's USB power");
+	if (boostRule != BOOST_NONE) {
+		startFollower();
 	}
 	bool found = batteryFound(provider);
 	keyStart(provider);
-	if ((following | offOnly) != 0 || found || keyNotifier != NULL) {
-		haltNotifier = registerPrioritySleepWakeInterest(&RK817::haltRestart, this);
-		if (haltNotifier == NULL) {
-			IOLog("RK817: no notice of halt or restart; its threads run on through them%s\n",
-			    (following | offOnly) != 0 ? ", and BOOST may stay on" : "");
-		}
-	}
 	powerOffSet = rpi_set_power_off(&RK817::powerOffHandler, this);
 	if (keyNotifier != NULL && onRG353V()) {
 		rtcIntOff = 0;
@@ -3019,9 +2955,9 @@ RK817::start(IOService *provider)
 }
 
 /*
- * The threads are ended and waited for. The follower turns its switches off
- * before it ends, with why in its log, as nothing follows the charger's USB
- * power after this. If it could not be started, they are turned off here.
+ * stopping set, before anything is woken, and the threads waited for. From
+ * then on BOOST is not turned on and nobody else gets the bus. The follower
+ * turns BOOST off before it ends, with why in its log.
  */
 void
 RK817::endThreads(const char *why)
@@ -3032,23 +2968,19 @@ RK817::endThreads(const char *why)
 		stopping = true;
 	}
 	IOLockWakeup(lock, &stopping, false);
-	IOLockWakeup(lock, &codec, false);
+	IOLockWakeup(lock, &checkAt, false);
+	IOLockWakeup(lock, &suspend, false);
 	while (threads != 0) {
 		IOLockSleep(lock, &threads, THREAD_UNINT);
 	}
-	bool last = unwatched;
-	unwatched = false;
 	IOLockUnlock(lock);
-	if (last) {
-		unfollow(why);
-	}
 }
 
 /*
  * At halt and restart the threads end as at stop, so that BOOST is off
  * before the system goes: nothing turns it off in the firmware, or before
  * the next kernel's RK817 starts. A restart then cannot cut a battery
- * poll's transfer either. The notice is taken whenever a thread runs.
+ * poll's transfer either.
  */
 IOReturn
 RK817::haltRestart(void *target, void *refCon, UInt32 messageType, IOService *provider, void *argument,
@@ -3072,14 +3004,15 @@ RK817::haltRestart(void *target, void *refCon, UInt32 messageType, IOService *pr
  * At a halt, last, from the platform expert: the board switched off with
  * the PMIC's DEV_OFF, once every driver has had its shutdown notices and
  * the power tree is quiet. The threads end first, as at the halt notice,
- * which has ended them already unless it was not sent. Under lock, each
- * switch that followed the charger's USB power is read back off, and
- * 300 ms pass for BOOST's 5 V on the socket to fall: the RK817 may start
- * again at DEV_OFF while it sees that 5 V, as it does with USB power.
- * Then SYS_CFG3 is read and written back with DEV_OFF set: RST_FUN,
- * SLP_POL and SLP_FUN as read, the DEV_RST and DEV_SLP commands 0. Nothing
- * is written without a read in the same try. The power goes within 100 ms
- * of a write that takes. Tries go on for 1 s, 15 ms after a transfer that
+ * which has ended them already unless it was not sent. Under lock, BOOST is
+ * read back off, and 300 ms pass for its 5 V on the socket to fall: the
+ * RK817 may start again at DEV_OFF while it sees that 5 V, as it does with
+ * USB power. Each try reads BOOST again, and if it is on turns it off and
+ * waits again. A BOOST that does not turn off does not stop the try, as
+ * DEV_OFF ends it too. Then SYS_CFG3 is read and written back with DEV_OFF
+ * set: RST_FUN, SLP_POL and SLP_FUN as read, the DEV_RST and DEV_SLP commands
+ * 0. It is not written without a read in the same try. The power goes within
+ * 100 ms of a write that takes. Tries go on for 1 s, 15 ms after a transfer that
  * failed and 100 ms after a write. False, logged, if the board is still on
  * after them: the halt then goes on as it would without this.
  */
@@ -3089,11 +3022,8 @@ RK817::powerOff(void)
 	endThreads(": the system is halting");
 	keyQuiesce();
 	IOLockLock(lock);
-	for (unsigned i = 0; i < SWITCHES; i++) {
-		const struct RK817Switch *sw = &rk817Switches[i];
-		if ((followed & (1U << i)) && turnOff(sw, ": the system is halting") != 0) {
-			IOLog("RK817: %s does not read off; the RK817 may start again\n", sw->node);
-		}
+	if (boostRule != BOOST_NONE && !turnOff(": the system is halting")) {
+		IOLog("RK817: BOOST does not read off; the RK817 may start again\n");
 	}
 	IOSleep(OFF_SETTLE_MS);
 	if (usbPower(~0ULL) == 1) {
@@ -3107,6 +3037,9 @@ RK817::powerOff(void)
 	do {
 		uint8_t cfg, v;
 		tries++;
+		if (boostRule != BOOST_NONE && readBoost() != 0 && turnOff(": the system is halting")) {
+			IOSleep(OFF_SETTLE_MS);
+		}
 		if ((ret = read(PMIC_SYS_CFG3, &cfg)) != kIOReturnSuccess) {
 			IOSleep(OFF_RETRY_MS);
 			continue;
@@ -3152,6 +3085,7 @@ RK817::stop(IOService *provider)
 		rpi_remove_suspend_hook(&RK817::pmicSleepHandler, this);
 		sleepSet = false;
 	}
+	endThreads(": its driver has stopped");
 	keyQuiesce();
 	if (sRTCLock != NULL && sRTC == this) {
 		IOLockLock(sRTCLock);
@@ -3167,7 +3101,6 @@ RK817::stop(IOService *provider)
 		haltNotifier->remove();
 		haltNotifier = NULL;
 	}
-	endThreads(": its driver has stopped");
 	keyFinish();
 	super::stop(provider);
 }

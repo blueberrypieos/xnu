@@ -37,7 +37,11 @@
  * A ring (kPIEDMAStartRing) has a block for each period, each with an
  * interrupt, and the last leads back to the first. DMABCM2835.h has its
  * blocks and the steps of its stop, from the BCM2711's datasheet. There is
- * no such text for the BCM2712: the same bits are taken to hold there.
+ * no such text for the BCM2712: the same bits are taken to hold there. That
+ * datasheet calls DMA4's CS bits 9:8 reserved, so a ring on the BCM2711
+ * leaves them 0; on the BCM2712 it sets them, as transfers do. The dmas
+ * cell's bits 16-19 and 20-23 are a ring's priority and panic priority on the
+ * bus; transfers go on without one.
  *
  * Under QEMU (its firmware's revision says) only the legacy node is
  * driven: QEMU models those channels (without DREQ pacing), and takes
@@ -53,6 +57,7 @@
 
 #define BCM2711_PERIPH_DMA4_BUS 0x47c000000ULL
 #define kMaxTransfer (64U * 1024 * 1024)
+#define kStartLooks  200                /* 5 us apart: what a ring's start gives the channel to be idle */
 
 class PIEDMABCM2835 : public PIEDMAController
 {
@@ -74,14 +79,14 @@ protected:
 	virtual bool hwRingPeriod(Channel &c, uint32_t *period) APPLE_KEXT_OVERRIDE;
 	virtual bool hwRingPosition(Channel &c, uint32_t *offset) APPLE_KEXT_OVERRIDE;
 	virtual void hwRingStop(Channel &c) APPLE_KEXT_OVERRIDE;
-	virtual bool hwRingIdle(Channel &c, bool late) APPLE_KEXT_OVERRIDE;
+	virtual bool hwRingIdle(Channel &c) APPLE_KEXT_OVERRIDE;
 
 private:
 	/* A channel's registers, as DMABCM2835.h uses them. */
 	struct Registers {
-		uint32_t kind;
+		uint32_t kind, held;
 		volatile uint8_t *regs;
-		Registers(const Channel &c) : kind(c.kind), regs(c.regs) {}
+		Registers(const Channel &c) : kind(c.kind), held(((c.flags & FLAG_PROT) ? D4_CS_PROT : 0) | (c.cell & CELL_PRIORITIES)), regs(c.regs) {}
 		uint32_t rd(unsigned off) { return *(volatile uint32_t *)(regs + off); }
 		void wr(unsigned off, uint32_t v) { *(volatile uint32_t *)(regs + off) = v; }
 	};
@@ -172,6 +177,7 @@ PIEDMABCM2835::hwStart(IOService *provider)
 		c.usable = (mask >> c.number) & 1;
 		if (dma4Node || (fBCM2712 && c.number >= 6)) {
 			c.kind = KIND_DMA4;
+			c.flags = fBCM2712 ? FLAG_PROT : 0;
 		} else {
 			c.kind = fBCM2712 ? KIND_2712 : KIND_LEGACY;
 			c.flags = c.usable && (rd(c, DEBUG) & DEBUG_LITE) ? FLAG_LITE : 0;
@@ -367,9 +373,10 @@ PIEDMABCM2835::hwFilter(unsigned line)
 			continue;
 		}
 		uint32_t cs = rd(c, CS);
-		if ((cs & CS_INT) && c.ring.state != kDMARingNone) {
+		bool stopping = fRingStops[i].step != RING_OVER;
+		if ((cs & CS_INT) && (c.ring.state != kDMARingNone || stopping)) {
 			Registers r(c);
-			ringAcknowledge(r, cs, c.ring.state == kDMARingStops);
+			ringAcknowledge(r, cs, stopping);
 			__c11_atomic_fetch_or(&fPending, 1U << i, __ATOMIC_RELAXED);
 		} else if (cs & CS_INT) {
 			wr(c, CS, CS_INT | (cs & CS_ACTIVE) | (c.kind == KIND_DMA4 ? D4_CS_PROT : 0));
@@ -396,13 +403,16 @@ void
 PIEDMABCM2835::hwService(unsigned line)
 {
 	/* This line's channels' bits only: another line's action may not have run yet. */
-	uint32_t mask = line < kDMAMaxInterrupts ? fLineMask[line] : 0;
+	uint32_t mask = line < kDMAMaxInterrupts ? fLineMask[line] : 0, rings = 0, transfers = 0;
+	for (unsigned i = 0; i < fCount; i++) {
+		if (hasRing(fChannels[i])) { rings |= mask & (1U << i); }
+		if (fChannels[i].running) { transfers |= 1U << i; }
+	}
+	/* A ring's client may take its time: before it, the transfers that have ended on any line. */
+	if (rings != 0) { mask |= transfers; }
 	uint32_t pending = __c11_atomic_fetch_and(&fPending, ~mask, __ATOMIC_RELAXED) & mask;
 	for (unsigned i = 0; i < fCount; i++) {
 		Channel &c = fChannels[i];
-		if (!c.running && (pending & (1U << i))) {
-			serviceRing(c);
-		}
 		if (!c.running || !(pending & (1U << i))) {
 			continue;
 		}
@@ -418,6 +428,9 @@ PIEDMABCM2835::hwService(unsigned line)
 		} else if (done) {
 			complete(c, kIOReturnSuccess);
 		}
+	}
+	for (unsigned i = 0; i < fCount; i++) {
+		if (pending & rings & (1U << i)) { serviceRing(fChannels[i]); }
 	}
 }
 
@@ -438,7 +451,15 @@ PIEDMABCM2835::hwRingStart(Channel &c, uint64_t src, uint32_t length, uint32_t p
 		return kIOReturnUnsupported;
 	}
 	/* The blocks are written only when nothing can still read them. */
-	if (!hwAbort(c)) { return kIOReturnNotResponding; }
+	Registers r(c);
+	bool idle = false;
+	for (unsigned t = 0; t <= kStartLooks && !idle; t++) {
+		if (t != 0) { IODelay(5); }
+		IOInterruptState irq = IOSimpleLockLockDisableInterrupt(fHardwareLock);
+		idle = ringTake(r, c.transfers != 0);
+		IOSimpleLockUnlockEnableInterrupt(fHardwareLock, irq);
+	}
+	if (!idle) { return kIOReturnNotResponding; }
 	for (uint32_t b = 0; b < count; b++) {
 		uint32_t words[CB_BYTES / 4];
 		ringBlock(c.kind, words, c.cbBus, b, count, src, c.device, period, c.cell & 0x1f);
@@ -447,12 +468,13 @@ PIEDMABCM2835::hwRingStart(Channel &c, uint64_t src, uint32_t length, uint32_t p
 		}
 	}
 	__builtin_arm_dsb(0xf);
-	Registers r(c);
+	IODelay(1);
 	IOInterruptState irq = IOSimpleLockLockDisableInterrupt(fHardwareLock);
 	__c11_atomic_fetch_and(&fPending, ~(1U << (unsigned)(&c - fChannels)), __ATOMIC_RELAXED);
-	ringStart(r, c.cbBus);
+	bool ready = ringReady(r);
+	if (ready) { ringStart(r, c.cbBus); }
 	IOSimpleLockUnlockEnableInterrupt(fHardwareLock, irq);
-	return kIOReturnSuccess;
+	return ready ? kIOReturnSuccess : kIOReturnIOError;
 }
 
 bool
@@ -477,10 +499,10 @@ PIEDMABCM2835::hwRingStop(Channel &c)
 }
 
 bool
-PIEDMABCM2835::hwRingIdle(Channel &c, bool late)
+PIEDMABCM2835::hwRingIdle(Channel &c)
 {
 	Registers r(c);
-	if (!ringIdle(r, fRingStops[&c - fChannels], late)) { return false; }
+	if (!ringIdle(r, fRingStops[&c - fChannels])) { return false; }
 	__c11_atomic_fetch_and(&fPending, ~(1U << (unsigned)(&c - fChannels)), __ATOMIC_RELAXED);
 	__builtin_arm_dsb(0xf);
 	return true;

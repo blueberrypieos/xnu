@@ -61,6 +61,14 @@ struct DMARegistryLifetime {
 };
 static DMARegistryLifetime sRegistryLifetime;
 
+static uint64_t
+timeAfter(uint64_t ns)
+{
+	uint64_t time;
+	nanoseconds_to_absolutetime(ns, &time);
+	return mach_absolute_time() + time;
+}
+
 #pragma mark start and stop
 
 bool
@@ -155,8 +163,19 @@ PIEDMAController::cleanup(void)
 			}
 			return kIOReturnSuccess;
 		});
+		/* Whoever starts or stops a ring now needs the provider: this waits for them, and leaves each ring idle or in quarantine. */
 		for (unsigned i = 0; i < fCount; i++) {
-			if (hasRing(fChannels[i])) { stopRing(fChannels[i], kRingReleaseNs); }
+			Channel &c = fChannels[i];
+			uint32_t owner;
+			do {
+				IOLockLock(fLock);
+				owner = c.owner;
+				IOLockUnlock(fLock);
+			} while (stopRing(c, owner, timeAfter(kRingReleaseNs), true) == kIOReturnTimeout);
+			/* The next controller on these registers would not know which channel it must leave alone. */
+			if (c.quarantined && !c.ring.proved) {
+				getProvider()->setProperty(kPIEDMAControllerQuarantineKey, kOSBooleanTrue);
+			}
 		}
 	}
 	for (unsigned i = 0; i < fInterruptCount; i++) {
@@ -187,8 +206,8 @@ PIEDMAController::free(void)
 			OSSafeReleaseNULL(c.payload[0]);
 			OSSafeReleaseNULL(c.payload[1]);
 		}
-		/* On unconfirmed shutdown these references intentionally pin physical
-		 * memory until reboot, even across a kext unload. Never recycle it. */
+		/* On unconfirmed shutdown these references, and a ring's, intentionally pin
+		 * physical memory until reboot, even across a kext unload. Never recycle it. */
 	}
 	OSSafeReleaseNULL(fMap);
 	if (fHardwareLock != NULL) { IOSimpleLockFree(fHardwareLock); fHardwareLock = NULL; }
@@ -322,43 +341,49 @@ PIEDMAController::setRing(Channel &c, uint32_t state)
 	IOSimpleLockUnlockEnableInterrupt(fHardwareLock, irq);
 }
 
-/* Under fLock: whether flag (c.ring's busy or calling) falls by the deadline. */
+/* Under fLock: whether flag (c.ring's busy or calling) falls by the deadline, or c.ring.turn goes on. */
 bool
-PIEDMAController::ringSettles(Channel &c, const bool &flag, uint64_t deadline)
+PIEDMAController::ringSettles(Channel &c, const bool &flag, uint32_t turn, uint64_t deadline)
 {
-	while (flag) {
+	while (flag && c.ring.turn == turn) {
 		if (IOLockSleepDeadline(fLock, &c.ring, deadline, THREAD_UNINT) == THREAD_TIMED_OUT) {
-			return !flag;
+			return !flag || c.ring.turn != turn;
 		}
 	}
 	return true;
 }
 
-/* As complete does for a transfer. By the start or stop at work on c's ring. */
+/* This channel and its peripheral alone, until reboot. By the start or stop at work on c's ring. */
 void
 PIEDMAController::quarantineRing(Channel &c)
 {
-	if (c.quarantined) { return; }
+	IOLockLock(fLock);
+	bool before = c.quarantined;
 	c.quarantined = true;
 	c.usable = false;
-	getProvider()->setProperty(kPIEDMAControllerQuarantineKey, kOSBooleanTrue);
+	IOLockUnlock(fLock);
+	if (before) { return; }
 	if (c.ring.client != NULL) { c.ring.client->setProperty(kPIEDMAPeripheralQuarantineKey, kOSBooleanTrue); }
 	IOLog("PIEDMA: %s: channel %u's ring did not quiesce; quarantined until reboot\n", fName, c.number);
 }
 
 IOReturn
-PIEDMAController::startRing(Channel &c, const PIEDMARing &r, uint64_t bus)
+PIEDMAController::startRing(Channel &c, uint32_t owner, const PIEDMARing &r, uint64_t bus)
 {
 	/* What the CPU wrote through uncached mappings is in memory before the controller reads it. */
 	__builtin_arm_dsb(0xf);
 	return fGate->runActionBlock(^IOReturn {
-		if (fStopping || c.quarantined || PIEDMAIsQuarantined(getProvider(), kPIEDMAControllerQuarantineKey)) { return kIOReturnNotResponding; }
+		if (fStopping || PIEDMAIsQuarantined(getProvider(), kPIEDMAControllerQuarantineKey)) { return kIOReturnNotResponding; }
 		IOLockLock(fLock);
-		if (c.running || c.ring.busy || hasRing(c)) {
+		bool mine = c.allocated && owner == c.owner;
+		if (!mine || c.quarantined || c.ring.closing || c.running || c.ring.busy || hasRing(c)) {
+			IOReturn ret = !mine ? kIOReturnBadArgument : c.quarantined ? kIOReturnNotResponding : kIOReturnBusy;
 			IOLockUnlock(fLock);
-			return kIOReturnBusy;
+			return ret;
 		}
 		c.ring.busy = true;
+		c.ring.used = true;
+		c.ring.turn++;
 		c.ring.src = bus;
 		c.ring.length = r.length;
 		c.ring.count = r.length / r.period;
@@ -389,22 +414,30 @@ PIEDMAController::startRing(Channel &c, const PIEDMARing &r, uint64_t bus)
 	});
 }
 
-/* On any thread but the work loop's, which its last call may be on. */
+/*
+ * On any thread but the work loop's, which its last call may be on.
+ * closing: for Release or cleanup, which ask for the ring alone.
+ */
 IOReturn
-PIEDMAController::stopRing(Channel &c, uint64_t timeoutNs)
+PIEDMAController::stopRing(Channel &c, uint32_t owner, uint64_t deadline, bool closing)
 {
 	if (fWorkLoop->onThread()) { return kIOReturnNotPermitted; }
-	uint64_t now = mach_absolute_time(), deadline, close;
-	nanoseconds_to_absolutetime(timeoutNs, &deadline);
-	deadline += now;
+	uint64_t now, close;
 	nanoseconds_to_absolutetime(2ULL * 1000 * 1000, &close);
 	IOLockLock(fLock);
-	if (!ringSettles(c, c.ring.busy, deadline)) {
+	uint32_t turn = c.ring.turn;
+	if (!c.allocated || owner != c.owner) {
+		IOLockUnlock(fLock);
+		return kIOReturnBadArgument;
+	}
+	if (!ringSettles(c, c.ring.busy, turn, deadline)) {
 		IOLockUnlock(fLock);
 		return kIOReturnTimeout;
 	}
-	if (!hasRing(c)) {
-		IOReturn ret = c.running ? kIOReturnBusy : c.quarantined && !c.ring.proved ? kIOReturnNotResponding : kIOReturnSuccess;
+	/* Another ring since then, or another owner: the one that this stop was for is over. */
+	if (turn != c.ring.turn || !hasRing(c)) {
+		IOReturn ret = turn != c.ring.turn || closing ? kIOReturnSuccess : c.running ? kIOReturnBusy :
+		    c.quarantined && !c.ring.proved ? kIOReturnNotResponding : kIOReturnSuccess;
 		IOLockUnlock(fLock);
 		return ret;
 	}
@@ -412,16 +445,17 @@ PIEDMAController::stopRing(Channel &c, uint64_t timeoutNs)
 	setRing(c, kDMARingStops);
 	IOLockUnlock(fLock);
 
-	now = mach_absolute_time();
-	uint64_t half = now < deadline ? now + (deadline - now) / 2 : now;
 	bool idle = false;
-	/* This thread may lose the CPU until its time is over: the late steps still get their looks. */
+	/* This thread may lose the CPU until its time is over: the steps still get their looks. */
 	for (unsigned polls = 0, last = 0;; polls++) {
 		now = mach_absolute_time();
 		IOInterruptState irq = IOSimpleLockLockDisableInterrupt(fHardwareLock);
-		idle = hwRingIdle(c, now >= half);
+		idle = hwRingIdle(c);
+		bool over = !idle && now >= deadline && ++last > kRingLastLooks;
+		/* It stays paused, or in its HALT. */
+		if (over) { hwRingStop(c); }
 		IOSimpleLockUnlockEnableInterrupt(fHardwareLock, irq);
-		if (idle || (now >= deadline && ++last > kRingLastLooks)) { break; }
+		if (idle || over) { break; }
 		if (polls < 100 || now + close > deadline) {
 			IODelay(5);
 		} else {
@@ -434,7 +468,7 @@ PIEDMAController::stopRing(Channel &c, uint64_t timeoutNs)
 	IORegistryEntry *client = NULL;
 	IOReturn ret = kIOReturnNotResponding;
 	IOLockLock(fLock);
-	if (idle && !ringSettles(c, c.ring.calling, deadline)) {
+	if (idle && !ringSettles(c, c.ring.calling, turn, deadline)) {
 		ret = kIOReturnTimeout;
 	} else if (idle) {
 		memory = c.ring.memory;
@@ -511,11 +545,15 @@ PIEDMAController::serviceRing(Channel &c)
 #pragma mark the platform functions
 
 PIEDMAController::Channel *
-PIEDMAController::channelFor(void *channel)
+PIEDMAController::channelFor(void *channel, uint32_t *owner)
 {
 	for (unsigned i = 0; i < fCount; i++) {
-		if (channel == &fChannels[i] && fChannels[i].allocated) {
-			return &fChannels[i];
+		if (channel == &fChannels[i]) {
+			IOLockLock(fLock);
+			bool allocated = fChannels[i].allocated;
+			if (owner != NULL) { *owner = fChannels[i].owner; }
+			IOLockUnlock(fLock);
+			return allocated ? &fChannels[i] : NULL;
 		}
 	}
 	return NULL;
@@ -529,6 +567,8 @@ PIEDMAController::allocate(PIEDMARequest *r, bool internal)
 	if (!internal && (r->client == NULL || (r->width != 1 && r->width != 2 && r->width != 4))) {
 		return kIOReturnBadArgument;
 	}
+	/* Again here: a ring may have failed while the request waited for the gate. */
+	if (!internal && PIEDMAIsQuarantined(r->client, kPIEDMAPeripheralQuarantineKey)) { return kIOReturnNotResponding; }
 	uint64_t device = 0;
 	if (!internal && !hwDeviceAddress(r->client, r->registerOffset, &device)) {
 		return kIOReturnUnsupported;
@@ -546,7 +586,9 @@ PIEDMAController::allocate(PIEDMARequest *r, bool internal)
 	if (best == NULL) {
 		return kIOReturnNoResources;
 	}
+	IOLockLock(fLock);
 	best->allocated = true;
+	IOLockUnlock(fLock);
 	best->client = internal ? NULL : r->client;
 	if (best->client != NULL) { best->client->retain(); }
 	best->toDevice = r->toDevice;
@@ -569,6 +611,8 @@ PIEDMAController::startTransfer(Channel &c, int direction, uint64_t src, uint64_
 	__builtin_arm_dsb(0xf);
 	IOReturn ret = fGate->runActionBlock(^IOReturn {
 		if (fStopping || c.quarantined || PIEDMAIsQuarantined(getProvider(), kPIEDMAControllerQuarantineKey)) { return kIOReturnNotResponding; }
+		/* The client's ring on another channel may still write to the peripheral. */
+		if (PIEDMAIsQuarantined(c.client, kPIEDMAPeripheralQuarantineKey)) { return kIOReturnNotResponding; }
 		/* A transfer still running keeps its state for its waiter. */
 		if (c.running || hasRing(c)) {
 			return kIOReturnBusy;
@@ -626,17 +670,64 @@ PIEDMAController::wait(Channel &c, uint64_t timeoutNs)
 	return status;
 }
 
-void
-PIEDMAController::release(Channel &c)
+/* On the work loop: the channel is its owner's no longer. */
+IOReturn
+PIEDMAController::giveBack(OSObject *owner, void *channel, void *, void *, void *)
 {
-	fGate->runActionBlock(^IOReturn {
-		if (c.running) {
-			complete(c, kIOReturnAborted);
+	PIEDMAController *me = (PIEDMAController *)owner;
+	Channel &c = *(Channel *)channel;
+	if (c.running) {
+		me->complete(c, kIOReturnAborted);
+	}
+	OSSafeReleaseNULL(c.client);
+	IOLockLock(me->fLock);
+	bool quarantined = c.quarantined;
+	if (!quarantined) {
+		c.allocated = false;
+		c.ring.used = false;
+		c.ring.turn++;
+		c.owner++;
+	}
+	c.ring.closing = false;
+	IOLockUnlock(me->fLock);
+	return quarantined ? kIOReturnNotResponding : kIOReturnSuccess;
+}
+
+/*
+ * A channel that has had a ring answers by the deadline, also when some
+ * ring's client holds the work loop: then the channel stays its owner's.
+ */
+IOReturn
+PIEDMAController::release(Channel &c, uint32_t owner)
+{
+	uint64_t deadline = timeAfter(kRingReleaseNs);
+	IOLockLock(fLock);
+	bool ring = c.ring.busy || hasRing(c), used = c.ring.used;
+	IOReturn ret = !c.allocated || owner != c.owner ? kIOReturnBadArgument : c.ring.closing ? kIOReturnBusy :
+	    ring && fWorkLoop->onThread() ? kIOReturnNotPermitted : kIOReturnSuccess;
+	if (ret == kIOReturnSuccess) { c.ring.closing = true; }
+	IOLockUnlock(fLock);
+	if (ret != kIOReturnSuccess) { return ret; }
+
+	bool given = false;
+	if (ring) { ret = stopRing(c, owner, deadline, true); }
+	if (ret == kIOReturnSuccess) {
+		ret = used ? fGate->attemptAction(giveBack, &c) : fGate->runAction(giveBack, &c);
+		while (ret == kIOReturnCannotLock && mach_absolute_time() < deadline) {
+			IOSleep(1);
+			ret = fGate->attemptAction(giveBack, &c);
 		}
-		if (!c.quarantined) { c.allocated = false; }
-		OSSafeReleaseNULL(c.client);
-		return kIOReturnSuccess;
-	});
+		/* NotReady: the controller has ended, and its channels with it. */
+		given = ret != kIOReturnCannotLock && ret != kIOReturnNotReady;
+		ret = ret == kIOReturnCannotLock ? kIOReturnTimeout : ret != kIOReturnNotReady ? ret :
+		    c.quarantined ? kIOReturnNotResponding : kIOReturnSuccess;
+	}
+	if (!given) {
+		IOLockLock(fLock);
+		c.ring.closing = false;
+		IOLockUnlock(fLock);
+	}
+	return ret;
 }
 
 IOReturn
@@ -680,20 +771,16 @@ PIEDMAController::callPlatformFunction(const OSSymbol *functionName, bool waitFo
 		Channel *c = channelFor(param1);
 		return c == NULL || param2 == NULL ? kIOReturnBadArgument : wait(*c, *(uint64_t *)param2);
 	}
+	uint32_t owner = 0;
 	if (functionName->isEqualTo(kPIEDMARelease)) {
-		Channel *c = channelFor(param1);
+		Channel *c = channelFor(param1, &owner);
 		if (c == NULL) {
 			return kIOReturnBadArgument;
 		}
-		if (hasRing(*c)) {
-			IOReturn ret = stopRing(*c, kRingReleaseNs);
-			if (ret != kIOReturnSuccess && ret != kIOReturnNotResponding) { return ret; }
-		}
-		release(*c);
-		return c->quarantined ? kIOReturnNotResponding : kIOReturnSuccess;
+		return release(*c, owner);
 	}
 	if (functionName->isEqualTo(kPIEDMAStartRing)) {
-		Channel *c = channelFor(param1);
+		Channel *c = channelFor(param1, &owner);
 		const PIEDMARing *r = (const PIEDMARing *)param2;
 		if (c == NULL || r == NULL || r->memory == NULL || r->action == NULL) {
 			return kIOReturnBadArgument;
@@ -708,16 +795,16 @@ PIEDMAController::callPlatformFunction(const OSSymbol *functionName, bool waitFo
 		    r->length - 1 > hwMaxAddress() - r->pa || !hwMemoryAddress(r->pa, &bus)) {
 			return kIOReturnBadArgument;
 		}
-		return startRing(*c, *r, bus);
+		return startRing(*c, owner, *r, bus);
 	}
 	if (functionName->isEqualTo(kPIEDMARingPosition)) {
 		Channel *c = channelFor(param1);
 		return c == NULL || param2 == NULL ? kIOReturnBadArgument : positionRing(*c, (uint32_t *)param2);
 	}
 	if (functionName->isEqualTo(kPIEDMAStopRing)) {
-		Channel *c = channelFor(param1);
+		Channel *c = channelFor(param1, &owner);
 		return c == NULL || param2 == NULL || *(uint64_t *)param2 < kRingMinStopNs ? kIOReturnBadArgument :
-		       stopRing(*c, *(uint64_t *)param2);
+		       stopRing(*c, owner, timeAfter(*(uint64_t *)param2), false);
 	}
 	return super::callPlatformFunction(functionName, waitForFunction, param1, param2, param3, param4);
 }

@@ -20,6 +20,15 @@
  * is written under fLock and fHardwareLock, so either is enough to read
  * it. Its stop takes no gate: whoever holds the work loop cannot make it
  * late, and transfers on other channels go on.
+ *
+ * Release says closing under fLock before it looks for a ring, so no ring
+ * starts behind its back. Each call takes owner along with the channel, so a
+ * late one does not reach the channel's next owner. turn tells a stop that
+ * waited whether the ring is still the one that it was called for.
+ *
+ * A ring that is not proved idle costs its channel alone: it only reads its
+ * own memory, which stays. A single transfer may write memory, so one that
+ * does not end still stops the whole controller.
  */
 
 #ifndef _PIEDMA_CONTROLLER_H
@@ -51,6 +60,7 @@ public:
 		unsigned number;                /* the hardware's */
 		bool usable;                    /* in the node's channel mask */
 		bool allocated;
+		uint32_t owner;                 /* goes on with each owner, under fLock */
 		uint32_t kind;                  /* the subclass's */
 		uint32_t flags;                 /* the subclass's (e.g. RP1's chan-flags) */
 		volatile uint8_t *regs;         /* the channel's registers */
@@ -72,8 +82,11 @@ public:
 		struct {
 			uint32_t state;
 			bool busy;              /* a start or a stop is at work */
+			bool closing;           /* Release is at work: no ring starts */
+			bool used;              /* its owner has had a ring */
 			bool calling;           /* the client's function runs */
 			bool proved;            /* idle after all, though quarantined */
+			uint32_t turn;          /* goes on with each start and each end of an owner */
 			uint64_t src;           /* the memory's bus address */
 			uint32_t length, count; /* its bytes and periods */
 			uint32_t served;        /* the period the last call came up to */
@@ -128,15 +141,16 @@ protected:
 	/* All four under fHardwareLock. The period and the offset it reads now; false on an error, its status in *period. */
 	virtual bool hwRingPeriod(Channel &c, uint32_t *period) { (void)c; (void)period; return false; }
 	virtual bool hwRingPosition(Channel &c, uint32_t *offset) { (void)c; (void)offset; return false; }
-	/* Begin a stop; then its next step, until it says that the channel is idle. late: the gentle steps had their time. */
+	/* Begin a stop, or begin it again; then its next step, until it says that the channel is idle. */
 	virtual void hwRingStop(Channel &c) { (void)c; }
-	virtual bool hwRingIdle(Channel &c, bool late) { (void)c; (void)late; return false; }
+	virtual bool hwRingIdle(Channel &c) { (void)c; return false; }
 	/* How much memory each channel's control blocks take (page-aligned, so any CB alignment holds). */
 	virtual uint32_t hwCBBytes(void) { return kDMACBPages * 4096; }
 
 	/* For the subclasses: an interrupt (the provider's index) as line; a transfer ended. */
 	bool addInterrupt(IOService *provider, unsigned index, unsigned line);
 	void complete(Channel &c, IOReturn status);
+	bool hasRing(Channel &c) { return __atomic_load_n(&c.ring.state, __ATOMIC_RELAXED) != kDMARingNone; }
 	void serviceRing(Channel &c);
 	bool isQEMU(void);
 
@@ -157,18 +171,18 @@ private:
 	bool fListed, fGateAdded, fStopping;
 	void cleanup(void);
 
-	Channel *channelFor(void *channel);
+	Channel *channelFor(void *channel, uint32_t *owner = NULL);
 	IOReturn allocate(PIEDMARequest *r, bool internal);
 	IOReturn startTransfer(Channel &c, int direction, uint64_t src, uint64_t dst, uint32_t length,
 	    IOBufferMemoryDescriptor *sourceMemory, IOBufferMemoryDescriptor *destinationMemory);
 	IOReturn wait(Channel &c, uint64_t timeoutNs);
-	void release(Channel &c);
-	bool hasRing(Channel &c) { return __atomic_load_n(&c.ring.state, __ATOMIC_RELAXED) != kDMARingNone; }
+	IOReturn release(Channel &c, uint32_t owner);
+	static IOReturn giveBack(OSObject *owner, void *channel, void *, void *, void *);
 	void setRing(Channel &c, uint32_t state);
-	bool ringSettles(Channel &c, const bool &flag, uint64_t deadline);
+	bool ringSettles(Channel &c, const bool &flag, uint32_t turn, uint64_t deadline);
 	void quarantineRing(Channel &c);
-	IOReturn startRing(Channel &c, const PIEDMARing &r, uint64_t bus);
-	IOReturn stopRing(Channel &c, uint64_t timeoutNs);
+	IOReturn startRing(Channel &c, uint32_t owner, const PIEDMARing &r, uint64_t bus);
+	IOReturn stopRing(Channel &c, uint32_t owner, uint64_t deadline, bool closing);
 	IOReturn positionRing(Channel &c, uint32_t *offset);
 	bool setUpCB(Channel &c);
 	static bool interruptFilter(OSObject *owner, IOFilterInterruptEventSource *source);

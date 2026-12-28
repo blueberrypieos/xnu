@@ -25,9 +25,7 @@
  * run only after BOOST has read off and before it may come on again. In
  * between the codec loses its supply, so write all its registers again after
  * the wake. A suspend that does not happen runs neither action. Where the
- * driver does not switch BOOST, requests are served throughout. If it could
- * not start its checks and BOOST did not read off, no slot comes until BOOST
- * does, and there is no suspend.
+ * driver does not switch BOOST, requests are served throughout.
  *
  * kIOReturnBadArgument for any other request. kIOReturnNotReady once the
  * driver stops, the system halts or restarts, or while a suspend refuses

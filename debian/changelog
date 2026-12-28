@@ -1,3 +1,24 @@
+xnu (12377.121.6+pie29) blueberry-pie-os; urgency=medium
+
+  * The RK817 turns the 5 V for the USB socket off within 200 ms after a
+    charger is connected, also when the charger's state stops reading at
+    that moment. The RG353V and the Miyoo Flip have this chip. The switch
+    that passes the 5 V on to the charger's USB pin goes off with it.
+  * That switch comes back with the 5 V only if it was on before a charger
+    turned it off, and it stays off if USB power shows within a second.
+    After a suspend without a charger it stays off.
+  * Requests of the sound driver for the RK817's registers fit between two
+    checks of the charger and do not delay them. In a suspend they are
+    served as soon as the 5 V reads off.
+  * On the Raspberry Pi, a DMA ring that does not stop closes only its own
+    channel, and the device behind it, until the next restart. The
+    controller's other channels go on.
+  * A period of a DMA ring counts when its last data is written. A driver
+    sets the priority of its ring on the bus with the request, as in the
+    device tree's cell.
+
+ -- Maxwell <maxwell@blueberrypieos.com>  Sun, 27 Dec 2026 10:57:34 +0000
+
 xnu (12377.121.6+pie28) blueberry-pie-os; urgency=medium
 
   * SIGPIPE goes to the thread that wrote to the closed pipe or socket. A

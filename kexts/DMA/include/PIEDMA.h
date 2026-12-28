@@ -35,31 +35,40 @@
  * A ring is a transfer to the device without end: the same memory again and
  * again, for sound. A channel has a ring or a transfer, never both: the
  * second is kIOReturnBusy. Release stops a ring as StopRing does, with
- * 50 ms, and fails as it does; after kIOReturnTimeout the channel is still
- * the caller's.
+ * 50 ms, and fails as it does. A channel that has had a ring keeps to that
+ * time also when an action does not return: kIOReturnTimeout. After that,
+ * and after kIOReturnNotResponding, channel and memory are still the
+ * caller's: call again. While Release is at work a StartRing is
+ * kIOReturnBusy.
  *
  * - kPIEDMAStartRing (channel, PIEDMARing *): starts at the memory's first
  *   byte. 2 to 256 periods, 256 KB at most, in whole registers; the memory
  *   as for Start. A small channel takes periods up to 65532 bytes.
  *   kIOReturnUnsupported if the controller, the direction or that channel
  *   cannot do it. memory is retained until the channel is proved idle.
+ *   kIOReturnNotResponding: the channel was not idle before it. It is left as
+ *   it is, in a quarantine as after StopRing.
  * - kPIEDMARingPosition (channel, uint32_t *offset): the offset in the ring
  *   that the controller reads next, exact to a burst. The device is behind
  *   by what the controller holds. From action or any thread, not from
  *   primary interrupt context. kIOReturnNotOpen if no ring runs, and
  *   kIOReturnUnsupported if the controller or the direction has none: a
- *   driver can ask that before it starts one.
+ *   driver can ask that before it starts one. A driver that writes into a
+ *   ring asks just before it: action may have come late.
  * - kPIEDMAStopRing (channel, uint64_t *timeoutNs): stops at once, not at a
  *   period's end, and answers within timeoutNs, 5 ms or more. The device's
- *   request line may be silent. The time is not exact: a stop that is not
+ *   request line may be silent, but the proof then rests on the channel's
+ *   HALT or ABORT, which has to end without that line: keep the line alive
+ *   until the answer, if you can. The time is not exact: a stop that is not
  *   proved by then takes 0.1 ms more for its last steps, and all of it is
  *   longer if the calling thread loses the CPU. That alone never brings a
  *   quarantine.
  *   kIOReturnSuccess: the channel is proved idle, memory is released, and
  *   action does not run and will not. Also if no ring ran.
- *   kIOReturnNotResponding: not proved. The quarantine is Wait's. Call
- *   again: the channel may be idle later, and memory is then released, but
- *   the quarantine lasts until reboot.
+ *   kIOReturnNotResponding: not proved, and not reset either. This channel
+ *   and its peripheral are in quarantine until reboot; the controller's other
+ *   channels go on. Call again: the channel may be idle later, and memory is
+ *   then released, but the quarantine stays.
  *   kIOReturnTimeout: action did not return, or another thread's start or
  *   stop did not. Call again.
  *   kIOReturnNotPermitted: from action. Release from there too.
@@ -67,11 +76,12 @@
  * action runs on the controller's work loop, a thread that all of its
  * channels share. It may take a lock and wake a thread. It must be short,
  * and not sleep for long or wait for what the thread in StopRing holds.
- * periods is how many ended since the last call, at least 1. None is
- * forgotten unless the work loop is held up for a whole ring, but one may
- * be counted a call later: RingPosition says where the ring is. If status is
- * kIOReturnIOError the ring has failed: periods is 0, no call follows, and
- * StopRing must still be called.
+ * periods is how many ended since the last call, at least 1. A period has
+ * ended when its last write is answered. None is forgotten unless the work
+ * loop is held up for a whole ring, but one may be counted a call later:
+ * RingPosition says where the ring is. If status is kIOReturnIOError the
+ * ring has failed: periods is 0, no call follows, and StopRing must still be
+ * called.
  */
 
 #ifndef _PIEDMA_H_
@@ -101,7 +111,7 @@ class IORegistryEntry;
 typedef struct PIEDMARequest {
 	/* In. */
 	IORegistryEntry *client;        /* the device's node: its reg (its registers' first range) */
-	uint32_t cell;                  /* its dmas cell for this direction (the request line) */
+	uint32_t cell;                  /* its dmas cell for this direction (the request line; a ring's priorities) */
 	uint32_t registerOffset;        /* the data register's offset in the device's registers */
 	uint32_t width;                 /* the data register's width in bytes: 1, 2 or 4 */
 	uint32_t burst;                 /* the device's burst, in registers' widths (0: 1) */

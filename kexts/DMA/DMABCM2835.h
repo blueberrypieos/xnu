@@ -4,8 +4,9 @@
  *
  * The Broadcom DMA channels' registers, and what a ring needs of them:
  * its control blocks, where it is, and the steps that stop it. Nothing
- * here needs the kernel. Regs has the channel's kind and rd(offset) and
- * wr(offset, value) for its registers.
+ * here needs the kernel. Regs has the channel's kind, the bits that its CS
+ * holds all the time (held), and rd(offset) and wr(offset, value) for its
+ * registers.
  */
 
 #ifndef _PIEDMA_BCM2835_H
@@ -16,14 +17,17 @@
 enum {
 	KIND_LEGACY, KIND_DMA4, KIND_2712,
 	FLAG_LITE = 1U << 0,
+	FLAG_PROT = 1U << 1,          /* a ring sets D4_CS_PROT */
+	CELL_PRIORITIES = 0xffU << 16,  /* of a dmas cell: a ring's priority on the bus, and in a panic, as in every CS */
 
 	/* Legacy and LITE. */
 	CS = 0x00, CONBLK_AD = 0x04, SOURCE_AD = 0x0c, NEXTCONBK = 0x1c, DEBUG = 0x20,
 	CS_ACTIVE = 1U << 0, CS_END = 1U << 1, CS_INT = 1U << 2, CS_ERROR = 1U << 8,
+	/* The datasheet says that ABORT and RESET cannot be read, nor DMA4's RESET. */
 	CS_PAUSED = 1U << 4, CS_WRITES_PENDING = 1U << 6, CS_WAIT_FOR_WRITES = 1U << 28, CS_ABORT = 1U << 30, CS_RESET = 1U << 31,
 	TI_INTEN = 1U << 0, TI_WAIT_RESP = 1U << 3, TI_DEST_INC = 1U << 4, TI_DEST_DREQ = 1U << 6,
 	TI_SRC_INC = 1U << 8, TI_SRC_DREQ = 1U << 10, TI_PERMAP_SHIFT = 16,
-	DEBUG_LITE = 1U << 28, DEBUG_WRITES = 0xfU << 4,
+	DEBUG_LITE = 1U << 28, DEBUG_WRITES = 0xfU << 4, DEBUG_ERRORS = 7U,
 
 	/* DMA4. */
 	D4_CS = 0x00, D4_CB = 0x04, D4_DEBUG = 0x0c, D4_SRC = 0x14, D4_NEXT_CB = 0x28, D4_DEBUG2 = 0x2c,
@@ -31,7 +35,7 @@ enum {
 	D4_CS_HALT = 1U << 31,
 	D4_TI_INTEN = 1U << 0, D4_TI_WAIT_RESP = 1U << 2, D4_TI_WAIT_RD_RESP = 1U << 3,
 	D4_TI_PERMAP_SHIFT = 9, D4_TI_S_DREQ = 1U << 14, D4_TI_D_DREQ = 1U << 15,
-	D4_INFO_INC = 1U << 12, D4_DEBUG_RESET = 1U << 23,
+	D4_INFO_INC = 1U << 12, D4_DEBUG_RESET = 1U << 23, D4_DEBUG_SETTINGS = 0xfU << 8,
 	D4_DEBUG2_READS = 0x1ffU << 16, D4_DEBUG2_WRITES = 0x1ffU,
 
 	CB_BYTES = 32,
@@ -42,10 +46,10 @@ enum {
 };
 
 /* Everything a ring's CS holds besides ACTIVE. */
-static inline uint32_t
-ringCS(uint32_t kind)
+template <class Regs> static inline uint32_t
+ringCS(const Regs &r)
 {
-	return CS_WAIT_FOR_WRITES | (kind == KIND_DMA4 ? D4_CS_PROT : 0);
+	return CS_WAIT_FOR_WRITES | r.held;
 }
 
 /* A control block's bus address as the registers and NEXT_CB hold it. */
@@ -89,7 +93,7 @@ ringStart(Regs &r, uint64_t cbBus)
 {
 	r.wr(r.kind == KIND_DMA4 ? D4_NEXT_CB : NEXTCONBK, 0);
 	r.wr(CONBLK_AD, ringBlockAddress(r.kind, cbBus));
-	r.wr(CS, CS_ACTIVE | ringCS(r.kind));
+	r.wr(CS, CS_ACTIVE | ringCS(r));
 }
 
 /*
@@ -102,18 +106,32 @@ ringAcknowledge(Regs &r, uint32_t cs, bool stopping)
 {
 	uint32_t active = cs & CS_ACTIVE;
 	if (active && stopping && r.kind == KIND_DMA4) { active |= D4_CS_HALT; }
-	r.wr(CS, CS_INT | active | ringCS(r.kind));
+	r.wr(CS, CS_INT | active | ringCS(r));
 }
 
-/* The period the channel is in; false on an error or outside the ring, with CS in *period. */
+/*
+ * The period that has not ended yet; false on an error or outside the ring,
+ * with CS in *period. The older engines have the next block's address while
+ * the last write is under way, and read that block only afterwards: until
+ * then NEXTCONBK is the same address. It is read last, so the writes that
+ * were seen are the old block's.
+ */
 template <class Regs> static inline bool
 ringPeriod(Regs &r, uint64_t cbBus, uint32_t count, uint32_t *period)
 {
-	uint32_t cs = r.rd(CS);
-	uint32_t at = r.rd(CONBLK_AD) - ringBlockAddress(r.kind, cbBus), unit = r.kind == KIND_LEGACY ? CB_BYTES : 1;
-	bool good = !(cs & (r.kind == KIND_DMA4 ? D4_CS_ERR : CS_ERROR)) && at % unit == 0 && at / unit < count;
-	*period = good ? at / unit : cs;
-	return good;
+	bool dma4 = r.kind == KIND_DMA4;
+	uint32_t block = r.rd(CONBLK_AD), cs = r.rd(CS);
+	uint32_t at = block - ringBlockAddress(r.kind, cbBus), unit = r.kind == KIND_LEGACY ? CB_BYTES : 1;
+	if ((cs & (dma4 ? D4_CS_ERR : CS_ERROR)) || at % unit != 0 || at / unit >= count) {
+		*period = cs;
+		return false;
+	}
+	at /= unit;
+	if (!dma4 && ((cs & CS_WRITES_PENDING) || (r.rd(DEBUG) & DEBUG_WRITES)) && r.rd(NEXTCONBK) == block) {
+		at = (at + count - 1) % count;
+	}
+	*period = at;
+	return true;
 }
 
 /* The offset of the byte the channel reads next; false if its source address is outside the ring. */
@@ -131,95 +149,110 @@ ringPosition(Regs &r, uint64_t src, uint32_t length, uint32_t *offset)
 }
 
 /*
- * A stop: ringStop once, then ringIdle until it says true. Neither waits.
+ * A stop: ringStop once, then ringIdle until it says true. Neither waits,
+ * and neither resets: a reset with something under way can hang the bus.
  *
  * DMA4: HALT ends the block, waits for the bus and clears ACTIVE. ABORT
- * would go on with the next block. The others have no HALT: paused, their
- * next block becomes 0, and ABORT then ends the chain. A pause between two
- * blocks can come before the next one is read, which brings its own next
- * block along, so this repeats until the block address is 0.
+ * would go on with the next block. A HALT that does not end is never idle.
  *
- * late: these steps had their time, perhaps because the request line is
- * silent. The channel is paused, and reset once nothing of it is on the
- * bus. A reset with transactions under way can hang the bus, and it clears
- * their counts, so it is never the way out of those.
+ * The others have no HALT: paused, their next block becomes 0, and ABORT
+ * then ends the chain. The proof is the block address 0, which the channel
+ * has only at the end of its chain. A pause can come before a block is read,
+ * which brings its own next block along, so this repeats until then.
+ *
+ * The datasheet does not agree with itself on PAUSED: set when ACTIVE is
+ * cleared, but 0 after a reset. So it only makes the stop faster. Without it
+ * a cleared ACTIVE counts after some looks.
  */
-enum { RING_HALT, RING_PAUSE, RING_ABORT, RING_QUIET, RING_RESET };
+enum { RING_OVER, RING_HALT, RING_PAUSE, RING_ABORT, RING_LOOKS = 4 };
 
 struct RingStop { uint32_t step, polls; };
+
+/* No transfer and nothing on the bus, as far as the registers tell. */
+template <class Regs> static inline bool
+ringQuiet(Regs &r, uint32_t cs)
+{
+	if (r.kind == KIND_DMA4) {
+		return !(cs & (D4_CS_HALT | CS_ACTIVE | D4_CS_BUSY | D4_CS_TRANSACTIONS)) &&
+		       !(r.rd(D4_DEBUG2) & (D4_DEBUG2_READS | D4_DEBUG2_WRITES));
+	}
+	return !(cs & (CS_ACTIVE | CS_WRITES_PENDING)) && !(r.rd(DEBUG) & DEBUG_WRITES);
+}
+
+/* An idle channel: nothing of the last use stays. */
+template <class Regs> static inline void
+ringClear(Regs &r)
+{
+	/* The error flags stay until they are written, or DMA4's read. */
+	if (r.kind == KIND_DMA4) { r.rd(D4_DEBUG); } else { r.wr(DEBUG, DEBUG_ERRORS); }
+	/* Without a block address no later write of ACTIVE can start it. */
+	r.wr(CS, CS_INT | ringCS(r));
+	r.wr(CONBLK_AD, 0);
+}
 
 template <class Regs> static inline void
 ringStop(Regs &r, RingStop &s)
 {
 	s.polls = 0;
 	if (r.kind != KIND_DMA4) {
-		r.wr(CS, ringCS(r.kind));
+		r.wr(CS, ringCS(r));
 		s.step = RING_PAUSE;
-	} else if (r.rd(CS) & CS_ACTIVE) {
-		r.wr(CS, D4_CS_HALT | CS_ACTIVE | ringCS(r.kind));
-		s.step = RING_HALT;
 	} else {
-		s.step = RING_QUIET;
+		if (r.rd(CS) & CS_ACTIVE) { r.wr(CS, D4_CS_HALT | CS_ACTIVE | ringCS(r)); }
+		s.step = RING_HALT;
 	}
 }
 
 template <class Regs> static inline bool
-ringIdle(Regs &r, RingStop &s, bool late)
+ringIdle(Regs &r, RingStop &s)
 {
-	bool dma4 = r.kind == KIND_DMA4, idle = false;
 	uint32_t cs = r.rd(CS);
-	uint32_t busy = dma4 ? D4_CS_HALT | CS_ACTIVE | D4_CS_BUSY | D4_CS_TRANSACTIONS :
-	    CS_ACTIVE | CS_ABORT | CS_RESET | CS_WRITES_PENDING;
-	uint32_t bus = dma4 ? (cs & D4_CS_TRANSACTIONS) | (r.rd(D4_DEBUG2) & (D4_DEBUG2_READS | D4_DEBUG2_WRITES)) :
-	    (cs & CS_WRITES_PENDING) | (r.rd(DEBUG) & DEBUG_WRITES);
+	bool idle = ringQuiet(r, cs) && (s.step == RING_HALT || r.rd(CONBLK_AD) == 0);
 
-	switch (s.step) {
-	case RING_HALT:
-		idle = !(cs & busy) && bus == 0;
-		if (!idle && !late && (cs & CS_ACTIVE) && !(cs & D4_CS_HALT)) {
-			r.wr(CS, D4_CS_HALT | CS_ACTIVE | ringCS(r.kind));
+	if (idle) {
+		ringClear(r);
+		s.step = RING_OVER;
+	} else if (s.step == RING_HALT) {
+		if ((cs & CS_ACTIVE) && !(cs & D4_CS_HALT)) {
+			r.wr(CS, D4_CS_HALT | CS_ACTIVE | ringCS(r));
 		}
-		break;
-	case RING_PAUSE:
-		if (r.rd(CONBLK_AD) == 0) {
-			s.step = RING_ABORT;
-		} else if (cs & CS_PAUSED) {
+	} else if (s.step == RING_PAUSE) {
+		if ((cs & CS_PAUSED) || ++s.polls >= RING_LOOKS) {
 			r.wr(NEXTCONBK, 0);
-			r.wr(CS, CS_ABORT | CS_ACTIVE | ringCS(r.kind));
+			r.wr(CS, CS_ABORT | CS_ACTIVE | ringCS(r));
 			s.step = RING_ABORT;
 			s.polls = 0;
 		}
-		break;
-	case RING_ABORT:
-		if (r.rd(CONBLK_AD) == 0) {
-			idle = !(cs & busy) && bus == 0;
-		} else if (!late && !(cs & CS_ABORT) && ++s.polls >= 4) {
-			r.wr(CS, ringCS(r.kind));
-			s.step = RING_PAUSE;
-		}
-		break;
-	case RING_QUIET:
-		/* Twice: a transaction may still have begun with the pause. */
-		s.polls = bus == 0 ? s.polls + 1 : 0;
-		if (s.polls >= 2) {
-			r.wr(dma4 ? D4_DEBUG : CS, dma4 ? D4_DEBUG_RESET : CS_RESET);
-			s.step = RING_RESET;
-		}
-		break;
-	case RING_RESET:
-		idle = !(cs & busy) && bus == 0 && !(dma4 && (r.rd(D4_DEBUG) & D4_DEBUG_RESET));
-		break;
-	}
-	if (idle) {
-		/* Without a block address no later write of ACTIVE can start it. */
-		r.wr(CS, CS_INT | ringCS(r.kind));
-		r.wr(CONBLK_AD, 0);
-	} else if (late && s.step < RING_QUIET) {
-		r.wr(CS, ringCS(r.kind));
-		s.step = RING_QUIET;
-		s.polls = 0;
+	} else if (++s.polls >= RING_LOOKS) {
+		ringStop(r, s);
 	}
 	return idle;
+}
+
+/*
+ * Before a start: whether the channel is idle; then it is cleared, and DMA4 is
+ * reset as before a single transfer. It only looks at one that is not: a
+ * channel at work here is nobody's. used: the channel has worked for this
+ * driver, which let it go only when it was idle, so an old block address on an
+ * older engine is no transfer.
+ */
+template <class Regs> static inline bool
+ringTake(Regs &r, bool used)
+{
+	bool dma4 = r.kind == KIND_DMA4, idle = ringQuiet(r, r.rd(CS)) && (dma4 || used || r.rd(CONBLK_AD) == 0);
+	if (idle) {
+		ringClear(r);
+		if (dma4) { r.wr(D4_DEBUG, (r.rd(D4_DEBUG) & D4_DEBUG_SETTINGS) | D4_DEBUG_RESET); }
+	}
+	return idle;
+}
+
+/* Whether a ring can start: idle still, and without an error. */
+template <class Regs> static inline bool
+ringReady(Regs &r)
+{
+	uint32_t cs = r.rd(CS);
+	return ringQuiet(r, cs) && !(cs & (r.kind == KIND_DMA4 ? D4_CS_ERR : CS_ERROR));
 }
 
 #endif /* _PIEDMA_BCM2835_H */

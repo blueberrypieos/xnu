@@ -12,19 +12,19 @@
 /*
  * When a codec request may use the bus. Times are in one unit, any, and
  * every call is made under the driver's lock, which a burst holds to its
- * end. While BOOST may be on, a burst goes only in a pause of the follower
- * that began after a check without USB power, one in each pause, and only
- * while its longest time still fits into the pause. It does not go while
- * the battery is polled, as it would wait for the bus then. So every burst
- * ends before the next check is due.
+ * end. While a check is due none goes. While BOOST may be on, a burst goes
+ * only in a pause of the follower that began after a check without USB
+ * power, one in each pause, and only while its longest time still fits into
+ * the pause. So every such burst ends before the next check is due.
  *
- * In a suspend no request waits. It goes only once held says that BOOST is
- * known to be off and is not turned on: the follower has read it off for
- * this suspend, or there is no follower and it read off last.
+ * In a suspend no request waits. It is refused until held says that BOOST is
+ * off and is not turned on: the follower has read it off for this suspend,
+ * or there is no BOOST to switch. From then on no check is due and BOOST
+ * reads off, so it goes at once.
  */
 struct RK817CodecSlot {
 	uint64_t until;
-	bool open, polling, suspended, held;
+	bool open, suspended, held;
 };
 
 enum RK817CodecStep { RK817CodecGo, RK817CodecWait, RK817CodecNotReady, RK817CodecBusy };
@@ -47,30 +47,23 @@ RK817CodecBurstMicroseconds(uint32_t hz)
 	return 2 * (2000 + (uint32_t)((kPieRK817CodecValues + 3) * 9 * 4 * 1000000ULL / hz));
 }
 
-/* As the follower's pause begins: clear says its check read no USB power, due is when the pause ends. */
+/* As the follower's pause begins: clear says its check could read BOOST, and read no USB power. end is the pause's. */
 static inline void
-RK817CodecPause(struct RK817CodecSlot *slot, bool clear, uint64_t due, uint64_t burst)
+RK817CodecPause(struct RK817CodecSlot *slot, bool clear, uint64_t end, uint64_t burst)
 {
-	slot->open = clear && due > burst;
-	slot->until = slot->open ? due - burst : 0;
+	slot->open = clear && end > burst;
+	slot->until = slot->open ? end - burst : 0;
 }
 
-/* As the follower's pause ends, before its next check. */
+/* As a suspend begins: without says that there is no BOOST to switch. Else it has not read off for this suspend yet. */
 static inline void
-RK817CodecCheck(struct RK817CodecSlot *slot)
-{
-	slot->open = false;
-}
-
-/* As a suspend begins: BOOST has not read off for it yet. */
-static inline void
-RK817CodecSuspend(struct RK817CodecSlot *slot)
+RK817CodecSuspend(struct RK817CodecSlot *slot, bool without)
 {
 	slot->suspended = true;
-	slot->held = false;
+	slot->held = without;
 }
 
-/* As BOOST is known to be off for the suspend that holds it now. */
+/* As BOOST has read off for the suspend that holds it now. */
 static inline void
 RK817CodecHeld(struct RK817CodecSlot *slot)
 {
@@ -85,28 +78,31 @@ RK817CodecResume(struct RK817CodecSlot *slot)
 }
 
 /*
- * What a request does now: stopping as the driver stops, off as every
- * switch that follows the USB power reads off, end when the request gives
- * up. RK817CodecGo takes the slot. RK817CodecWait is until end, or until
- * the slot or one of these changes.
+ * What a request does now: stopping as the driver stops, due while a check
+ * is due, off as BOOST reads off, end when the request gives up. Once that
+ * has come it gets no slot. RK817CodecGo takes the slot. RK817CodecWait is
+ * until end, or until one of these changes.
  */
 static inline enum RK817CodecStep
-RK817CodecNext(struct RK817CodecSlot *slot, bool stopping, bool off, uint64_t now, uint64_t end)
+RK817CodecNext(struct RK817CodecSlot *slot, bool stopping, bool due, bool off, uint64_t now, uint64_t end)
 {
-	if (stopping) {
+	if (stopping || (slot->suspended && !slot->held)) {
 		return RK817CodecNotReady;
 	}
-	if (slot->suspended) {
-		return slot->held ? RK817CodecGo : RK817CodecNotReady;
+	if (now >= end) {
+		return RK817CodecBusy;
+	}
+	if (due) {
+		return RK817CodecWait;
 	}
 	if (off) {
 		return RK817CodecGo;
 	}
-	if (slot->open && !slot->polling && now <= slot->until) {
+	if (slot->open && now <= slot->until) {
 		slot->open = false;
 		return RK817CodecGo;
 	}
-	return now >= end ? RK817CodecBusy : RK817CodecWait;
+	return RK817CodecWait;
 }
 
 #endif
