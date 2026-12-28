@@ -1,0 +1,61 @@
+Description: Read a mapped file in pieces of 1 MiB at most
+ mappedread() mapped the whole piece that a program or the kernel reads, up to
+ 32 MiB, into the kernel's addresses. When no range of that size was free, the
+ read failed with ENOMEM. On a Raspberry Pi 4 that had run for two days,
+ programs with a library whose signature is larger than 1 MiB did not start,
+ as the kernel reads the signature from the mapped file. When no range for
+ 1 MiB is free, smaller pieces are tried, down to a page.
+Author: The Blueberry Pie OS Authors
+Forwarded: not-needed
+Last-Update: 2026-12-26
+
+--- a/src/openzfs/module/os/macos/zfs/zfs_vnops_os.c
++++ b/src/openzfs/module/os/macos/zfs/zfs_vnops_os.c
+@@ -18,6 +18,7 @@
+  *
+  * CDDL HEADER END
+  */
++/* Modified 2026-12-26 by The Blueberry Pie OS Authors: a read of a mapped file maps at most 1 MiB at a time, and less when no such range is free (CDDL-1.0 section 3.3). */
+ /* Modified 2026-12-26 by The Blueberry Pie OS Authors: a new name above 255 bytes needs the longname property (CDDL-1.0 section 3.3). */
+ /* Modified 2026-12-26 by The Blueberry Pie OS Authors: a read of a mapped file maps the pages read-only, so that they stay clean (CDDL-1.0 section 3.3). */
+ /* Modified 2026-11-15 by The Blueberry Pie OS Authors: truncation by a user without the privilege clears the set-user-ID and set-group-ID bits of an executable file (CDDL-1.0 section 3.3). */
+@@ -312,8 +313,8 @@ update_pages(znode_t *zp, int64_t start, int len,
+  * NOTE: We will always "break up" the IO into PAGESIZE uiomoves when
+  *	 the file is memory mapped.
+  */
+-int
+-mappedread(struct znode *zp, int nbytes, zfs_uio_t *uio)
++static int
++mappedread_piece(struct znode *zp, int nbytes, zfs_uio_t *uio)
+ {
+ 	objset_t *os = zp->z_zfsvfs->z_os;
+ 	int len = nbytes;
+@@ -373,6 +374,28 @@ mappedread(struct znode *zp, int nbytes, zfs_uio_t *uio)
+ 
+ 	return (error);
+ }
++
++#define	MAPPEDREAD_PIECE	(1024 * 1024)
++
++int
++mappedread(struct znode *zp, int nbytes, zfs_uio_t *uio)
++{
++	int limit = MAPPEDREAD_PIECE;
++	int error = 0;
++
++	while (nbytes > 0) {
++		off_t start = zfs_uio_offset(uio);
++		int piece = MIN(nbytes, limit - (int)(start & (limit - 1)));
++
++		error = mappedread_piece(zp, piece, uio);
++		nbytes -= (int)(zfs_uio_offset(uio) - start);
++		if (error == ENOMEM && limit > PAGE_SIZE)
++			limit >>= 1;
++		else if (error != 0)
++			break;
++	}
++	return (error);
++}
+ #endif /* _KERNEL */
+ 
+ unsigned long zfs_delete_blocks = DMU_MAX_DELETEBLKCNT;

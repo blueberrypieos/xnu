@@ -1,0 +1,35 @@
+Description: A write from unreadable memory does not make the file longer
+ When a program's memory cannot be read in the middle of a write, the record
+ that was begun is dropped and its progress is taken back with a negative
+ count. The code only knew positive ones and counted the whole request as
+ written, so the file became as long as the request, with zeros at the end.
+ A negative count now moves the offset and the rest of the request back. The
+ write ends there with EFAULT, as before.
+Author: The Blueberry Pie OS Authors
+Forwarded: not-needed
+Last-Update: 2026-12-26
+
+--- a/src/openzfs/include/os/macos/spl/sys/uio.h
++++ b/src/openzfs/include/os/macos/spl/sys/uio.h
+@@ -18,6 +18,7 @@
+  *
+  * CDDL HEADER END
+  */
++/* Modified 2026-12-26 by The Blueberry Pie OS Authors: progress of a write can be taken back (CDDL-1.0 section 3.3). */
+ /* Modified 2026-12-26 by The Blueberry Pie OS Authors: advancing a request goes over the ends of its pieces (CDDL-1.0 section 3.3). */
+ /*
+  * Copyright 2010 Sun Microsystems, Inc. All rights reserved.
+@@ -194,7 +195,12 @@ extern void zfs_uio_xnu_skip(struct uio *, size_t);
+ static inline void
+ zfs_uio_advance(zfs_uio_t *uio, size_t size)
+ {
+-	if (uio->uio_iov == NULL) {
++	if (uio->uio_iov == NULL && (ssize_t)size < 0) {
++		uio_setresid(uio->uio_xnu,
++		    uio_resid(uio->uio_xnu) - (ssize_t)size);
++		uio_setoffset(uio->uio_xnu,
++		    uio_offset(uio->uio_xnu) + (ssize_t)size);
++	} else if (uio->uio_iov == NULL) {
+ 		zfs_uio_xnu_skip(uio->uio_xnu, size);
+ 	} else {
+ 		uio->uio_resid -= size;

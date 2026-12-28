@@ -7860,6 +7860,7 @@ Copyright: 1993-2026 Apple Inc.
 License: APSL-2.0 AND LicenseRef-APSL-2.0-OS-reference AND BSD-4-Clause-UC AND CMU-Mach
 
 Files: patches/0002-IONetworkingFamily-auto-name-interfaces.patch
+ patches/0061-interface-output-counts.patch
 Copyright: 1998-2021 Apple Inc.
  2026 The Blueberry Pie OS Authors
 License: APSL-2.0
@@ -8061,6 +8062,17 @@ Copyright: 1995-2016 Apple Inc.
  2026 The Blueberry Pie OS Authors
 License: LicenseRef-APSL-2.0-OS-reference AND BSD-4-Clause-UC
 
+Files: patches/0060-sigpipe-to-the-writing-thread.patch
+Copyright: 1995-2024 Apple Inc.
+ 1995, 1997, 2000-2002 Apple Computer, Inc.
+ 1987 Carnegie-Mellon University
+ 1995 NeXT Computer, Inc.
+ 1982, 1986, 1989-1991, 1993 The Regents of the University of California
+ UNIX System Laboratories, Inc.
+ 1998 David Greenman
+ 2026 The Blueberry Pie OS Authors
+License: LicenseRef-APSL-2.0-OS-reference AND BSD-4-Clause-UC AND CMU-Mach
+
 Files: patches/0040-memory-amount-without-holes.patch
 Copyright: 2007-2011 Apple Inc.
  2026 The Blueberry Pie OS Authors
@@ -8113,6 +8125,7 @@ License: CDDL-1.0
 
 Files: patches/0047-root-pool-lacks-a-vdev.patch
  patches/0048-root-pool-at-any-uptime.patch
+ patches/0052-root-pool-list-size.patch
 Copyright: 2015 Evan Susarret
  2026 The Blueberry Pie OS Authors
 License: CDDL-1.0
@@ -8130,6 +8143,13 @@ Copyright: 2005, 2010 Oracle and/or its affiliates
  2021-2022 Pawel Jakub Dawidek
  2026 The Blueberry Pie OS Authors
 License: CDDL-1.0
+
+Files: patches/0063-openzfs-failed-write-keeps-the-length.patch
+Copyright: 2010 Sun Microsystems, Inc
+ 1984, 1986-1989 AT&T
+ 1982, 1986, 1988 The Regents of the University of California
+ 2026 The Blueberry Pie OS Authors
+License: CDDL-1.0 AND BSD-4-Clause-UC
 
 Files: patches/0064-openzfs-attribute-with-a-bad-address.patch
 Copyright: 2011 Lawrence Livermore National Security, LLC
@@ -8173,6 +8193,65 @@ Copyright: 2010 Sun Microsystems, Inc
  2021 Jorgen Lundman <lundman@lundman.net>
  2026 The Blueberry Pie OS Authors
 License: CDDL-1.0 AND BSD-4-Clause-UC
+
+Files: patches/0067-openzfs-wake-the-largest-pieces.patch
+Copyright: 2010 Sun Microsystems, Inc
+ 2012 Delphix
+ 2012 Joyent, Inc
+ 2017, 2021, 2023 Sean Doran <smd@use.net>
+ 2026 The Blueberry Pie OS Authors
+License: CDDL-1.0
+
+Files: patches/0050-openzfs-free-magazines-when-memory-is-short.patch
+ patches/0056-openzfs-free-idle-magazines.patch
+Copyright: 2008 MacZFS
+ 2013, 2020 Jorgen Lundman <lundman@lundman.net>
+ 2014 Brendon Humphrey <brendon.humphrey@mac.com>
+ 2017, 2021, 2023 Sean Doran <smd@use.net>
+ 2015 Nexenta Systems, Inc
+ 2026 The Blueberry Pie OS Authors
+License: CDDL-1.0
+
+Files: patches/0051-openzfs-mapped-read-keeps-pages-clean.patch
+ patches/0057-openzfs-mapped-read-in-pieces.patch
+Copyright: 2005, 2010 Oracle and/or its affiliates
+ 2012, 2018 Delphix
+ 2015 Chunwei Chen
+ 2017 Nexenta Systems, Inc
+ 2013, 2020 Jorgen Lundman <lundman@lundman.net>
+ 2007 Jeremy Teo
+ 2010 Robert Milkowski
+ 2026 The Blueberry Pie OS Authors
+License: CDDL-1.0
+
+Files: patches/0053-openzfs-failed-flush-completes-once.patch
+Copyright: 1994, 2005, 2010 Oracle and/or its affiliates
+ 2007 Sun Microsystems, Inc
+ 2013 Joyent, Inc
+ 2015 Evan Susarret
+ 2014, 2016 Jorgen Lundman
+ 2012, 2016 Delphix
+ 2016 Nexenta Systems, Inc
+ 2026 The Blueberry Pie OS Authors
+License: CDDL-1.0
+
+Files: patches/0054-openzfs-long-names-need-the-property.patch
+Copyright: 2005, 2010 Oracle and/or its affiliates
+ 2012-2013, 2016, 2018 Delphix
+ 2015 Chunwei Chen
+ 2017 Nexenta Systems, Inc
+ 2013, 2020 Jorgen Lundman <lundman@lundman.net>
+ 2007 Jeremy Teo
+ 2010 Robert Milkowski
+ 2026 The Blueberry Pie OS Authors
+License: CDDL-1.0
+
+Files: patches/0055-openzfs-heap-range.patch
+Copyright: 1998, 2008, 2010 Oracle and/or its affiliates
+ 2008 MacZFS
+ 2013, 2020 Jorgen Lundman <lundman@lundman.net>
+ 2026 The Blueberry Pie OS Authors
+License: CDDL-1.0
 
 Files: patches/0032-protected-trial-root.patch
 Copyright: 2005, 2010 Oracle and/or its affiliates

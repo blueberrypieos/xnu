@@ -1,0 +1,125 @@
+Description: New names above 255 bytes need the longname property
+ create, mkdir, symlink, link and rename return ENAMETOOLONG for a new name
+ above 255 bytes while the longname property is off, as on the other systems.
+ Names that exist can still be looked up, opened, removed and renamed to
+ shorter ones. The replay of the intent log accepts them, so that no record
+ is lost. With longname=on, such a name now activates the longname feature of
+ the pool, so that systems without it do not open the dataset.
+Author: The Blueberry Pie OS Authors
+Forwarded: not-needed
+Last-Update: 2026-12-26
+
+--- a/src/openzfs/module/os/macos/zfs/zfs_dir.c
++++ b/src/openzfs/module/os/macos/zfs/zfs_dir.c
+@@ -18,6 +18,7 @@
+  *
+  * CDDL HEADER END
+  */
++/* Modified 2026-12-26 by The Blueberry Pie OS Authors: a name above 255 bytes activates the longname feature of the pool (CDDL-1.0 section 3.3). */
+ 
+ /*
+  * Copyright (c) 2005, 2010, Oracle and/or its affiliates. All rights reserved.
+@@ -56,6 +57,7 @@
+ #include <sys/zfs_sa.h>
+ #include <sys/dmu_objset.h>
+ #include <sys/dsl_dir.h>
++#include <sys/zfeature.h>
+ 
+ /*
+  * zfs_match_find() is used by zfs_dirent_lock() to perform zap lookups
+@@ -834,6 +836,17 @@ zfs_link_create(zfs_dirlock_t *dl, znode_t *zp, dmu_tx_t *tx, int flag)
+ 		return (error);
+ 	}
+ 
++	/*
++	 * If we added a longname activate the SPA_FEATURE_LONGNAME.
++	 */
++	if (strlen(dl->dl_name) >= ZAP_MAXNAMELEN &&
++	    spa_feature_is_enabled(dmu_objset_spa(zfsvfs->z_os),
++	    SPA_FEATURE_LONGNAME)) {
++		dsl_dataset_t *ds = dmu_objset_ds(zfsvfs->z_os);
++		ds->ds_feature_activation[SPA_FEATURE_LONGNAME] =
++		    (void *)B_TRUE;
++	}
++
+ 	SA_ADD_BULK_ATTR(bulk, count, SA_ZPL_PARENT(zfsvfs), NULL,
+ 	    &dzp->z_id, sizeof (dzp->z_id));
+ 	SA_ADD_BULK_ATTR(bulk, count, SA_ZPL_FLAGS(zfsvfs), NULL,
+--- a/src/openzfs/module/os/macos/zfs/zfs_vnops_os.c
++++ b/src/openzfs/module/os/macos/zfs/zfs_vnops_os.c
+@@ -18,6 +18,7 @@
+  *
+  * CDDL HEADER END
+  */
++/* Modified 2026-12-26 by The Blueberry Pie OS Authors: a new name above 255 bytes needs the longname property (CDDL-1.0 section 3.3). */
+ /* Modified 2026-12-26 by The Blueberry Pie OS Authors: a read of a mapped file maps the pages read-only, so that they stay clean (CDDL-1.0 section 3.3). */
+ /* Modified 2026-11-15 by The Blueberry Pie OS Authors: truncation by a user without the privilege clears the set-user-ID and set-group-ID bits of an executable file (CDDL-1.0 section 3.3). */
+ 
+@@ -532,6 +533,17 @@ zfs_lookup(znode_t *zdp, char *nm, znode_t **zpp, int flags,
+ 	return (error);
+ }
+ 
++static inline bool
++is_nametoolong(zfsvfs_t *zfsvfs, const char *name)
++{
++	size_t dlen = strlen(name);
++
++	if (zfsvfs->z_replay)
++		return (false);
++	return ((!zfsvfs->z_longname && dlen >= ZAP_MAXNAMELEN) ||
++	    dlen >= ZAP_MAXNAMELEN_NEW);
++}
++
+ /*
+  * Attempt to create a new entry in a directory.  If the entry
+  * already exists, truncate the file if permissible, else return
+@@ -589,6 +601,9 @@ zfs_create(znode_t *dzp, char *name, vattr_t *vap, int excl,
+ 	if (name == NULL)
+ 		return (SET_ERROR(EINVAL));
+ 
++	if (is_nametoolong(zfsvfs, name))
++		return (SET_ERROR(ENAMETOOLONG));
++
+ 	if ((error = zfs_enter_verify_zp(zfsvfs, dzp, FTAG)) != 0)
+ 		return (error);
+ 	os = zfsvfs->z_os;
+@@ -1104,6 +1119,9 @@ zfs_mkdir(znode_t *dzp, char *dirname, vattr_t *vap, znode_t **zpp,
+ 	if (dirname == NULL)
+ 		return (SET_ERROR(EINVAL));
+ 
++	if (is_nametoolong(zfsvfs, dirname))
++		return (SET_ERROR(ENAMETOOLONG));
++
+ 	if ((error = zfs_enter_verify_zp(zfsvfs, dzp, FTAG)) != 0)
+ 		return (error);
+ 	zilog = zfsvfs->z_log;
+@@ -2940,6 +2958,9 @@ zfs_rename(znode_t *sdzp, char *snm, znode_t *tdzp, char *tnm,
+ 	if (snm == NULL || tnm == NULL)
+ 		return (SET_ERROR(EINVAL));
+ 
++	if (is_nametoolong(zfsvfs, tnm))
++		return (SET_ERROR(ENAMETOOLONG));
++
+ 	if ((error = zfs_enter_verify_zp(zfsvfs, sdzp, FTAG)) != 0)
+ 		return (error);
+ 	zilog = zfsvfs->z_log;
+@@ -3358,6 +3379,9 @@ zfs_symlink(znode_t *dzp, char *name, vattr_t *vap, char *link,
+ 	if (name == NULL)
+ 		return (SET_ERROR(EINVAL));
+ 
++	if (is_nametoolong(zfsvfs, name))
++		return (SET_ERROR(ENAMETOOLONG));
++
+ 	if ((error = zfs_enter_verify_zp(zfsvfs, dzp, FTAG)) != 0)
+ 		return (error);
+ 	zilog = zfsvfs->z_log;
+@@ -3565,6 +3589,9 @@ zfs_link(znode_t *tdzp, znode_t *szp, char *name, cred_t *cr,
+ 	if (name == NULL)
+ 		return (SET_ERROR(EINVAL));
+ 
++	if (is_nametoolong(zfsvfs, name))
++		return (SET_ERROR(ENAMETOOLONG));
++
+ 	if ((error = zfs_enter_verify_zp(zfsvfs, tdzp, FTAG)) != 0)
+ 		return (error);
+ 

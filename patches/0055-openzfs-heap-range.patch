@@ -1,0 +1,80 @@
+Description: The ZFS heap has an address range of its own
+ The SPL took its memory with IOMallocAligned(), from the range that all
+ shared data of the kernel uses. The kernels for the Raspberry Pi 4 and the
+ H700 have only 48 GiB of addresses for everything, and give them out in
+ chunks of 8 or 16 places of one size. One 4 KiB buffer that ZFS keeps held a
+ 32 KiB span and 512 KiB of addresses, so after some hours no large free range
+ was left for the others. The built-in ZFS now calls zfs_heap_alloc() and
+ zfs_heap_free() of bsd/vfs/vfs_zfs_builtin.c, and its limit for the memory
+ comes from zfs_heap_limit().
+Author: The Blueberry Pie OS Authors
+Forwarded: not-needed
+Last-Update: 2026-12-26
+
+--- a/src/openzfs/module/os/macos/spl/spl-osx.c
++++ b/src/openzfs/module/os/macos/spl/spl-osx.c
+@@ -18,6 +18,7 @@
+  *
+  * CDDL HEADER END
+  */
++/* Modified 2026-12-26 by The Blueberry Pie OS Authors: the memory for the built-in ZFS is limited by its address range (CDDL-1.0 section 3.3). */
+ 
+ /*
+  *
+@@ -509,6 +510,10 @@ spl_start(kmod_info_t *ki, void *d)
+ 	 */
+ 	real_total_memory = total_memory;
+ 	total_memory = total_memory * 50ULL / 100ULL;
++#ifdef ZFS_BUILTIN
++	extern uint64_t zfs_heap_limit(void);
++	total_memory = MIN(total_memory, zfs_heap_limit());
++#endif
+ 	physmem = total_memory / PAGE_SIZE;
+ 
+ #if defined(__arm64__)
+--- a/src/openzfs/module/os/macos/spl/spl-seg_kmem.c
++++ b/src/openzfs/module/os/macos/spl/spl-seg_kmem.c
+@@ -18,6 +18,7 @@
+  *
+  * CDDL HEADER END
+  */
++/* Modified 2026-12-26 by The Blueberry Pie OS Authors: the built-in ZFS takes its memory from an address range of its own (CDDL-1.0 section 3.3). */
+ /*
+  * Copyright (c) 1998, 2010, Oracle and/or its affiliates. All rights reserved.
+  */
+@@ -120,6 +121,11 @@ void *IOMallocAligned(vm_size_t size, vm_offset_t alignment);
+ void IOFree(const void *address, vm_size_t size);
+ void IOFreeAligned(const void *address, vm_size_t size);
+ 
++#ifdef ZFS_BUILTIN
++void *zfs_heap_alloc(vm_size_t size);
++void zfs_heap_free(const void *address, vm_size_t size);
++#endif
++
+ #endif /* _KERNEL */
+ 
+ typedef int page_t;
+@@ -181,6 +187,11 @@ osif_malloc(uint64_t size)
+ 	 */
+ 	const uint64_t align = 8;
+ 
++#ifdef ZFS_BUILTIN
++	if (size >= PAGESIZE)
++		tr = zfs_heap_alloc(size);
++	else
++#endif
+ 	tr = IOMallocAligned(size, align);
+ 	if (tr != NULL)
+ 		kr = KERN_SUCCESS;
+@@ -215,6 +226,11 @@ void
+ osif_free(const void *buf, uint64_t size)
+ {
+ #ifdef _KERNEL
++#ifdef ZFS_BUILTIN
++	if (size >= PAGESIZE)
++		zfs_heap_free(buf, size);
++	else
++#endif
+ 	IOFreeAligned(buf, size);
+ 	atomic_inc_64(&stat_osif_free);
+ 	atomic_sub_64(&segkmem_total_mem_allocated, size);

@@ -251,7 +251,7 @@ bool
 PIEUSBMassStorage::start(IOService *provider)
 {
 	intf = OSDynamicCast(PIEUSBInterface, provider);
-	if (intf == NULL || !super::start(provider)) {
+	if (intf == NULL || intf->claim(this) != kIOReturnSuccess || !super::start(provider)) {
 		return false;
 	}
 	for (unsigned i = 0; i < intf->numEndpoints; i++) {

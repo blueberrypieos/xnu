@@ -14,6 +14,8 @@
  * had when its interfaces were published. Once it has gone, current is
  * false and a call for it returns kIOReturnNoDevice. publishInterfaces
  * and terminateInterfaces are shared by the controllers.
+ *
+ * A controller without requests returns kIOReturnUnsupported for them.
  */
 class PIEUSBHost : public IOService
 {
@@ -39,9 +41,26 @@ public:
 	virtual IOReturn startIsoch(uint32_t slot, const struct PIEUSBEndpoint *ep, uint32_t packets, uint32_t count,
 	    OSObject *target, PIEUSBIsochAction action, uint32_t generation);
 
-	void publishInterfaces(uint32_t slot, uint32_t generation, uint8_t port, uint8_t speed, const uint8_t *dev,
-	    const uint8_t *cfg, uint32_t cfgLength);
+	virtual IOReturn openRequests(uint32_t slot, const struct PIEUSBEndpoint *ep, uint32_t size, uint32_t count,
+	    OSObject *target, PIEUSBRequestAction action, IOBufferMemoryDescriptor **buffers, uint32_t generation);
+	virtual IOReturn request(uint32_t slot, uint8_t endpointAddress, uint32_t buffer, uint32_t length,
+	    const uint8_t *setup, bool zeroPacket, uint32_t generation);
+	virtual IOReturn cancelRequests(uint32_t slot, uint8_t endpointAddress, uint32_t buffers, uint32_t generation);
+	virtual IOReturn resetRequests(uint32_t slot, uint8_t endpointAddress, uint32_t generation);
+	virtual IOReturn closeRequests(uint32_t slot, uint8_t endpointAddress, uint32_t generation);
+	virtual IOReturn resetDevice(uint32_t slot, uint32_t generation);
+
+	void publishInterfaces(uint32_t slot, uint32_t generation, uint8_t port, uint32_t route, uint8_t speed,
+	    const uint8_t *dev, const uint8_t *cfg, uint32_t cfgLength);
 	void terminateInterfaces(uint32_t slot, uint32_t generation);
+	PIEUSBInterface *copyInterface(uint32_t slot, uint32_t generation, uint8_t number);
+	PIEUSBDevice *copyDevice(uint32_t slot, uint32_t generation);
+	IOReturn claimAll(uint32_t slot, uint32_t generation, IOService *driver, OSArray *claimed);
+	void unclaimAll(OSArray *claimed, IOService *driver);
+
+private:
+	PIEUSBDevice *publishDevice(uint32_t slot, uint32_t generation, uint8_t port, uint32_t route, uint8_t speed,
+	    const uint8_t *dev, const uint8_t *cfg, uint32_t cfgLength);
 };
 
 #endif

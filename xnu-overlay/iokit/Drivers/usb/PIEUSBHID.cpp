@@ -764,7 +764,7 @@ PIEUSBHID::start(IOService *provider)
 		return false;
 	}
 	intf = OSDynamicCast(PIEUSBInterface, provider);
-	if (intf == NULL) {
+	if (intf == NULL || intf->claim(this) != kIOReturnSuccess) {
 		return false;
 	}
 	lock = IOLockAlloc();

@@ -1,0 +1,297 @@
+Description: Send SIGPIPE to the thread that wrote
+ A write to a pipe, FIFO or socket whose reader is gone raised SIGPIPE for
+ the process, and a thread that does not block the signal took it. Now
+ psignal_pipe() raises it for the thread that wrote. If that thread blocks
+ it, it stays pending there, and sigwait in another thread leaves it alone.
+ sigwait takes the caller's own pending signals first. A SIGPIPE for the
+ process, as from kill, can wait on the same thread. Each of the two is taken
+ once, and exec keeps both. kqueue's signal filter still sees the signal, and
+ one failed message of sendmsg_x raises it once. An asynchronous write raises
+ it for the process, because the thread that asked for the write has gone on.
+Author: The Blueberry Pie OS Authors
+Forwarded: not-needed
+Last-Update: 2026-12-27
+
+--- a/xnu/bsd/kern/kern_exec.c
++++ b/xnu/bsd/kern/kern_exec.c
+@@ -25,6 +25,7 @@
+  *
+  * @APPLE_OSREFERENCE_LICENSE_HEADER_END@
+  */
++/* Modified 2026-12-27: exec keeps whose a pending signal is (APSL 2.0 section 2.2(b)). */
+ /* Copyright (c) 1995 NeXT Computer, Inc. All Rights Reserved */
+ /*
+  * Mach Operating System
+@@ -5838,6 +5839,8 @@ proc_exec_switch_task(proc_t old_proc, proc_t new_proc, task_t old_task, task_t
+ 		act_set_astbsd(new_thread);
+ 		new_uthread->uu_siglist |= old_uthread->uu_siglist;
+ 		new_uthread->uu_siglist |= old_proc->p_siglist;
++		new_uthread->uu_sigown = old_uthread->uu_siglist & old_uthread->uu_sigown;
++		new_uthread->uu_sigtwo = new_uthread->uu_sigown & (old_uthread->uu_sigtwo | old_proc->p_siglist);
+ 		new_uthread->uu_sigwait = old_uthread->uu_sigwait;
+ 		new_uthread->uu_sigmask = old_uthread->uu_sigmask;
+ 		new_uthread->uu_oldmask = old_uthread->uu_oldmask;
+--- a/xnu/bsd/kern/kern_sig.c
++++ b/xnu/bsd/kern/kern_sig.c
+@@ -25,6 +25,7 @@
+  *
+  * @APPLE_OSREFERENCE_LICENSE_HEADER_END@
+  */
++/* Modified 2026-12-27: SIGPIPE goes to the thread that wrote (APSL 2.0 section 2.2(b)). */
+ /* Modified 2026-12-15: sigaction reports SA_RESETHAND in the old action (APSL 2.0 section 2.2(b)). */
+ /*
+  * Copyright (c) 1982, 1986, 1989, 1991, 1993
+@@ -192,6 +193,7 @@ static kern_return_t get_signalthread(proc_t, int, thread_t *);
+ #define PSIG_VFORK      0x2
+ #define PSIG_THREAD     0x4
+ #define PSIG_TRY_THREAD 0x8
++#define PSIG_OWN        0x10
+ 
+ static os_reason_t build_signal_reason(int signum, const char *procname);
+ static void psignal_internal(proc_t p, task_t task, thread_t thread, int flavor, int signum, os_reason_t signal_reason);
+@@ -540,6 +542,22 @@ sigaction(proc_t p, struct sigaction_args *uap, __unused int32_t *retval)
+ 	return error;
+ }
+ 
++/*
++ * Take one pending signal: the thread's own one or the one for the process. If
++ * both are pending, the other one stays.
++ */
++static void
++siglist_take(struct uthread *uth, sigset_t mask, bool own)
++{
++	if ((uth->uu_siglist & uth->uu_sigown & uth->uu_sigtwo & mask) == 0) {
++		uth->uu_siglist &= ~mask;
++		uth->uu_sigown &= ~mask;
++	} else if (own) {
++		uth->uu_sigown &= ~mask;
++	}
++	uth->uu_sigtwo &= ~mask;
++}
++
+ /* Routines to manipulate bits on all threads */
+ int
+ clear_procsiglist(proc_t p, int bit, boolean_t in_signalstart)
+@@ -1245,9 +1263,12 @@ __sigwait_nocancel(proc_t p, struct __sigwait_nocancel_args *uap, __unused int32
+ 	proc_lock(p);
+ 
+ 	proc_signalstart(p, 1);
+-	TAILQ_FOREACH(uth, &p->p_uthlist, uu_list) {
+-		if ((sigw = uth->uu_siglist & siglist)) {
+-			break;
++	uth = ut;
++	if ((sigw = uth->uu_siglist & siglist) == 0) {
++		TAILQ_FOREACH(uth, &p->p_uthlist, uu_list) {
++			if ((sigw = uth->uu_siglist & (~uth->uu_sigown | uth->uu_sigtwo) & siglist)) {
++				break;
++			}
+ 		}
+ 	}
+ 	proc_signalend(p, 1);
+@@ -1293,7 +1314,7 @@ sigwait1:
+ 			panic("sigwait with no signal wakeup");
+ 		}
+ 		/* Clear the pending signal in the thread it was delivered */
+-		uth->uu_siglist &= ~(sigmask(signum));
++		siglist_take(uth, sigmask(signum), uth == ut);
+ 
+ #if CONFIG_DTRACE
+ 		DTRACE_PROC2(signal__clear, int, signum, siginfo_t *, &(ut->t_dtrace_siginfo));
+@@ -2126,7 +2147,7 @@ psignal_internal(proc_t p, task_t task, thread_t thread, int flavor, int signum,
+ 		return;
+ 	}
+ 
+-	if ((flavor & (PSIG_VFORK | PSIG_THREAD)) == 0) {
++	if ((flavor & (PSIG_VFORK | PSIG_THREAD)) == 0 || (flavor & PSIG_OWN)) {
+ 		proc_knote(sig_proc, NOTE_SIGNAL | signum);
+ 	}
+ 
+@@ -2249,6 +2270,14 @@ psignal_internal(proc_t p, task_t task, thread_t thread, int flavor, int signum,
+ 		uth->uu_siglist &= ~contsigmask;
+ 	}
+ 
++	if ((uth->uu_siglist & mask) == 0) {
++		uth->uu_sigown &= ~mask;
++		uth->uu_sigtwo &= ~mask;
++		uth->uu_sigown |= (flavor & PSIG_OWN) ? mask : 0;
++	} else if (((flavor & PSIG_OWN) != 0) != ((uth->uu_sigown & mask) != 0)) {
++		uth->uu_sigown |= mask;
++		uth->uu_sigtwo |= mask;
++	}
+ 	uth->uu_siglist |= mask;
+ 
+ 	/*
+@@ -2627,6 +2656,19 @@ psignal_uthread(thread_t thread, int signum)
+ 	psignal_internal(PROC_NULL, TASK_NULL, thread, PSIG_THREAD, signum, NULL);
+ }
+ 
++void
++psignal_pipe(vfs_context_t ctx)
++{
++	proc_t p = vfs_context_proc(ctx);
++	thread_t thread = vfs_context_thread(ctx);
++
++	if (thread == current_thread()) {
++		psignal_internal(p, TASK_NULL, thread, PSIG_THREAD | PSIG_OWN, SIGPIPE, NULL);
++	} else {
++		psignal(p, SIGPIPE);
++	}
++}
++
+ /* same as psignal(), but prefer delivery to 'thread' if possible */
+ void
+ psignal_try_thread(proc_t p, thread_t thread, int signum)
+@@ -2925,7 +2967,7 @@ issignal_locked(proc_t p)
+ 	/* NOTREACHED */
+ 
+ deliver_sig:
+-	ut->uu_siglist &= ~mask;
++	siglist_take(ut, mask, true);
+ 	retval = signum;
+ 
+ out:
+@@ -3094,7 +3136,9 @@ postsig_locked(int signum)
+ 
+ 	ut = current_uthread();
+ 	mask = sigmask(signum);
+-	ut->uu_siglist &= ~mask;
++	if (signum != SIGPIPE) {
++		ut->uu_siglist &= ~mask;
++	}
+ 	catcher = SIGACTION(p, signum);
+ 	if (catcher == SIG_DFL) {
+ 		/*
+--- a/xnu/bsd/kern/sys_generic.c
++++ b/xnu/bsd/kern/sys_generic.c
+@@ -25,6 +25,7 @@
+  *
+  * @APPLE_OSREFERENCE_LICENSE_HEADER_END@
+  */
++/* Modified 2026-12-25: SIGPIPE goes to the thread that wrote (APSL 2.0 section 2.2(b)). */
+ /* Copyright (c) 1995 NeXT Computer, Inc. All Rights Reserved */
+ /*
+  * Copyright (c) 1982, 1986, 1989, 1993
+@@ -603,8 +604,7 @@ fp_writev(vfs_context_t ctx, struct fileproc *fp, uio_t uio, int flags,
+ 	case EPIPE:
+ 		if (fp->f_type != DTYPE_SOCKET &&
+ 		    (fp->fp_glob->fg_lflags & FG_NOSIGPIPE) == 0) {
+-			/* XXX Raise the signal on the thread? */
+-			psignal(vfs_context_proc(ctx), SIGPIPE);
++			psignal_pipe(ctx);
+ 		}
+ 		break;
+ 
+--- a/xnu/bsd/kern/sys_socket.c
++++ b/xnu/bsd/kern/sys_socket.c
+@@ -25,6 +25,7 @@
+  *
+  * @APPLE_OSREFERENCE_LICENSE_HEADER_END@
+  */
++/* Modified 2026-12-25: SIGPIPE goes to the thread that wrote (APSL 2.0 section 2.2(b)). */
+ /*
+  * Copyright (c) 1982, 1986, 1990, 1993
+  *	The Regents of the University of California.  All rights reserved.
+@@ -141,7 +142,6 @@ soo_write(struct fileproc *fp, struct uio *uio, __unused int flags,
+ 	int (*fsosend)(struct socket *so2, struct sockaddr *addr,
+ 	    struct uio *uio2, struct mbuf *top, struct mbuf *control,
+ 	    int flags2);
+-	proc_t procp;
+ 
+ 	if ((so = (struct socket *)fp_get_data(fp)) == NULL) {
+ 		/* This is not a valid open file descriptor */
+@@ -153,9 +153,8 @@ soo_write(struct fileproc *fp, struct uio *uio, __unused int flags,
+ 	stat = (*fsosend)(so, 0, uio, 0, 0, 0);
+ 
+ 	/* Generation of SIGPIPE can be controlled per socket */
+-	procp = vfs_context_proc(ctx);
+ 	if (stat == EPIPE && !(so->so_flags & SOF_NOSIGPIPE)) {
+-		psignal(procp, SIGPIPE);
++		psignal_pipe(ctx);
+ 	}
+ 
+ 	return stat;
+--- a/xnu/bsd/kern/uipc_syscalls.c
++++ b/xnu/bsd/kern/uipc_syscalls.c
+@@ -25,6 +25,7 @@
+  *
+  * @APPLE_OSREFERENCE_LICENSE_HEADER_END@
+  */
++/* Modified 2026-12-27: SIGPIPE goes to the thread that wrote, once for each send (APSL 2.0 section 2.2(b)). */
+ /*
+  * Copyright (c) 1982, 1986, 1989, 1990, 1993
+  *	The Regents of the University of California.  All rights reserved.
+@@ -1319,7 +1320,7 @@ free1:
+  *	sockargs:???
+  */
+ static int
+-sendit(proc_ref_t p, struct socket *so, user_msghdr_ref_t mp, uio_t uiop,
++sendit(__unused proc_ref_t p, struct socket *so, user_msghdr_ref_t mp, uio_t uiop,
+     int flags, int32_ref_t retval)
+ {
+ 	mbuf_ref_t  control = NULL;
+@@ -1388,7 +1389,7 @@ sendit(proc_ref_t p, struct socket *so, user_msghdr_ref_t mp, uio_t uiop,
+ 		/* Generation of SIGPIPE can be controlled per socket */
+ 		if (error == EPIPE && !(so->so_flags & SOF_NOSIGPIPE) &&
+ 		    !(flags & MSG_NOSIGNAL)) {
+-			psignal(p, SIGPIPE);
++			psignal_pipe(vfs_context_current());
+ 		}
+ 	}
+ 	if (error == 0) {
+@@ -1960,9 +1961,9 @@ done:
+ 			error = 0;
+ 		}
+ 		/* Generation of SIGPIPE can be controlled per socket */
+-		if (error == EPIPE && !(so->so_flags & SOF_NOSIGPIPE) &&
++		if (error == EPIPE && auio == NULL && !(so->so_flags & SOF_NOSIGPIPE) &&
+ 		    !(uap->flags & MSG_NOSIGNAL)) {
+-			psignal(p, SIGPIPE);
++			psignal_pipe(vfs_context_current());
+ 		}
+ 	}
+ 	if (error == 0) {
+--- a/xnu/bsd/sys/signalvar.h
++++ b/xnu/bsd/sys/signalvar.h
+@@ -25,6 +25,7 @@
+  *
+  * @APPLE_OSREFERENCE_LICENSE_HEADER_END@
+  */
++/* Modified 2026-12-25: SIGPIPE goes to the thread that wrote (APSL 2.0 section 2.2(b)). */
+ /* Copyright (c) 1995 NeXT Computer, Inc. All Rights Reserved */
+ /*
+  * Copyright (c) 1991, 1993
+@@ -199,6 +200,7 @@ int     hassigprop(int sig, int prop);
+ int setsigvec(proc_t, thread_t, int signum, struct __kern_sigaction *, boolean_t in_sigstart);
+ 
+ struct os_reason;
++struct vfs_context;
+ /*
+  * Machine-dependent functions:
+  */
+@@ -213,6 +215,7 @@ void    psignal_try_thread_with_reason(proc_t, thread_t, int, struct os_reason*)
+ void    psignal_try_thread_with_reason_locked(proc_t, thread_t, int, struct os_reason*);
+ void    psignal_thread_with_reason(proc_t, thread_t, int, struct os_reason*);
+ void    psignal_uthread(thread_t, int);
++void    psignal_pipe(struct vfs_context *ctx);
+ void    pgsignal(struct pgrp *pgrp, int sig, int checkctty);
+ void    tty_pgsignal_locked(struct tty * tp, int sig, int checkctty);
+ void    threadsignal(thread_t sig_actthread, int signum,
+--- a/xnu/bsd/sys/user.h
++++ b/xnu/bsd/sys/user.h
+@@ -25,6 +25,7 @@
+  *
+  * @APPLE_OSREFERENCE_LICENSE_HEADER_END@
+  */
++/* Modified 2026-12-27: SIGPIPE goes to the thread that wrote (APSL 2.0 section 2.2(b)). */
+ /* Copyright (c) 1995, 1997 Apple Computer, Inc. All Rights Reserved */
+ /*
+  * Copyright (c) 1982, 1986, 1989, 1991, 1993
+@@ -216,6 +217,8 @@ struct uthread {
+ 	sigset_t uu_sigwait;                            /*  sigwait on this thread*/
+ 	sigset_t uu_sigmask;                            /* signal mask for the thread */
+ 	sigset_t uu_oldmask;                            /* signal mask saved before sigpause */
++	sigset_t uu_sigown;                             /* pending signals that only this thread may take */
++	sigset_t uu_sigtwo;                             /* those of uu_sigown that are pending for the process too */
+ 	user_addr_t uu_sigreturn_token;                 /* random token used to validate sigreturn arguments */
+ 	uint32_t uu_sigreturn_diversifier;              /* random diversifier used to validate user signed sigreturn pc/lr */
+ 	int uu_pending_sigreturn;                       /* Pending sigreturn count */

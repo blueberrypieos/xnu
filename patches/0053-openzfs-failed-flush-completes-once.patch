@@ -1,0 +1,76 @@
+Description: Complete a cache flush exactly once
+ A flush that failed called the completion callback and returned the error,
+ and the caller then executed the same zio again. The callback now runs only
+ on success. A flush that is not sent, because of zfs_nocacheflush or a disk
+ without a write cache, completes its zio and does not go on to the code for
+ reads and writes.
+Author: Joergen Lundman <lundman@lundman.net>
+Origin: upstream, https://github.com/openzfsonosx/openzfs-fork/commit/5b208109b9dab13783786ee92fdb8b81c050a3e9
+Last-Update: 2026-12-26
+
+--- a/src/openzfs/module/os/macos/zfs/ldi_osx.c
++++ b/src/openzfs/module/os/macos/zfs/ldi_osx.c
+@@ -18,6 +18,7 @@
+  *
+  * CDDL HEADER END
+  */
++/* Modified 2026-12-26 by The Blueberry Pie OS Authors: a failed cache flush does not call the completion callback, as the caller completes the request (CDDL-1.0 section 3.3). */
+ /*
+  * Copyright (c) 1994, 2010, Oracle and/or its affiliates. All rights reserved.
+  */
+@@ -2095,8 +2096,17 @@ ldi_ioctl(ldi_handle_t lh, int cmd, intptr_t arg,
+ 		}
+ 
+ 		dkc = (struct dk_callback *)arg;
+-		/* Issue completion callback if set */
+-		if (dkc->dkc_callback) {
++		/*
++		 * Issue the completion callback only on success.
++		 *
++		 * The caller (vdev_disk_io_start) treats a non-zero return as
++		 * "I own completion" and calls zio_execute(zio) itself.  If we
++		 * also fired the callback here, vdev_disk_ioctl_done() ->
++		 * zio_interrupt() would dispatch the very same zio->io_tqent a
++		 * second time, corrupting the taskq list.  Callback fires iff
++		 * error == 0, so the zio is completed exactly once.
++		 */
++		if (error == 0 && dkc->dkc_callback) {
+ 			(*dkc->dkc_callback)(dkc->dkc_cookie, error);
+ 		}
+ 
+--- a/src/openzfs/module/os/macos/zfs/vdev_disk.c
++++ b/src/openzfs/module/os/macos/zfs/vdev_disk.c
+@@ -18,6 +18,7 @@
+  *
+  * CDDL HEADER END
+  */
++/* Modified 2026-12-26 by The Blueberry Pie OS Authors: a cache flush that is not sent to the disk completes its request at once (CDDL-1.0 section 3.3). */
+ /* Modified 2026-12-27 by The Blueberry Pie OS Authors: a disk that the start pool is not imported from is closed again (CDDL-1.0 section 3.3). */
+ /*
+  * Based on Apple MacZFS source code
+@@ -635,12 +636,22 @@ vdev_disk_io_start(zio_t *zio)
+ 			return;
+ 		}
+ 
+-		if (zfs_nocacheflush)
+-			break;
++		/*
++		 * A flush we are not going to issue must still complete the
++		 * zio here.  Falling through the switch drops into the
++		 * READ/WRITE submission path below (which begins with
++		 * ASSERT(io_type == READ || WRITE)), handing a FLUSH zio to the
++		 * bio path -- an assert in debug, undefined in release.
++		 */
++		if (zfs_nocacheflush) {
++			zio_interrupt(zio);
++			return;
++		}
+ 
+ 		if (vd->vdev_nowritecache) {
+ 			zio->io_error = SET_ERROR(ENOTSUP);
+-			break;
++			zio_interrupt(zio);
++			return;
+ 		}
+ 
+ 		zio->io_vsd = dkc = kmem_alloc(sizeof (*dkc), KM_SLEEP);

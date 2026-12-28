@@ -40,22 +40,22 @@ enum {
 
 enum {
 	TRB_CYCLE = 1U << 0, TRB_TOGGLE = 1U << 1, TRB_ISP = 1U << 2, TRB_IOC = 1U << 5,
-	TRB_IDT = 1U << 6, TRB_BSR = 1U << 9, TRB_DIR_IN = 1U << 16,
+	TRB_CHAIN = 1U << 4, TRB_IDT = 1U << 6, TRB_BSR = 1U << 9, TRB_DIR_IN = 1U << 16,
 	TRB_BEI = 1U << 9, TRB_TLBPC_SHIFT = 16, TRB_SIA = 1U << 31,
 	TRB_TYPE_SHIFT = 10,
 
-	TRB_NORMAL = 1, TRB_SETUP = 2, TRB_DATA = 3, TRB_STATUS = 4, TRB_ISOCH = 5, TRB_LINK = 6,
+	TRB_NORMAL = 1, TRB_SETUP = 2, TRB_DATA = 3, TRB_STATUS = 4, TRB_ISOCH = 5, TRB_LINK = 6, TRB_NOOP = 8,
 	TRB_ENABLE_SLOT = 9, TRB_ADDRESS_DEVICE = 11, TRB_CONFIGURE_EP = 12, TRB_EVALUATE_CONTEXT = 13,
 	TRB_EV_TRANSFER = 32, TRB_EV_COMMAND = 33, TRB_EV_PORT = 34,
 
 	TRB_DISABLE_SLOT = 10, TRB_RESET_EP = 14, TRB_STOP_EP = 15, TRB_SET_TR_DEQUEUE = 16, TRB_NOOP_CMD = 23,
-	CC_SUCCESS = 1, CC_STALL = 6, CC_SHORT_PACKET = 13, CC_RING_UNDERRUN = 14, CC_RING_OVERRUN = 15,
-	CC_MISSED_SERVICE = 23, CC_RING_STOPPED = 24, CC_COMMAND_ABORTED = 25, CC_STOPPED = 26, CC_STOPPED_SHORT = 28,
+	CC_SUCCESS = 1, CC_BABBLE = 3, CC_STALL = 6, CC_SHORT_PACKET = 13, CC_RING_UNDERRUN = 14, CC_RING_OVERRUN = 15,
+	CC_CONTEXT_STATE = 19, CC_MISSED_SERVICE = 23, CC_RING_STOPPED = 24, CC_COMMAND_ABORTED = 25, CC_STOPPED = 26, CC_STOPPED_SHORT = 28,
 	CC_GONE = 0x100,
 
-	EP_STATE_RUNNING = 1, EP_STATE_HALTED = 2,
+	EP_STATE_RUNNING = 1, EP_STATE_HALTED = 2, EP_STATE_STOPPED = 3,
 
-	EP_ISOCH_OUT = 1, EP_BULK_OUT = 2, EP_CONTROL = 4, EP_ISOCH_IN = 5, EP_BULK_IN = 6, EP_INTERRUPT_IN = 7,
+	EP_ISOCH_OUT = 1, EP_BULK_OUT = 2, EP_INTERRUPT_OUT = 3, EP_CONTROL = 4, EP_ISOCH_IN = 5, EP_BULK_IN = 6, EP_INTERRUPT_IN = 7,
 	SPEED_FULL = 1, SPEED_LOW = 2, SPEED_HIGH = 3, SPEED_SUPER = 4,
 };
 
@@ -140,7 +140,35 @@ struct BulkQueue {
 	uint32_t endedThen;                     /* ended when the wait for check began */
 	bool stands;                            /* no event counts until restartQueues has stopped the endpoint */
 	uint32_t packetLengths[ISOCH_PACKETS_MAX];
+	/* A queue of requests has requestAction. A buffer's request is the TRBs that it owns, 64 KB in each. */
+	PIEUSBRequestAction requestAction;
+	uint8_t part[RING_TRBS];
+	uint32_t moved[QUEUE_BUFFERS_MAX];
+	bool paused;                            /* no doorbell: requests are being cancelled */
+	uint32_t cancelling;                    /* these, as long as they have not ended by themselves */
+	uint32_t zero;                          /* these end with an empty packet */
+	uint32_t consumer, used;                /* the first TRB that the controller may not have passed, and how many from there */
+	bool begun;                             /* the endpoint was stopped inside a request, or nobody knows */
+	IOBufferMemoryDescriptor **memOut;
 	struct BulkQueue *next;
+};
+
+#define REQUEST_BUFFERS_MAX    8
+#define REQUEST_BYTES_MAX      (1024 * 1024)
+#define REQUEST_SIZE_MAX       (256 * 1024)
+#define REQUEST_PART           65536U
+
+/* The requests on endpoint 0, one at a time. controlTransfer waits for it, or cancels it. */
+struct ControlPipe {
+	IOBufferMemoryDescriptor *mem;
+	uint64_t bufferPhys;
+	uint32_t size, length, moved;
+	bool counted;                           /* moved is known; else all of length once the status stage began */
+	uint64_t dataTRB, statusTRB;
+	OSObject *target;
+	PIEUSBRequestAction action;
+	bool busy;                              /* set under cmdLock in the gate, cleared in the gate */
+	bool halted;                            /* endpoint 0 is started anew before its next use */
 };
 
 struct Device {
@@ -148,9 +176,12 @@ struct Device {
 	bool gone;
 	bool broken;
 	bool timedOut;
+	bool renew;                             /* a reset was asked for */
+	volatile uint32_t rung;                 /* endpoints whose doorbell was rung since they were stopped */
 	uint32_t generation;
 	uint8_t port, speed;
 	uint32_t route;
+	uint32_t parent;                        /* the slot of its hub, or 0 */
 	uint8_t depth;
 	uint8_t ttSlot, ttPort;
 	bool isHub;
@@ -167,6 +198,7 @@ struct Device {
 	struct BulkPipe *bulk[MAX_DCI];
 	struct BulkQueue *queues[MAX_DCI];
 	struct BulkQueue *dead;
+	struct ControlPipe *control;
 	uint8_t maxDCI;
 };
 
@@ -262,6 +294,12 @@ class XHCIController : public PIEUSBHost
 		w32(base, off + 4, (uint32_t)(v >> 32));
 	}
 
+	void ringDoorbell(uint32_t slot, uint32_t dci)
+	{
+		OSBitOrAtomic(1U << dci, &devices[slot].rung);
+		w32(db, 4 * slot, dci);
+	}
+
 	void *allocDMA(size_t size, size_t align, uint64_t *phys);
 	void freeDMA(void *virt, uint64_t phys, size_t size);
 	void freePipe(struct InterruptPipe *pipe);
@@ -288,9 +326,32 @@ class XHCIController : public PIEUSBHost
 	static IOReturn gatedQueueStart(OSObject *owner, void *queue, void *slot, void *arg2, void *arg3);
 	static IOReturn gatedQueueTake(OSObject *owner, void *slot, void *dci, void *generation, void *out);
 	static IOReturn gatedQueueOut(OSObject *owner, void *args, void *arg1, void *arg2, void *arg3);
+	uint32_t ringRoom(const struct BulkQueue *s);
+	void ringPassed(struct BulkQueue *s, uint32_t index);
+	void ringStands(struct BulkQueue *s, uint32_t index);
+	void packRing(struct BulkQueue *s, uint32_t from);
+	void putRequest(struct BulkQueue *s, uint32_t b, uint32_t length, bool zeroPacket);
+	void requestEvent(uint32_t slot, struct BulkQueue *s, uint64_t trb, uint32_t code, uint32_t residual);
+	void requestEnd(struct BulkQueue *s, uint32_t b, IOReturn status);
+	void controlEvent(uint32_t slot, struct ControlPipe *c, uint64_t trb, uint32_t code, uint32_t residual);
+	void controlEnd(uint32_t slot, struct ControlPipe *c, IOReturn status);
+	bool restartControlLocked(uint32_t slot);
+	IOReturn cancelControlLocked(uint32_t slot);
+	IOReturn controlRequest(uint32_t slot, uint32_t buffer, uint32_t length, const uint8_t *setup, uint32_t generation);
+	void freeControl(struct ControlPipe *c);
+	static IOReturn gatedRequest(OSObject *owner, void *args, void *arg1, void *arg2, void *arg3);
+	static IOReturn gatedPause(OSObject *owner, void *queue, void *buffers, void *arg2, void *arg3);
+	static IOReturn gatedHalt(OSObject *owner, void *queue, void *halted, void *arg2, void *arg3);
+	static IOReturn gatedCancel(OSObject *owner, void *queue, void *slot, void *dequeue, void *arg3);
+	static IOReturn gatedCancelled(OSObject *owner, void *queue, void *slot, void *arg2, void *arg3);
+	static IOReturn gatedControl(OSObject *owner, void *args, void *arg1, void *arg2, void *arg3);
+	static IOReturn gatedControlSilence(OSObject *owner, void *control, void *arg1, void *arg2, void *arg3);
+	static IOReturn gatedControlBusy(OSObject *owner, void *control, void *arg1, void *arg2, void *arg3);
+	static IOReturn gatedControlTake(OSObject *owner, void *slot, void *out, void *arg2, void *arg3);
+	static IOReturn gatedControlEnd(OSObject *owner, void *slot, void *arg1, void *arg2, void *arg3);
 	static IOReturn gatedEvents(OSObject *owner, void *arg0, void *arg1, void *arg2, void *arg3);
 	void initRing(struct Ring *ring);
-	uint64_t ringPut(struct Ring *ring, uint64_t param, uint32_t status, uint32_t control);
+	uint64_t ringPut(struct Ring *ring, uint64_t param, uint32_t status, uint32_t control, bool hold = false);
 	IOReturn command(uint64_t param, uint32_t status, uint32_t control, uint32_t *slotOut);
 	IOReturn commandLocked(uint64_t param, uint32_t status, uint32_t control, uint32_t *slotOut);
 	IOReturn addEndpointLocked(uint32_t slot, uint32_t dci, uint32_t type, const struct PIEUSBEndpoint *ep,
@@ -313,7 +374,7 @@ class XHCIController : public PIEUSBHost
 	static void enumerationThread(void *arg, wait_result_t wr);
 	static void hubStatusChanged(OSObject *target, const uint8_t *data, uint32_t length);
 	void scanPorts(void);
-	void attachPort(uint32_t port);
+	void attachPort(uint32_t port, bool reset);
 	uint32_t attachDevice(uint8_t rootPort, uint32_t route, uint8_t depth, uint8_t speed, uint32_t parentSlot,
 	    uint8_t parentPort);
 	void detachDevice(uint32_t slot);
@@ -347,6 +408,16 @@ public:
 	virtual bool isochronous(uint8_t speed) const APPLE_KEXT_OVERRIDE { return speed == SPEED_FULL || speed == SPEED_HIGH; }
 	virtual IOReturn startIsoch(uint32_t slot, const struct PIEUSBEndpoint *ep, uint32_t packets, uint32_t count,
 	    OSObject *target, PIEUSBIsochAction action, uint32_t generation) APPLE_KEXT_OVERRIDE;
+	virtual IOReturn openRequests(uint32_t slot, const struct PIEUSBEndpoint *ep, uint32_t size, uint32_t count,
+	    OSObject *target, PIEUSBRequestAction action, IOBufferMemoryDescriptor **buffers,
+	    uint32_t generation) APPLE_KEXT_OVERRIDE;
+	virtual IOReturn request(uint32_t slot, uint8_t endpointAddress, uint32_t buffer, uint32_t length,
+	    const uint8_t *setup, bool zeroPacket, uint32_t generation) APPLE_KEXT_OVERRIDE;
+	virtual IOReturn cancelRequests(uint32_t slot, uint8_t endpointAddress, uint32_t buffers,
+	    uint32_t generation) APPLE_KEXT_OVERRIDE;
+	virtual IOReturn resetRequests(uint32_t slot, uint8_t endpointAddress, uint32_t generation) APPLE_KEXT_OVERRIDE;
+	virtual IOReturn closeRequests(uint32_t slot, uint8_t endpointAddress, uint32_t generation) APPLE_KEXT_OVERRIDE;
+	virtual IOReturn resetDevice(uint32_t slot, uint32_t generation) APPLE_KEXT_OVERRIDE;
 };
 
 #define super PIEUSBHost
@@ -410,18 +481,19 @@ XHCIController::initRing(struct Ring *ring)
 }
 
 uint64_t
-XHCIController::ringPut(struct Ring *ring, uint64_t param, uint32_t status, uint32_t control)
+/* With hold the controller does not take the TRB until its cycle bit is turned. */
+XHCIController::ringPut(struct Ring *ring, uint64_t param, uint32_t status, uint32_t control, bool hold)
 {
 	volatile struct TRB *t = &ring->trbs[ring->enqueue];
 	uint64_t phys = ring->phys + ring->enqueue * sizeof(struct TRB);
 	t->param = param;
 	t->status = status;
 	__builtin_arm_dmb(0xf);
-	t->control = (control & ~TRB_CYCLE) | ring->cycle;
+	t->control = (control & ~TRB_CYCLE) | (hold ? ring->cycle ^ 1 : ring->cycle);
 	__builtin_arm_dmb(0xf);
 	if (++ring->enqueue == RING_TRBS - 1) {
 		volatile struct TRB *link = &ring->trbs[RING_TRBS - 1];
-		link->control = (link->control & ~TRB_CYCLE) | ring->cycle;
+		link->control = (link->control & ~(TRB_CYCLE | TRB_CHAIN)) | (control & TRB_CHAIN) | ring->cycle;
 		ring->cycle ^= 1;
 		ring->enqueue = 0;
 	}
@@ -528,6 +600,9 @@ XHCIController::commandLocked(uint64_t param, uint32_t status, uint32_t control,
 		*slotOut = cmdSlot;
 	}
 	IOLockUnlock(waitLock);
+	if (code == CC_CONTEXT_STATE && ((control >> TRB_TYPE_SHIFT) & 0x3f) == TRB_STOP_EP) {
+		return kIOReturnNotReady;
+	}
 	if (code != CC_SUCCESS) {
 		IOLog("XHCI: command type %u failed, completion code %u\n", (control >> TRB_TYPE_SHIFT) & 0x3f, code);
 		return kIOReturnError;
@@ -615,16 +690,24 @@ XHCIController::noOpCommand(uint32_t index)
 	__builtin_arm_dmb(0xf);
 }
 
+/*
+ * The state in memory may be older than the last doorbell. An endpoint that
+ * was rung is stopped even if it seems to stand, and the controller is asked
+ * again as long as it says that the endpoint is not running yet.
+ */
+#define STOP_TRIES      100
 IOReturn
 XHCIController::stopEndpointLocked(uint32_t slot, uint32_t dci)
 {
 	struct Device *d = &devices[slot];
 	IOReturn ret = kIOReturnNotResponding;
-	for (int tries = 0; tries < 3; tries++) {
+	bool rung = (OSBitAndAtomic(~(1U << dci), &d->rung) & (1U << dci)) != 0;
+	int failed = 0;
+	for (int tries = 0; tries < STOP_TRIES && failed < 3; tries++) {
 		uint32_t state = endpointContext(d->outCtx, false, dci)[0] & 7;
 		if (state == EP_STATE_HALTED) {
 			ret = commandLocked(0, 0, TRB_RESET_EP << TRB_TYPE_SHIFT | slot << 24 | dci << 16, NULL);
-		} else if (state == EP_STATE_RUNNING) {
+		} else if (state == EP_STATE_RUNNING || (rung && state == EP_STATE_STOPPED)) {
 			ret = commandLocked(0, 0, TRB_STOP_EP << TRB_TYPE_SHIFT | slot << 24 | dci << 16, NULL);
 		} else {
 			return kIOReturnSuccess;
@@ -632,7 +715,16 @@ XHCIController::stopEndpointLocked(uint32_t slot, uint32_t dci)
 		if (ret == kIOReturnSuccess) {
 			return kIOReturnSuccess;
 		}
+		if (ret == kIOReturnNotReady) {
+			IOSleep(1);
+		} else {
+			failed++;
+		}
 	}
+	if (ret == kIOReturnNotReady && (endpointContext(d->outCtx, false, dci)[0] & 7) == EP_STATE_STOPPED) {
+		return kIOReturnSuccess;
+	}
+	OSBitOrAtomic(1U << dci, &d->rung);
 	return ret;
 }
 
@@ -664,7 +756,13 @@ XHCIController::interruptOccurred(IOInterruptEventSource *src, int count)
 				pipe = devices[slot].pipes[dci];
 				queue = devices[slot].queues[dci];
 			}
-			if (queue != NULL && queue->isochAction != NULL) {
+			struct ControlPipe *ctl = type == TRB_EV_TRANSFER && slot >= 1 && slot <= MAX_SLOTS && dci == 1 ?
+			    devices[slot].control : NULL;
+			if (ctl != NULL && ctl->busy) {
+				controlEvent(slot, ctl, e->param, code, e->status & 0xffffff);
+			} else if (queue != NULL && queue->requestAction != NULL) {
+				requestEvent(slot, queue, e->param, code, e->status & 0xffffff);
+			} else if (queue != NULL && queue->isochAction != NULL) {
 				isochEvent(slot, queue, e->param, code, e->status & 0xffffff);
 			} else if (queue != NULL) {
 				queueEvent(slot, queue, e->param, code, e->status & 0xffffff);
@@ -676,7 +774,7 @@ XHCIController::interruptOccurred(IOInterruptEventSource *src, int count)
 					pipe->action(pipe->target, pipe->buffer, pipe->length - residual);
 				}
 				ringPut(&pipe->ring, pipe->bufferPhys, pipe->length, TRB_NORMAL << TRB_TYPE_SHIFT | TRB_IOC | TRB_ISP);
-				w32(db, 4 * slot, dci);
+				ringDoorbell(slot, dci);
 			} else {
 				IOLockLock(waitLock);
 				bool match;
@@ -759,6 +857,30 @@ XHCIController::controlTransfer(uint32_t slot, uint8_t bmRequestType, uint8_t bR
 	uint32_t trt = wLength == 0 ? 0 : (in ? 3U : 2U);
 
 	IOLockLock(cmdLock);
+	if (d->control != NULL && current(slot, generation)) {
+		uint64_t deadline;
+		clock_interval_to_deadline(CMD_TIMEOUT_MS, kMillisecondScale, &deadline);
+		bool late = false;
+		while (current(slot, generation) && d->control != NULL && d->control->busy) {
+			if (late) {
+				cancelControlLocked(slot);
+				break;
+			}
+			/* Lets others give commands in the meantime. */
+			IOLockLock(waitLock);
+			bool busy = d->control->busy && !d->gone;
+			IOLockUnlock(cmdLock);
+			if (busy) {
+				late = IOLockSleepDeadline(waitLock, d, deadline, THREAD_UNINT) == THREAD_TIMED_OUT;
+			}
+			IOLockUnlock(waitLock);
+			IOLockLock(cmdLock);
+		}
+		if (current(slot, generation) && !restartControlLocked(slot)) {
+			IOLockUnlock(cmdLock);
+			return kIOReturnNoDevice;
+		}
+	}
 	if (!current(slot, generation)) {
 		IOLockUnlock(cmdLock);
 		return kIOReturnNoDevice;
@@ -777,7 +899,7 @@ XHCIController::controlTransfer(uint32_t slot, uint8_t bmRequestType, uint8_t bR
 	    TRB_STATUS << TRB_TYPE_SHIFT | TRB_IOC | ((in && wLength > 0) ? 0 : TRB_DIR_IN));
 	expect(status, slot, 1, dataTRB);
 	IOLockUnlock(waitLock);
-	w32(db, 4 * slot, 1);
+	ringDoorbell(slot, 1);
 
 	uint32_t code = 0, residual = 0;
 	IOReturn ret = waitFor(CMD_TIMEOUT_MS, &code, NULL, &residual);
@@ -894,7 +1016,7 @@ XHCIController::gatedPipeStart(OSObject *owner, void *pipeArg, void *slotArg, vo
 	self->devices[slot].pipes[dci] = pipe;
 	if (pipe->action != NULL) {
 		self->ringPut(&pipe->ring, pipe->bufferPhys, pipe->length, TRB_NORMAL << TRB_TYPE_SHIFT | TRB_IOC | TRB_ISP);
-		self->w32(self->db, 4 * slot, dci);
+		self->ringDoorbell(slot, dci);
 	}
 	return kIOReturnSuccess;
 }
@@ -927,7 +1049,7 @@ XHCIController::addEndpointLocked(uint32_t slot, uint32_t dci, uint32_t type, co
 	}
 	epc[2] = (uint32_t)dequeue;
 	epc[3] = (uint32_t)(dequeue >> 32);
-	epc[4] = avgTRB | (type == EP_INTERRUPT_IN || isoch ? avgTRB << 16 : 0);
+	epc[4] = avgTRB | (type == EP_INTERRUPT_IN || type == EP_INTERRUPT_OUT || isoch ? avgTRB << 16 : 0);
 	return commandLocked(d->inPhys, 0, TRB_CONFIGURE_EP << TRB_TYPE_SHIFT | slot << 24, NULL);
 }
 
@@ -988,7 +1110,7 @@ XHCIController::bulkTransfer(uint32_t slot, const struct PIEUSBEndpoint *ep, voi
 	expect(ringPut(&pipe->ring, pipe->bufferPhys, length,
 	    TRB_NORMAL << TRB_TYPE_SHIFT | TRB_IOC | (in ? TRB_ISP : 0)), slot, dci);
 	IOLockUnlock(waitLock);
-	w32(db, 4 * slot, dci);
+	ringDoorbell(slot, dci);
 	uint32_t code = 0, residual = 0;
 	IOReturn ret = waitFor(BULK_TIMEOUT_MS, &code, &residual);
 	uint32_t moved = residual <= length ? length - residual : 0;
@@ -1125,7 +1247,7 @@ XHCIController::queueEvent(uint32_t slot, struct BulkQueue *s, uint64_t trb, uin
 			s->action(s->target, s->buffers + (size_t)b * s->size, s->size - residual, kIOReturnSuccess);
 			if (!s->halted) {
 				queueIn(s, b);
-				w32(db, 4 * slot, s->dci);
+				ringDoorbell(slot, s->dci);
 			}
 		} else {
 			s->action(s->target, NULL, 0, status);
@@ -1159,12 +1281,12 @@ XHCIController::gatedQueueStart(OSObject *owner, void *queue, void *slotArg, voi
 			}
 			self->isochBuffer(s, b);
 		}
-		self->w32(self->db, 4 * slot, s->dci);
-	} else if (s->in) {
+		self->ringDoorbell(slot, s->dci);
+	} else if (s->requestAction == NULL && s->in) {
 		for (uint32_t b = 0; b < s->count; b++) {
 			self->queueIn(s, b);
 		}
-		self->w32(self->db, 4 * slot, s->dci);
+		self->ringDoorbell(slot, s->dci);
 	}
 	return kIOReturnSuccess;
 }
@@ -1242,13 +1364,15 @@ XHCIController::openQueue(uint32_t slot, struct BulkQueue *s, uint32_t bytes, ui
 {
 	struct Device *d = &devices[slot];
 	uint32_t dci = s->dci;
-	if (d->pipes[dci] != NULL || d->queues[dci] != NULL || d->bulk[dci] != NULL) {
+	if (d->pipes[dci] != NULL || d->queues[dci] != NULL || (d->bulk[dci] != NULL && s->requestAction == NULL)) {
 		freeQueue(s);
 		return kIOReturnBusy;
 	}
 	s->ring.trbs = (volatile struct TRB *)allocDMA(RING_TRBS * sizeof(struct TRB), 4096, &s->ring.phys);
-	s->mem = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
-	    kIODirectionInOut | kIOMemoryPhysicallyContiguous | kIOMapWriteCombineCache, bytes, 0x7fff0000ULL);
+	bytes = s->requestAction != NULL ? (uint32_t)round_page_32(bytes) : bytes;
+	s->mem = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task, kIODirectionInOut |
+	    kIOMemoryPhysicallyContiguous | kIOMapWriteCombineCache |
+	    (s->requestAction != NULL ? kIOMemoryKernelUserShared : 0), bytes, 0x7fff0000ULL);
 	if (s->mem != NULL) {
 		s->mem->performOperation(kIOMemoryIncoherentIOFlush, 0, bytes);
 		s->map = s->mem->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapWriteCombineCache);
@@ -1264,6 +1388,12 @@ XHCIController::openQueue(uint32_t slot, struct BulkQueue *s, uint32_t bytes, ui
 
 	IOReturn ret;
 	IOLockLock(cmdLock);
+	if (s->requestAction != NULL && current(slot, generation) && d->bulk[dci] != NULL &&
+	    stopEndpointLocked(slot, dci) == kIOReturnSuccess) {
+		/* Left by a driver that did not stay: whoever opens requests holds the interface. */
+		freeBulk(d->bulk[dci]);
+		d->bulk[dci] = NULL;
+	}
 	if (!current(slot, generation)) {
 		ret = kIOReturnNoDevice;
 	} else if (endpoint_taken(d, dci)) {
@@ -1274,6 +1404,10 @@ XHCIController::openQueue(uint32_t slot, struct BulkQueue *s, uint32_t bytes, ui
 		bool configured = (endpointContext(d->outCtx, false, dci)[0] & 7) != 0;
 		ret = addEndpointLocked(slot, dci, type, &s->ep, s->ring.phys | 1, interval, avgTRB, configured);
 		if (ret == kIOReturnSuccess) {
+			if (s->memOut != NULL) {
+				s->mem->retain();
+				*s->memOut = s->mem;
+			}
 			workLoop->runAction(&XHCIController::gatedQueueStart, this, s, (void *)(uintptr_t)slot);
 		}
 	}
@@ -1350,7 +1484,7 @@ XHCIController::stopQueue(uint32_t slot, uint8_t endpointAddress, uint32_t gener
 	ret = stopEndpointLocked(slot, dci);
 	bool stopped = ret == kIOReturnSuccess;
 	bool live = current(slot, generation);
-	if (stopped && live && s->isochAction != NULL) {
+	if (stopped && live && (s->isochAction != NULL || (s->requestAction != NULL && (s->ep.attributes & 3) == 3))) {
 		dropEndpointLocked(slot, dci);
 	}
 	if (!stopped) {
@@ -1385,7 +1519,7 @@ XHCIController::gatedQueueOut(OSObject *owner, void *args, void *arg1, void *arg
 		return kIOReturnNoDevice;
 	}
 	struct BulkQueue *s = self->devices[a->slot].queues[a->dci];
-	if (s == NULL || s->in || s->isochAction != NULL) {
+	if (s == NULL || s->in || s->isochAction != NULL || s->requestAction != NULL) {
 		return kIOReturnNotFound;
 	}
 	if (s->halted) {
@@ -1414,7 +1548,7 @@ XHCIController::gatedQueueOut(OSObject *owner, void *args, void *arg1, void *arg
 	s->owner[(trb - s->ring.phys) / sizeof(struct TRB)] = (uint8_t)b;
 	s->lengths[b] = a->length;
 	s->busy |= 1U << b;
-	self->w32(self->db, 4 * a->slot, a->dci);
+	self->ringDoorbell(a->slot, a->dci);
 	return kIOReturnSuccess;
 }
 
@@ -1433,6 +1567,743 @@ XHCIController::queueOut(uint32_t slot, uint8_t endpointAddress, const void *dat
 		return kIOReturnBadArgument;
 	}
 	return workLoop->runAction(&XHCIController::gatedQueueOut, this, &a);
+}
+
+#pragma mark Requests
+
+#define PART_ZERO       0xff            /* the empty packet at the end */
+#define NOOP_EVENT      32              /* one empty TRB in so many has an event */
+
+static IOReturn
+request_status(uint32_t code)
+{
+	return code == CC_STALL ? kIOReturnNotResponding : code == CC_BABBLE ? kIOReturnOverrun : kIOReturnIOError;
+}
+
+static uint32_t
+endpoint_dci(uint8_t address)
+{
+	return (address & 0xfU) * 2U + ((address & 0x80) ? 1 : 0);
+}
+
+/*
+ * A TRB is free once the controller has passed it, not when its request has
+ * ended: the TRBs of cancelled requests stay in its way as empty ones.
+ */
+uint32_t
+XHCIController::ringRoom(const struct BulkQueue *s)
+{
+	return RING_TRBS - 2 - s->used;
+}
+
+/* The controller is done with this TRB and with those before it. */
+void
+XHCIController::ringPassed(struct BulkQueue *s, uint32_t index)
+{
+	uint32_t n = (index + RING_TRBS - 1 - s->consumer) % (RING_TRBS - 1) + 1;
+	if (n <= s->used) {
+		s->consumer = (index + 1) % (RING_TRBS - 1);
+		s->used -= n;
+	}
+}
+
+/* The endpoint is stopped, or stands before this TRB. */
+void
+XHCIController::ringStands(struct BulkQueue *s, uint32_t index)
+{
+	s->consumer = index;
+	s->used = (s->ring.enqueue + RING_TRBS - 1 - index) % (RING_TRBS - 1);
+}
+
+/* Writes the requests anew at the start of an empty ring, in their order. The endpoint stands before all of them. */
+void
+XHCIController::packRing(struct BulkQueue *s, uint32_t from)
+{
+	uint8_t order[QUEUE_BUFFERS_MAX];
+	uint32_t n = 0, seen = 0;
+	for (uint32_t k = 0, i = from; k < RING_TRBS - 1; k++, i = i + 1 == RING_TRBS - 1 ? 0 : i + 1) {
+		uint32_t b = s->owner[i];
+		if (b != QUEUE_NONE && !(seen & (1U << b)) && !(s->cancelling & (1U << b))) {
+			seen |= 1U << b;
+			order[n++] = (uint8_t)b;
+		}
+	}
+	bzero((void *)(uintptr_t)s->ring.trbs, RING_TRBS * sizeof(struct TRB));
+	memset(s->owner, QUEUE_NONE, sizeof(s->owner));
+	initRing(&s->ring);
+	s->consumer = s->used = 0;
+	for (uint32_t i = 0; i < n; i++) {
+		putRequest(s, order[i], s->lengths[order[i]], (s->zero & (1U << order[i])) != 0);
+	}
+}
+
+void
+XHCIController::putRequest(struct BulkQueue *s, uint32_t b, uint32_t length, bool zeroPacket)
+{
+	uint32_t mps = s->ep.maxPacket & 0x7ff, parts = length > REQUEST_PART ? (length + REQUEST_PART - 1) / REQUEST_PART : 1;
+	uint64_t buffer = s->buffersPhys + (uint64_t)b * s->size;
+	volatile struct TRB *first = NULL;
+	for (uint32_t p = 0; p < parts; p++) {
+		uint32_t left = length - p * REQUEST_PART, bytes = left > REQUEST_PART ? REQUEST_PART : left;
+		bool last = p + 1 == parts;
+		uint32_t packets = last ? 0 : (left - bytes + mps - 1) / mps;
+		uint64_t trb = ringPut(&s->ring, buffer + p * REQUEST_PART, bytes | (packets < 31 ? packets : 31) << 17,
+		    TRB_NORMAL << TRB_TYPE_SHIFT | (last ? 0 : TRB_CHAIN) | (s->in ? TRB_ISP : 0) |
+		    (last && !zeroPacket ? TRB_IOC : 0), p == 0);
+		uint32_t index = (uint32_t)((trb - s->ring.phys) / sizeof(struct TRB));
+		s->owner[index] = (uint8_t)b;
+		s->part[index] = (uint8_t)p;
+		s->used++;
+		if (p == 0) {
+			first = &s->ring.trbs[index];
+		}
+	}
+	if (zeroPacket) {
+		uint64_t trb = ringPut(&s->ring, buffer, 0, TRB_NORMAL << TRB_TYPE_SHIFT | TRB_IOC);
+		uint32_t index = (uint32_t)((trb - s->ring.phys) / sizeof(struct TRB));
+		s->owner[index] = (uint8_t)b;
+		s->part[index] = PART_ZERO;
+		s->used++;
+	}
+	s->lengths[b] = length;
+	s->moved[b] = 0;
+	s->busy |= 1U << b;
+	s->zero = zeroPacket ? s->zero | 1U << b : s->zero & ~(1U << b);
+	__builtin_arm_dmb(0xf);
+	first->control = first->control ^ TRB_CYCLE;
+	__builtin_arm_dmb(0xf);
+}
+
+void
+XHCIController::requestEnd(struct BulkQueue *s, uint32_t b, IOReturn status)
+{
+	if (!(s->busy & (1U << b))) {
+		return;
+	}
+	s->busy &= ~(1U << b);
+	s->cancelling &= ~(1U << b);
+	for (uint32_t i = 0; i < RING_TRBS; i++) {
+		if (s->owner[i] == b) {
+			s->owner[i] = QUEUE_NONE;
+		}
+	}
+	s->requestAction(s->target, s->ep.address, b, s->moved[b], status);
+}
+
+void
+XHCIController::requestEvent(uint32_t slot, struct BulkQueue *s, uint64_t trb, uint32_t code, uint32_t residual)
+{
+	uint64_t off = trb - s->ring.phys;
+	if (off >= (RING_TRBS - 1) * sizeof(struct TRB) || (off % sizeof(struct TRB)) != 0) {
+		return;
+	}
+	uint32_t index = (uint32_t)(off / sizeof(struct TRB)), b = s->owner[index];
+	if (code < CC_STOPPED || code > CC_STOPPED_SHORT) {
+		ringPassed(s, index);
+	}
+	if (b == QUEUE_NONE) {
+		return;
+	}
+	bool zero = s->part[index] == PART_ZERO;
+	uint32_t before = zero ? s->lengths[b] : s->part[index] * REQUEST_PART;
+	uint32_t bytes = zero ? 0 : s->lengths[b] - before > REQUEST_PART ? REQUEST_PART : s->lengths[b] - before;
+	if (code >= CC_STOPPED && code <= CC_STOPPED_SHORT) {
+		if (code == CC_STOPPED_SHORT) {
+			s->moved[b] = residual <= s->lengths[b] ? residual : 0;
+		} else {
+			s->moved[b] = before + (code == CC_STOPPED && residual <= bytes ? bytes - residual : 0);
+		}
+		s->begun = code != CC_STOPPED || s->moved[b] != 0;
+		return;
+	}
+	if ((code == CC_SUCCESS || code == CC_SHORT_PACKET) && residual <= bytes) {
+		s->moved[b] = before + bytes - residual;
+		requestEnd(s, b, kIOReturnSuccess);
+		return;
+	}
+	s->halted = true;
+	s->moved[b] = before + (residual <= bytes ? bytes - residual : 0);
+	if (code != CC_STALL) {
+		IOLog("XHCI: slot %u endpoint 0x%x: a request failed, completion code %u\n", slot, s->ep.address, code);
+	}
+	requestEnd(s, b, request_status(code));
+	for (uint32_t i = 0; i < s->count; i++) {
+		requestEnd(s, i, kIOReturnAborted);
+	}
+}
+
+struct RequestArgs {
+	uint32_t slot, generation, dci, buffer, length;
+	const uint8_t *setup;
+	bool zeroPacket;
+};
+
+IOReturn
+XHCIController::gatedRequest(OSObject *owner, void *args, void *arg1, void *arg2, void *arg3)
+{
+	(void)arg1;
+	(void)arg2;
+	(void)arg3;
+	XHCIController *self = (XHCIController *)owner;
+	struct RequestArgs *a = (struct RequestArgs *)args;
+	if (!self->current(a->slot, a->generation)) {
+		return kIOReturnNoDevice;
+	}
+	struct BulkQueue *s = self->devices[a->slot].queues[a->dci];
+	if (s == NULL || s->requestAction == NULL) {
+		return kIOReturnNotFound;
+	}
+	if (a->buffer >= s->count || a->length > s->size) {
+		return kIOReturnBadArgument;
+	}
+	if (s->halted) {
+		return kIOReturnNotResponding;
+	}
+	if (s->busy & (1U << a->buffer)) {
+		return kIOReturnBusy;
+	}
+	/* One more than its parts for the empty packet, and one that stays free. */
+	if (self->ringRoom(s) < a->length / REQUEST_PART + 3) {
+		return kIOReturnNoResources;
+	}
+	uint32_t mps = s->ep.maxPacket & 0x7ff;
+	self->putRequest(s, a->buffer, a->length, a->zeroPacket && !s->in && a->length > 0 && a->length % mps == 0);
+	if (!s->paused) {
+		self->ringDoorbell(a->slot, a->dci);
+	}
+	return kIOReturnSuccess;
+}
+
+IOReturn
+XHCIController::gatedPause(OSObject *owner, void *queue, void *buffers, void *arg2, void *arg3)
+{
+	(void)owner;
+	(void)arg2;
+	(void)arg3;
+	struct BulkQueue *s = (struct BulkQueue *)queue;
+	s->cancelling = s->busy & (uint32_t)(uintptr_t)buffers;
+	if (s->cancelling == 0) {
+		return kIOReturnNotFound;
+	}
+	s->paused = true;
+	s->begun = false;
+	return kIOReturnSuccess;
+}
+
+/*
+ * The endpoint is stopped. The TRBs of the requests in cancelling become empty
+ * ones. If the endpoint stood in one of them, dequeue is where it goes on. A
+ * buffer whose request ended by itself may have a new one, which stays.
+ */
+IOReturn
+XHCIController::gatedCancel(OSObject *owner, void *queue, void *slotArg, void *dequeue, void *arg3)
+{
+	(void)arg3;
+	XHCIController *self = (XHCIController *)owner;
+	struct BulkQueue *s = (struct BulkQueue *)queue;
+	self->interruptOccurred(NULL, 0);
+	uint32_t which = s->cancelling;
+	const uint32_t *epc = self->endpointContext(self->devices[(uint32_t)(uintptr_t)slotArg].outCtx, false, s->dci);
+	uint64_t off = (((uint64_t)epc[3] << 32 | epc[2]) & ~0xfULL) - s->ring.phys;
+	bool known = off < RING_TRBS * sizeof(struct TRB);
+	uint32_t index = known ? (uint32_t)(off / sizeof(struct TRB)) : 0;
+	if (index == RING_TRBS - 1) {
+		index = 0;
+	}
+	uint32_t b = s->owner[index], part = s->part[index];
+	if (b != QUEUE_NONE && part != 0) {
+		/* Stopped between two parts: those before are done. */
+		s->begun = true;
+		if (part != PART_ZERO && s->moved[b] < part * REQUEST_PART) {
+			s->moved[b] = part * REQUEST_PART;
+		}
+	}
+	bool inside = b != QUEUE_NONE && !(which & (1U << b)) && s->begun;
+	if (known && !inside && !s->halted && self->ringRoom(s) < RING_TRBS / 2) {
+		/* Cancelled requests behind one that waits would fill the ring. */
+		self->packRing(s, index);
+		*(uint64_t *)dequeue = s->ring.phys | 1;
+		return kIOReturnSuccess;
+	}
+	if (b != QUEUE_NONE && (which & (1U << b))) {
+		while (s->owner[index] == b) {
+			index = index + 1 == RING_TRBS - 1 ? 0 : index + 1;
+			if (index == s->ring.enqueue) {
+				break;
+			}
+		}
+		uint32_t cycle = index == s->ring.enqueue ? s->ring.cycle : s->ring.trbs[index].control & TRB_CYCLE;
+		*(uint64_t *)dequeue = (s->ring.phys + index * sizeof(struct TRB)) | cycle;
+	}
+	if (known) {
+		self->ringStands(s, index);
+	}
+	for (uint32_t i = 0; i < RING_TRBS - 1; i++) {
+		if (s->owner[i] != QUEUE_NONE && (which & (1U << s->owner[i]))) {
+			volatile struct TRB *t = &s->ring.trbs[i];
+			t->param = 0;
+			t->status = 0;
+			/* A few of them tell when they were passed, so that their room comes back without a request. */
+			t->control = (t->control & TRB_CYCLE) | TRB_NOOP << TRB_TYPE_SHIFT |
+			    (i % NOOP_EVENT == NOOP_EVENT - 1 ? TRB_IOC : 0);
+			if (i == RING_TRBS - 2) {
+				/* A request that went on after the link. */
+				s->ring.trbs[i + 1].control = s->ring.trbs[i + 1].control & ~(uint32_t)TRB_CHAIN;
+			}
+		}
+	}
+	__builtin_arm_dmb(0xf);
+	return kIOReturnSuccess;
+}
+
+IOReturn
+XHCIController::gatedCancelled(OSObject *owner, void *queue, void *slotArg, void *arg2, void *arg3)
+{
+	(void)arg2;
+	(void)arg3;
+	XHCIController *self = (XHCIController *)owner;
+	struct BulkQueue *s = (struct BulkQueue *)queue;
+	uint32_t which = s->cancelling;
+	s->paused = false;
+	if ((s->busy & ~which) && !s->halted) {
+		self->ringDoorbell((uint32_t)(uintptr_t)slotArg, s->dci);
+	}
+	for (uint32_t b = 0; b < s->count; b++) {
+		if (which & (1U << b)) {
+			self->requestEnd(s, b, kIOReturnAborted);
+		}
+	}
+	return kIOReturnSuccess;
+}
+
+IOReturn
+XHCIController::gatedHalt(OSObject *owner, void *queue, void *halted, void *arg2, void *arg3)
+{
+	(void)owner;
+	(void)arg2;
+	(void)arg3;
+	struct BulkQueue *s = (struct BulkQueue *)queue;
+	if (s->busy != 0) {
+		return kIOReturnBusy;
+	}
+	s->halted = halted != NULL;
+	return kIOReturnSuccess;
+}
+
+#pragma mark Requests on endpoint 0
+
+void
+XHCIController::freeControl(struct ControlPipe *c)
+{
+	OSSafeReleaseNULL(c->mem);
+	IOFreeType(c, struct ControlPipe);
+}
+
+void
+XHCIController::controlEnd(uint32_t slot, struct ControlPipe *c, IOReturn status)
+{
+	PIEUSBRequestAction action = c->action;
+	OSObject *target = c->target;
+	uint32_t moved = c->moved;
+	IOLockLock(waitLock);
+	c->busy = false;
+	IOLockWakeup(waitLock, &devices[slot], false);
+	IOLockUnlock(waitLock);
+	action(target, 0, 0, moved, status);
+}
+
+void
+XHCIController::controlEvent(uint32_t slot, struct ControlPipe *c, uint64_t trb, uint32_t code, uint32_t residual)
+{
+	bool stopped = code >= CC_STOPPED && code <= CC_STOPPED_SHORT;
+	if (c->dataTRB != 0 && trb == c->dataTRB) {
+		if (code == CC_STOPPED_SHORT) {
+			c->moved = residual <= c->length ? residual : 0;
+		} else {
+			c->moved = code != CC_STOPPED + 1 && residual <= c->length ? c->length - residual : 0;
+		}
+		c->counted = true;
+	} else if (trb == c->statusTRB && !c->counted) {
+		c->moved = c->length;
+		c->counted = true;
+	}
+	if (stopped) {
+		return;
+	}
+	if (code == CC_SUCCESS || code == CC_SHORT_PACKET) {
+		if (trb == c->statusTRB) {
+			controlEnd(slot, c, kIOReturnSuccess);
+		}
+		return;
+	}
+	c->halted = true;
+	controlEnd(slot, c, request_status(code));
+}
+
+bool
+XHCIController::restartControlLocked(uint32_t slot)
+{
+	struct Device *d = &devices[slot];
+	bool halted = d->control != NULL && d->control->halted;
+	if (!halted && (endpointContext(d->outCtx, false, 1)[0] & 7) != EP_STATE_HALTED) {
+		return true;
+	}
+	uint64_t deq = d->ep0.phys + d->ep0.enqueue * sizeof(struct TRB);
+	if (stopEndpointLocked(slot, 1) != kIOReturnSuccess ||
+	    commandLocked(deq | d->ep0.cycle, 0, TRB_SET_TR_DEQUEUE << TRB_TYPE_SHIFT | slot << 24 | 1U << 16,
+	    NULL) != kIOReturnSuccess) {
+		d->broken = true;
+		IOLog("XHCI: slot %u: ep0 did not stop; the device takes no more requests\n", slot);
+		return false;
+	}
+	if (d->control != NULL) {
+		d->control->halted = false;
+	}
+	return true;
+}
+
+IOReturn
+XHCIController::gatedControlEnd(OSObject *owner, void *slotArg, void *arg1, void *arg2, void *arg3)
+{
+	(void)arg1;
+	(void)arg2;
+	(void)arg3;
+	XHCIController *self = (XHCIController *)owner;
+	uint32_t slot = (uint32_t)(uintptr_t)slotArg;
+	self->interruptOccurred(NULL, 0);
+	struct ControlPipe *c = self->devices[slot].control;
+	if (c->busy) {
+		c->halted = true;
+		self->controlEnd(slot, c, kIOReturnAborted);
+	}
+	return kIOReturnSuccess;
+}
+
+IOReturn
+XHCIController::gatedControlSilence(OSObject *owner, void *control, void *arg1, void *arg2, void *arg3)
+{
+	(void)owner;
+	(void)arg1;
+	(void)arg2;
+	(void)arg3;
+	((struct ControlPipe *)control)->busy = false;
+	return kIOReturnSuccess;
+}
+
+/* In the gate no action is running, so one that has cleared busy has also returned. */
+IOReturn
+XHCIController::gatedControlBusy(OSObject *owner, void *control, void *arg1, void *arg2, void *arg3)
+{
+	(void)owner;
+	(void)arg1;
+	(void)arg2;
+	(void)arg3;
+	return ((struct ControlPipe *)control)->busy ? kIOReturnBusy : kIOReturnSuccess;
+}
+
+IOReturn
+XHCIController::gatedControlTake(OSObject *owner, void *slotArg, void *out, void *arg2, void *arg3)
+{
+	(void)arg2;
+	(void)arg3;
+	XHCIController *self = (XHCIController *)owner;
+	uint32_t slot = (uint32_t)(uintptr_t)slotArg;
+	struct ControlPipe *c = self->devices[slot].control;
+	self->devices[slot].control = NULL;
+	if (c != NULL) {
+		IOLockLock(self->waitLock);
+		c->busy = false;
+		IOLockWakeup(self->waitLock, &self->devices[slot], false);
+		IOLockUnlock(self->waitLock);
+	}
+	*(struct ControlPipe **)out = c;
+	return kIOReturnSuccess;
+}
+
+IOReturn
+XHCIController::cancelControlLocked(uint32_t slot)
+{
+	struct Device *d = &devices[slot];
+	if (workLoop->runAction(&XHCIController::gatedControlBusy, this, d->control) == kIOReturnSuccess) {
+		return kIOReturnSuccess;
+	}
+	if (stopEndpointLocked(slot, 1) != kIOReturnSuccess) {
+		d->broken = true;
+		IOLog("XHCI: slot %u: ep0 did not stop; the device takes no more requests\n", slot);
+		return kIOReturnNotResponding;
+	}
+	workLoop->runAction(&XHCIController::gatedControlEnd, this, (void *)(uintptr_t)slot);
+	return restartControlLocked(slot) ? kIOReturnSuccess : kIOReturnNotResponding;
+}
+
+IOReturn
+XHCIController::gatedControl(OSObject *owner, void *args, void *arg1, void *arg2, void *arg3)
+{
+	(void)arg1;
+	(void)arg2;
+	(void)arg3;
+	XHCIController *self = (XHCIController *)owner;
+	struct RequestArgs *a = (struct RequestArgs *)args;
+	struct Device *d = &self->devices[a->slot];
+	struct ControlPipe *c = d->control;
+	bool in = (a->setup[0] & 0x80) != 0;
+	uint64_t setup = 0;
+	for (int i = 0; i < 8; i++) {
+		setup |= (uint64_t)a->setup[i] << (8 * i);
+	}
+	c->length = a->length;
+	c->moved = 0;
+	c->counted = false;
+	c->dataTRB = 0;
+	IOLockLock(self->waitLock);
+	self->ringPut(&d->ep0, setup, 8, TRB_SETUP << TRB_TYPE_SHIFT | TRB_IDT | (a->length == 0 ? 0 : in ? 3U : 2U) << 16);
+	if (a->length > 0) {
+		c->dataTRB = self->ringPut(&d->ep0, c->bufferPhys, a->length,
+		    TRB_DATA << TRB_TYPE_SHIFT | (in ? TRB_DIR_IN | TRB_ISP : 0));
+	}
+	c->statusTRB = self->ringPut(&d->ep0, 0, 0,
+	    TRB_STATUS << TRB_TYPE_SHIFT | TRB_IOC | ((in && a->length > 0) ? 0 : TRB_DIR_IN));
+	c->busy = true;
+	IOLockUnlock(self->waitLock);
+	self->ringDoorbell(a->slot, 1);
+	return kIOReturnSuccess;
+}
+
+#pragma mark Requests of PIEUSBDevice
+
+IOReturn
+XHCIController::openRequests(uint32_t slot, const struct PIEUSBEndpoint *ep, uint32_t size, uint32_t count,
+    OSObject *target, PIEUSBRequestAction action, IOBufferMemoryDescriptor **buffers, uint32_t generation)
+{
+	if (!current(slot, generation)) {
+		return kIOReturnNoDevice;
+	}
+	if (action == NULL || buffers == NULL || count < 1 || count > REQUEST_BUFFERS_MAX || size < 64 ||
+	    size > REQUEST_SIZE_MAX || (size & (size - 1)) != 0 || size * count > REQUEST_BYTES_MAX) {
+		return kIOReturnBadArgument;
+	}
+	struct Device *d = &devices[slot];
+	if ((ep->address & 0xf) == 0) {
+		if (ep->address != 0 || count != 1 || size > REQUEST_PART) {
+			return kIOReturnBadArgument;
+		}
+		struct ControlPipe *c = IOMallocType(struct ControlPipe);
+		c->size = size;
+		c->target = target;
+		c->action = action;
+		c->mem = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task, kIODirectionInOut |
+		    kIOMemoryPhysicallyContiguous | kIOMapWriteCombineCache | kIOMemoryKernelUserShared,
+		    round_page_32(size), 0x7fff0000ULL);
+		uint64_t phys = 0;
+		if (c->mem != NULL) {
+			c->mem->performOperation(kIOMemoryIncoherentIOFlush, 0, round_page_32(size));
+			phys = c->mem->getPhysicalSegment(0, NULL, kIOMemoryMapperNone);
+		}
+		if (c->mem == NULL || !RPiDMAAddress(nub, phys, &c->bufferPhys)) {
+			freeControl(c);
+			return kIOReturnNoMemory;
+		}
+		IOLockLock(cmdLock);
+		IOReturn ret = !current(slot, generation) ? kIOReturnNoDevice :
+		    d->control != NULL ? kIOReturnBusy : kIOReturnSuccess;
+		if (ret == kIOReturnSuccess) {
+			c->mem->retain();
+			*buffers = c->mem;
+			d->control = c;
+		}
+		IOLockUnlock(cmdLock);
+		if (ret != kIOReturnSuccess) {
+			freeControl(c);
+		}
+		return ret;
+	}
+	bool in = (ep->address & 0x80) != 0, bulk = (ep->attributes & 3) == 2;
+	uint32_t mps = ep->maxPacket & 0x7ff, dci = endpoint_dci(ep->address);
+	if ((!bulk && (ep->attributes & 3) != 3) || mps == 0 || mps > 1024 || dci >= MAX_DCI) {
+		return kIOReturnBadArgument;
+	}
+	struct BulkQueue *s = IOMallocType(struct BulkQueue);
+	s->size = size;
+	s->count = count;
+	s->dci = dci;
+	s->in = in;
+	s->ep = *ep;
+	s->target = target;
+	s->requestAction = action;
+	s->memOut = buffers;
+	return openQueue(slot, s, size * count, bulk ? (in ? EP_BULK_IN : EP_BULK_OUT) :
+	           (in ? EP_INTERRUPT_IN : EP_INTERRUPT_OUT), bulk ? 0 : interrupt_interval(d->speed, ep->interval),
+	           bulk ? 3072 : mps, generation);
+}
+
+IOReturn
+XHCIController::request(uint32_t slot, uint8_t endpointAddress, uint32_t buffer, uint32_t length,
+    const uint8_t *setup, bool zeroPacket, uint32_t generation)
+{
+	if (!current(slot, generation)) {
+		return kIOReturnNoDevice;
+	}
+	struct RequestArgs a = { slot, generation, endpoint_dci(endpointAddress), buffer, length, setup, zeroPacket };
+	if ((endpointAddress & 0xf) != 0) {
+		return setup != NULL ? kIOReturnBadArgument : workLoop->runAction(&XHCIController::gatedRequest, this, &a);
+	}
+	if (setup == NULL || buffer != 0 || OSReadLittleInt16(setup, 6) != length) {
+		return kIOReturnBadArgument;
+	}
+	IOLockLock(cmdLock);
+	struct ControlPipe *c = devices[slot].control;
+	IOReturn ret = !current(slot, generation) ? kIOReturnNoDevice : c == NULL ? kIOReturnNotFound :
+	    length > c->size ? kIOReturnBadArgument : c->busy ? kIOReturnBusy : kIOReturnSuccess;
+	if (ret == kIOReturnSuccess) {
+		ret = restartControlLocked(slot) ? workLoop->runAction(&XHCIController::gatedControl, this, &a) :
+		    kIOReturnNoDevice;
+	}
+	IOLockUnlock(cmdLock);
+	return ret;
+}
+
+IOReturn
+XHCIController::cancelRequests(uint32_t slot, uint8_t endpointAddress, uint32_t buffers, uint32_t generation)
+{
+	uint32_t dci = endpoint_dci(endpointAddress);
+	if (!current(slot, generation)) {
+		return kIOReturnNoDevice;
+	}
+	IOLockLock(cmdLock);
+	struct Device *d = &devices[slot];
+	if (!current(slot, generation)) {
+		IOLockUnlock(cmdLock);
+		return kIOReturnNoDevice;
+	}
+	if ((endpointAddress & 0xf) == 0) {
+		IOReturn ret = d->control == NULL ? kIOReturnNotFound :
+		    (buffers & 1) == 0 ? kIOReturnSuccess : cancelControlLocked(slot);
+		IOLockUnlock(cmdLock);
+		return ret;
+	}
+	struct BulkQueue *s = d->queues[dci];
+	if (s == NULL || s->requestAction == NULL) {
+		IOLockUnlock(cmdLock);
+		return kIOReturnNotFound;
+	}
+	IOReturn ret = kIOReturnSuccess;
+	if (workLoop->runAction(&XHCIController::gatedPause, this, s, (void *)(uintptr_t)buffers) == kIOReturnSuccess) {
+		uint64_t deq = 0;
+		ret = stopEndpointLocked(slot, dci);
+		if (ret == kIOReturnSuccess) {
+			workLoop->runAction(&XHCIController::gatedCancel, this, s, (void *)(uintptr_t)slot, &deq);
+		}
+		if (ret == kIOReturnSuccess && deq != 0) {
+			ret = commandLocked(deq, 0, TRB_SET_TR_DEQUEUE << TRB_TYPE_SHIFT | slot << 24 | dci << 16, NULL);
+		}
+		if (ret == kIOReturnSuccess) {
+			workLoop->runAction(&XHCIController::gatedCancelled, this, s, (void *)(uintptr_t)slot);
+		} else {
+			d->broken = true;
+			IOLog("XHCI: slot %u endpoint 0x%x did not stop; the device takes no more requests\n", slot,
+			    endpointAddress);
+			ret = kIOReturnNotResponding;
+		}
+	}
+	IOLockUnlock(cmdLock);
+	return ret;
+}
+
+IOReturn
+XHCIController::resetRequests(uint32_t slot, uint8_t endpointAddress, uint32_t generation)
+{
+	uint32_t dci = endpoint_dci(endpointAddress);
+	if (!current(slot, generation)) {
+		return kIOReturnNoDevice;
+	}
+	IOLockLock(cmdLock);
+	struct Device *d = &devices[slot];
+	if ((endpointAddress & 0xf) == 0) {
+		IOReturn state = !current(slot, generation) ? kIOReturnNoDevice : d->control == NULL ? kIOReturnNotFound :
+		    workLoop->runAction(&XHCIController::gatedControlBusy, this, d->control);
+		IOLockUnlock(cmdLock);
+		return state;
+	}
+	struct BulkQueue *s = current(slot, generation) ? d->queues[dci] : NULL;
+	IOReturn ret = !current(slot, generation) ? kIOReturnNoDevice :
+	    s == NULL || s->requestAction == NULL ? kIOReturnNotFound :
+	    workLoop->runAction(&XHCIController::gatedHalt, this, s, s);
+	if (ret == kIOReturnSuccess) {
+		bool bulk = (s->ep.attributes & 3) == 2;
+		ret = stopEndpointLocked(slot, dci);
+		if (ret == kIOReturnSuccess) {
+			bzero((void *)(uintptr_t)s->ring.trbs, RING_TRBS * sizeof(struct TRB));
+			memset(s->owner, QUEUE_NONE, sizeof(s->owner));
+			initRing(&s->ring);
+			s->consumer = s->used = 0;
+			__builtin_arm_dmb(0xf);
+			ret = addEndpointLocked(slot, dci, bulk ? (s->in ? EP_BULK_IN : EP_BULK_OUT) :
+			    (s->in ? EP_INTERRUPT_IN : EP_INTERRUPT_OUT), &s->ep, s->ring.phys | 1,
+			    bulk ? 0 : interrupt_interval(d->speed, s->ep.interval), bulk ? 3072 : s->ep.maxPacket & 0x7ff, true);
+		}
+		if (ret == kIOReturnSuccess) {
+			workLoop->runAction(&XHCIController::gatedHalt, this, s, NULL);
+		} else {
+			d->broken = true;
+			IOLog("XHCI: slot %u endpoint 0x%x did not reset; the device takes no more requests\n", slot,
+			    endpointAddress);
+			ret = kIOReturnNotResponding;
+		}
+	}
+	IOLockUnlock(cmdLock);
+	return ret;
+}
+
+IOReturn
+XHCIController::closeRequests(uint32_t slot, uint8_t endpointAddress, uint32_t generation)
+{
+	if ((endpointAddress & 0xf) != 0) {
+		return stopQueue(slot, endpointAddress, generation);
+	}
+	if (slot < 1 || slot > MAX_SLOTS) {
+		return kIOReturnNoDevice;
+	}
+	IOLockLock(cmdLock);
+	struct Device *d = &devices[slot];
+	struct ControlPipe *c = d->used && d->generation == generation ? d->control : NULL;
+	IOReturn ret = !current(slot, generation) ? kIOReturnNoDevice : c == NULL ? kIOReturnNotFound :
+	    cancelControlLocked(slot);
+	if (ret == kIOReturnSuccess && !restartControlLocked(slot)) {
+		ret = kIOReturnNotResponding;
+	}
+	if (ret == kIOReturnSuccess) {
+		workLoop->runAction(&XHCIController::gatedControlTake, this, (void *)(uintptr_t)slot, &c);
+		freeControl(c);
+	} else if (c != NULL) {
+		/* The controller may still use the buffer, which is freed with the device. */
+		workLoop->runAction(&XHCIController::gatedControlSilence, this, c);
+	}
+	IOLockUnlock(cmdLock);
+	return ret;
+}
+
+IOReturn
+XHCIController::resetDevice(uint32_t slot, uint32_t generation)
+{
+	/* The enumeration thread takes a device away under cmdLock, so this one stays until then. */
+	IOLockLock(cmdLock);
+	IOReturn ret = !current(slot, generation) ? kIOReturnNoDevice :
+	    devices[slot].isHub ? kIOReturnUnsupported : kIOReturnSuccess;
+	for (uint32_t hub = devices[slot].parent; ret == kIOReturnSuccess && hub != 0; hub = devices[hub].parent) {
+		/* The reset is a request to the hub. */
+		ret = current(hub, 0) ? kIOReturnSuccess : kIOReturnNotResponding;
+	}
+	if (ret == kIOReturnSuccess) {
+		devices[slot].renew = true;
+	}
+	IOLockUnlock(cmdLock);
+	if (ret == kIOReturnSuccess) {
+		IOLockLock(portLock);
+		portsChanged = true;
+		IOLockWakeup(portLock, &portsChanged, true);
+		IOLockUnlock(portLock);
+	}
+	return ret;
 }
 
 #pragma mark Isochronous queues
@@ -1539,7 +2410,7 @@ XHCIController::isochEnd(uint32_t slot, struct BulkQueue *s, uint32_t ended, uin
 		}
 	}
 	if (filled) {
-		w32(db, 4 * slot, s->dci);
+		ringDoorbell(slot, s->dci);
 	}
 }
 
@@ -1703,11 +2574,11 @@ valid_descriptors(const uint8_t *cfg, uint32_t length)
 }
 
 void
-XHCIController::attachPort(uint32_t port)
+XHCIController::attachPort(uint32_t port, bool reset)
 {
 	uintptr_t sc = op + OP_PORTSC + 0x10 * (port - 1);
 	uint32_t portsc = r32(sc, 0);
-	if (!(portsc & PORTSC_PED)) {
+	if (reset || !(portsc & PORTSC_PED)) {
 		w32(sc, 0, (portsc & ~(PORTSC_PED | PORTSC_CHANGES)) | PORTSC_PR);
 		for (int i = 0; i < 100 && !(r32(sc, 0) & PORTSC_PRC); i++) {
 			IOSleep(5);
@@ -1748,6 +2619,7 @@ XHCIController::attachDevice(uint8_t rootPort, uint32_t route, uint8_t depth, ui
 	d->speed = speed;
 	d->route = route;
 	d->depth = depth;
+	d->parent = parentSlot;
 	if (parentSlot != 0) {
 		struct Device *parent = &devices[parentSlot];
 		if ((speed == SPEED_LOW || speed == SPEED_FULL) && parent->speed == SPEED_HIGH) {
@@ -1849,7 +2721,7 @@ XHCIController::attachDevice(uint8_t rootPort, uint32_t route, uint8_t depth, ui
 		if (dev[4] == 9) {
 			setupHub(slot, cfg, length);
 		}
-		publishInterfaces(slot, d->generation, d->port, d->speed, dev, cfg, length);
+		publishInterfaces(slot, d->generation, d->port, d->route, d->speed, dev, cfg, length);
 	}
 	IOFreeData(cfg, total);
 	if (!ok) {
@@ -1924,16 +2796,19 @@ XHCIController::detachDevice(uint32_t slot)
 		waitDone = true;
 		IOLockWakeup(waitLock, &waitDone, true);
 	}
+	IOLockWakeup(waitLock, d, false);
 	IOLockUnlock(waitLock);
 	struct InterruptPipe *pipes[MAX_DCI];
 	struct BulkQueue *queues[MAX_DCI];
 	struct BulkQueue *dead = NULL;
 	IOLockLock(cmdLock);
 	workLoop->runAction(&take_pipes, this, d, pipes, queues, &dead);
+	struct ControlPipe *control = NULL;
+	workLoop->runAction(&XHCIController::gatedControlTake, this, (void *)(uintptr_t)slot, &control);
 	bool quiet = !d->timedOut;
 	for (uint32_t dci = 1; dci <= d->maxDCI && dci < MAX_DCI && d->outCtx != NULL; dci++) {
 		uint32_t state = endpointContext(d->outCtx, false, dci)[0] & 7;
-		if ((state == EP_STATE_RUNNING || state == EP_STATE_HALTED) &&
+		if ((state == EP_STATE_RUNNING || state == EP_STATE_HALTED || (d->rung & (1U << dci)) != 0) &&
 		    stopEndpointLocked(slot, dci) != kIOReturnSuccess) {
 			quiet = false;
 		}
@@ -1984,12 +2859,16 @@ XHCIController::detachDevice(uint32_t slot)
 		freeDMA(d->inCtx, d->inPhys, ctxSize * 33);
 		freeDMA((void *)(uintptr_t)d->ep0.trbs, d->ep0.phys, RING_TRBS * sizeof(struct TRB));
 		freeDMA(d->ep0Buf, d->ep0BufPhys, 4096);
+		if (control != NULL) {
+			freeControl(control);
+		}
 	}
 	IOLockLock(cmdLock);
 	if (clean || cmdDead) {
 		bzero(d, sizeof(*d));
 	} else {
 		workLoop->runAction(&keep_pipes, this, d, pipes, queues, dead);
+		d->control = control;
 		d->isHub = false;
 	}
 	IOLockUnlock(cmdLock);
@@ -2092,6 +2971,19 @@ XHCIController::scanHub(uint32_t slot)
 	for (uint8_t p = 1; p <= d->hubPorts; p++) {
 		uint8_t st[4];
 		if (controlReadExact(slot, 0xa3, 0, 0, p, 4, st) != kIOReturnSuccess) {
+			uint8_t child = d->hubChild[p];
+			if (child != 0 && child != 0xff && devices[child].renew) {
+				if (current(slot, 0)) {
+					IOLockLock(portLock);
+					portsChanged = true;
+					IOLockUnlock(portLock);
+				} else {
+					/* The hub cannot reset it any more, but its holder was told that it goes. */
+					IOLog("XHCI: slot %u port %u: no reset, the hub takes no more requests\n", slot, p);
+					d->hubChild[p] = 0;
+					detachDevice(child);
+				}
+			}
 			continue;
 		}
 		uint16_t status = OSReadLittleInt16(st, 0), change = OSReadLittleInt16(st, 2);
@@ -2109,11 +3001,12 @@ XHCIController::scanHub(uint32_t slot)
 				controlTransfer(slot, 0x23, 1, FEAT_C_BH_PORT_RESET, p, 0, NULL, NULL);
 			}
 		}
-		if (d->hubChild[p] != 0 && (!(status & HUB_PORT_CONNECTION) || (change & HUB_C_PORT_CONNECTION))) {
+		bool renew = d->hubChild[p] != 0 && d->hubChild[p] != 0xff && devices[d->hubChild[p]].renew;
+		if (d->hubChild[p] != 0 && (!(status & HUB_PORT_CONNECTION) || (change & HUB_C_PORT_CONNECTION) || renew)) {
 			uint8_t child = d->hubChild[p];
 			d->hubChild[p] = 0;
 			if (child != 0xff) {
-				IOLog("XHCI: slot %u port %u: disconnected\n", slot, p);
+				IOLog("XHCI: slot %u port %u: %s\n", slot, p, renew ? "reset" : "disconnected");
 				detachDevice(child);
 			}
 		}
@@ -2168,15 +3061,16 @@ XHCIController::scanPorts(void)
 		if (portsc & PORTSC_CSC) {
 			w32(sc, 0, (portsc & ~(PORTSC_PED | PORTSC_CHANGES)) | PORTSC_CSC);
 		}
-		if (portSlot[port] != 0 && (!(portsc & PORTSC_CCS) || (portsc & PORTSC_CSC))) {
+		bool renew = portSlot[port] != 0 && portSlot[port] != 0xffffffff && devices[portSlot[port]].renew;
+		if (portSlot[port] != 0 && (!(portsc & PORTSC_CCS) || (portsc & PORTSC_CSC) || renew)) {
 			if (portSlot[port] != 0xffffffff) {
-				IOLog("XHCI: port %u: disconnected\n", port);
+				IOLog("XHCI: port %u: %s\n", port, renew ? "reset" : "disconnected");
 				detachDevice(portSlot[port]);
 			}
 			portSlot[port] = 0;
 		}
 		if ((portsc & PORTSC_CCS) && portSlot[port] == 0) {
-			attachPort(port);
+			attachPort(port, renew);
 		}
 	}
 	for (uint32_t slot = 1; slot <= MAX_SLOTS; slot++) {

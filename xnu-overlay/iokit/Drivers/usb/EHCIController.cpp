@@ -108,6 +108,7 @@ struct EHCIDevice {
 	bool used, gone;
 	uint32_t generation;
 	uint8_t address, port, depth;
+	uint32_t route;
 	bool isHub;
 	uint8_t hubPorts;
 	uint8_t hubChild[HUB_PORTS + 1];
@@ -1159,7 +1160,7 @@ valid_descriptors(const uint8_t *cfg, uint32_t length)
  * device was not attached: its port is then disabled by the caller.
  */
 uint32_t
-EHCIController::attachDevice(uint8_t rootPort, uint8_t depth)
+EHCIController::attachDevice(uint8_t rootPort, uint32_t route, uint8_t depth)
 {
 	uint32_t slot = 0;
 	for (uint32_t s = 1; s < MAX_DEVICES; s++) {
@@ -1193,6 +1194,7 @@ EHCIController::attachDevice(uint8_t rootPort, uint8_t depth)
 	d->generation = nextGeneration;
 	d->address = (uint8_t)slot;
 	d->port = rootPort;
+	d->route = route;
 	d->depth = depth;
 	d->ctl = (volatile struct QTD *)allocDMA(3 * sizeof(struct QTD), 64, &d->ctlPhys);
 	d->setup = (uint8_t *)allocDMA(64, 64, &d->setupPhys);
@@ -1252,7 +1254,7 @@ EHCIController::attachDevice(uint8_t rootPort, uint8_t depth)
 		if (dev[4] == 9) {
 			setupHub(slot);
 		}
-		publishInterfaces(slot, d->generation, rootPort, SPEED_HIGH, dev, cfg, length);
+		publishInterfaces(slot, d->generation, rootPort, d->route, SPEED_HIGH, dev, cfg, length);
 	} else {
 		IOLog("EHCI: address %u: configuration not set\n", slot);
 	}
@@ -1417,7 +1419,8 @@ EHCIController::scanHub(uint32_t slot)
 		} else if (!(status & HUB_PORT_HIGH_SPEED)) {
 			IOLog("EHCI: address %u port %u: a full- or low-speed device; not supported\n", slot, p);
 		} else {
-			child = attachDevice(d->port, (uint8_t)(d->depth + 1));
+			child = attachDevice(d->port, d->route | (uint32_t)(p < 15 ? p : 15) << (4 * d->depth),
+			    (uint8_t)(d->depth + 1));
 		}
 		if (child == 0 && !disableHubPort(slot, p)) {
 			IOLog("EHCI: address %u port %u: still enabled; nothing is enumerated until the hub goes\n", slot, p);
@@ -1487,7 +1490,7 @@ EHCIController::attachPort(uint32_t port)
 		portDevice[port] = 0xffffffff;
 		return;
 	}
-	uint32_t slot = attachDevice((uint8_t)port, 0);
+	uint32_t slot = attachDevice((uint8_t)port, 0, 0);
 	if (slot == 0) {
 		w32(sc, 0, r32(sc, 0) & ~(PORT_W1C | PORT_PE));
 		for (int i = 0; i < 10 && (r32(sc, 0) & PORT_PE); i++) {

@@ -878,7 +878,7 @@ bool
 AXUSBEthernet::start(IOService *provider)
 {
 	PIEUSBInterface *intf = OSDynamicCast(PIEUSBInterface, provider);
-	if (intf == NULL || !super::start(provider)) {
+	if (intf == NULL || intf->claim(this) != kIOReturnSuccess || !super::start(provider)) {
 		return false;
 	}
 	usb = intf;

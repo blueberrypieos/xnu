@@ -1,0 +1,101 @@
+Description: Free idle magazines also without a shortage of memory
+ kmem_cache_update() works out every 15 seconds which magazines a depot did
+ not need, but only kmem_reap() freed them, which runs when memory is short.
+ On a machine with free memory they stayed for ever. A Raspberry Pi 4 with an
+ ARC of 49 MB kept 1.8 GB. The magazines that were not used for a whole
+ interval are now freed after each update. The statistic
+ kmem_depot_reap_idle_magazines, set to 0, turns this off. A field without a
+ name in the statistics gave the values after it the wrong names.
+Author: Sean Doran <smd@use.net>
+Origin: backport, https://github.com/openzfsonosx/openzfs-fork/commit/55edf8094b2886b45e891a323f759bff120f94fe, only these two parts
+Last-Update: 2026-12-26
+
+--- a/src/openzfs/module/os/macos/spl/spl-kmem.c
++++ b/src/openzfs/module/os/macos/spl/spl-kmem.c
+@@ -18,6 +18,7 @@
+  *
+  * CDDL HEADER END
+  */
++/* Modified 2026-12-26 by The Blueberry Pie OS Authors: magazines that were not used for a whole interval are freed also without a shortage of memory, and the statistics have the right names (CDDL-1.0 section 3.3). */
+ /* Modified 2026-12-26 by The Blueberry Pie OS Authors: while the system is short of memory, the full magazines of all caches are freed at once (CDDL-1.0 section 3.3). */
+ 
+ /*
+@@ -329,6 +330,15 @@ static uint32_t kmem_reaping_short;
+  */
+ static struct timespec kmem_reap_interval = {15, 0};
+ static struct timespec kmem_reap_short_interval = {0, 250000000};
++/*
++ * Every kmem_reap_interval, return idle depot magazines even if there is no
++ * memory pressure. (0 == disabled).  Idle means they have been out of the
++ * working set for the entire previous interval.
++ *
++ * Default enabled, however, on small-RAM machines seeing plenty of memory
++ * pressure, this can be turned off for a modest CPU savings.
++ */
++uint64_t kmem_depot_reap_idle_magazines = 1;
+ int kmem_depot_contention = 3;	/* max failed tryenters per real interval */
+ pgcnt_t kmem_reapahead = 0;	/* start reaping N pages before pageout */
+ int kmem_panic = 1;		/* whether to panic on error */
+@@ -575,7 +585,6 @@ typedef struct spl_stats {
+ 	kstat_named_t spl_vmem_conditional_alloc_deny_bytes;
+ 
+ 	kstat_named_t spl_xat_pressured;
+-	kstat_named_t spl_xat_bailed;
+ 	kstat_named_t spl_xat_lastalloc;
+ 	kstat_named_t spl_xat_lastfree;
+ 	kstat_named_t spl_xat_sleep;
+@@ -613,6 +622,7 @@ typedef struct spl_stats {
+ 	kstat_named_t spl_lowest_vdev_disk_stack_remaining;
+ 	kstat_named_t spl_lowest_zvol_stack_remaining;
+ 	kstat_named_t spl_split_stack_below;
++	kstat_named_t kmem_depot_reap_idle_magazines;
+ } spl_stats_t;
+ 
+ static spl_stats_t spl_stats = {
+@@ -693,6 +703,7 @@ static spl_stats_t spl_stats = {
+ 	{"lowest_vdev_disk_stack_remaining", KSTAT_DATA_UINT64},
+ 	{"lowest_zvol_stack_remaining", KSTAT_DATA_UINT64},
+ 	{"split_stack_below", KSTAT_DATA_UINT64},
++	{"kmem_depot_reap_idle_magazines", KSTAT_DATA_UINT64},
+ };
+ 
+ static kstat_t *spl_ksp = 0;
+@@ -3255,10 +3266,15 @@ kmem_cache_update(kmem_cache_t *cp)
+ 		(void) taskq_dispatch(kmem_taskq,
+ 		    (task_func_t *)kmem_hash_rescale, cp, TQ_NOSLEEP);
+ 
+-	if (need_magazine_resize)
++	if (need_magazine_resize) {
+ 		(void) taskq_dispatch(kmem_taskq,
+ 		    (task_func_t *)kmem_cache_magazine_resize,
+ 		    cp, TQ_NOSLEEP);
++	} else if (kmem_depot_reap_idle_magazines) {
++		(void) taskq_dispatch(kmem_taskq,
++		    (task_func_t *)kmem_depot_ws_reap,
++		    cp, TQ_NOSLEEP);
++	}
+ 
+ 	// smd : the following if is only true for the dnode cache
+ 	if (cp->cache_defrag != NULL)
+@@ -5333,6 +5349,12 @@ spl_kstat_update(kstat_t *ksp, int rw)
+ 			spl_dynamic_memory_cap = v;
+ 		}
+ 
++		if (ks->kmem_depot_reap_idle_magazines.value.ui64 !=
++		    kmem_depot_reap_idle_magazines) {
++			kmem_depot_reap_idle_magazines =
++			    ks->kmem_depot_reap_idle_magazines.value.ui64;
++		}
++
+ 	} else {
+ 		ks->spl_os_alloc.value.ui64 = segkmem_total_mem_allocated;
+ 		ks->spl_active_threads.value.ui64 = zfs_threads;
+@@ -5453,6 +5475,8 @@ spl_kstat_update(kstat_t *ksp, int rw)
+ 		    spl_lowest_zvol_stack_remaining;
+ 		ks->spl_split_stack_below.value.ui64 =
+ 		    spl_split_stack_below;
++		ks->kmem_depot_reap_idle_magazines.value.ui64 =
++		    kmem_depot_reap_idle_magazines;
+ 	}
+ 
+ 	return (0);

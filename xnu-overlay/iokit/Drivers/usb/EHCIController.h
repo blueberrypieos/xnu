@@ -117,7 +117,7 @@ class EHCIController : public PIEUSBHost
 	bool startController(void);
 	void scanPorts(void);
 	void attachPort(uint32_t port);
-	uint32_t attachDevice(uint8_t rootPort, uint8_t depth);
+	uint32_t attachDevice(uint8_t rootPort, uint32_t route, uint8_t depth);
 	void detachDevice(uint32_t slot);
 	IOReturn controlReadExact(uint32_t slot, uint8_t bmRequestType, uint8_t bRequest, uint16_t wValue,
 	    uint16_t wIndex, uint16_t wLength, void *data);

@@ -1,0 +1,28 @@
+Description: Freed memory wakes the threads that wait for pieces of 16 MiB
+ vmem_bucket_wake_all_waiters() goes through the arenas for pieces of 4 KiB to
+ 8 MiB. A thread that waits for a piece above 8 MiB, as for a record of 16 MiB,
+ went on only at the next pass of a timer, up to 15 seconds later. The arena
+ for the largest pieces is woken too now.
+Author: The Blueberry Pie OS Authors
+Forwarded: no
+Last-Update: 2026-12-27
+
+--- a/src/openzfs/module/os/macos/spl/spl-vmem.c
++++ b/src/openzfs/module/os/macos/spl/spl-vmem.c
+@@ -18,6 +18,7 @@
+  *
+  * CDDL HEADER END
+  */
++/* Modified 2026-12-27 by The Blueberry Pie OS Authors: freed memory wakes the threads that wait for the largest pieces too (CDDL-1.0 section 3.3). */
+ /* Modified 2026-11-14 by The Blueberry Pie OS Authors: 256 MiB of memory is enough, for 1 GB boards, and the first heap segment is a sixty-fourth of the memory, rounded down to a power of two, from 16 to 128 MiB (CDDL-1.0 section 3.3). */
+ /*
+  * Copyright 2010 Sun Microsystems, Inc.  All rights reserved.
+@@ -2801,7 +2802,7 @@ spl_vmem_bucket_arena_by_size(size_t siz
+ static inline void
+ vmem_bucket_wake_all_waiters(void)
+ {
+-	for (int i = VMEM_BUCKET_LOWBIT; i < VMEM_BUCKET_HIBIT; i++) {
++	for (int i = VMEM_BUCKET_LOWBIT; i <= VMEM_BUCKET_HIBIT; i++) {
+ 		const int bucket = i - VMEM_BUCKET_LOWBIT;
+ 		vmem_t *bvmp = vmem_bucket_arena[bucket];
+ 		mutex_enter(&bvmp->vm_lock);

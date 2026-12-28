@@ -1,0 +1,194 @@
+Description: Give back the memory of the kmem caches at once in a shortage
+ The ARC shrinks within a second, but its freed chunks go into the magazines
+ of abd_chunk and then of kmem_va_16384. kmem_reap() leaves the magazines of
+ the working set, which two passes of the 15 second timer decide, and starts
+ at most once in 15 seconds. So the pages came back after about a minute.
+ While the system wants pages or the pressure level is above normal,
+ spl_free_thread() now looks at the depots. When their full magazines hold a
+ 256th of the memory or more, all of them are freed on kmem_taskq, first those
+ of the object caches and then those of the quantum caches below them. The
+ next such pass starts 250 ms after the last one at the earliest. The
+ magazines that are loaded on each processor stay.
+Author: The Blueberry Pie OS Authors
+Forwarded: not-needed
+Last-Update: 2026-12-26
+
+--- a/src/openzfs/module/os/macos/spl/spl-kmem.c
++++ b/src/openzfs/module/os/macos/spl/spl-kmem.c
+@@ -18,6 +18,7 @@
+  *
+  * CDDL HEADER END
+  */
++/* Modified 2026-12-26 by The Blueberry Pie OS Authors: while the system is short of memory, the full magazines of all caches are freed at once (CDDL-1.0 section 3.3). */
+ 
+ /*
+  *
+@@ -321,11 +322,13 @@ static kmem_magtype_t kmem_magtype[] = {
+ 
+ static uint32_t kmem_reaping;
+ static uint32_t kmem_reaping_idspace;
++static uint32_t kmem_reaping_short;
+ 
+ /*
+  * kmem tunables
+  */
+ static struct timespec kmem_reap_interval = {15, 0};
++static struct timespec kmem_reap_short_interval = {0, 250000000};
+ int kmem_depot_contention = 3;	/* max failed tryenters per real interval */
+ pgcnt_t kmem_reapahead = 0;	/* start reaping N pages before pageout */
+ int kmem_panic = 1;		/* whether to panic on error */
+@@ -2835,12 +2838,42 @@ kmem_cache_reap(kmem_cache_t *cp)
+ 	}
+ }
+ 
++/*
++ * Free all full and empty magazines in the depot of a cache, also those of its
++ * working set. The slabs of an object cache go to the quantum caches of its
++ * arena, so the quantum caches come in a second pass.
++ */
++static void
++kmem_cache_reap_depot(kmem_cache_t *cp)
++{
++	ASSERT(taskq_member(kmem_taskq, curthread));
++
++	cp->cache_reap++;
++	kmem_depot_ws_zero(cp);
++	kmem_depot_ws_reap(cp);
++}
++
++static void
++kmem_cache_reap_objects(kmem_cache_t *cp)
++{
++	if (!(cp->cache_cflags & KMC_QCACHE))
++		kmem_cache_reap_depot(cp);
++}
++
++static void
++kmem_cache_reap_quantum(kmem_cache_t *cp)
++{
++	if (cp->cache_cflags & KMC_QCACHE)
++		kmem_cache_reap_depot(cp);
++}
++
+ static void
+ kmem_reap_timeout(void *flag_arg)
+ {
+ 	uint32_t *flag = (uint32_t *)flag_arg;
+ 
+-	ASSERT(flag == &kmem_reaping || flag == &kmem_reaping_idspace);
++	ASSERT(flag == &kmem_reaping || flag == &kmem_reaping_idspace ||
++	    flag == &kmem_reaping_short);
+ 	__atomic_store_n(flag, 0, __ATOMIC_RELEASE);
+ 	ASSERT3U(*flag, ==, 0);
+ }
+@@ -2848,15 +2881,23 @@ kmem_reap_timeout(void *flag_arg)
+ static void
+ kmem_reap_done(void *flag)
+ {
+-	(void) bsd_timeout(kmem_reap_timeout, flag, &kmem_reap_interval);
++	(void) bsd_timeout(kmem_reap_timeout, flag,
++	    flag == &kmem_reaping_short ? &kmem_reap_short_interval :
++	    &kmem_reap_interval);
+ }
+ 
+ static void
+ kmem_reap_start(void *flag)
+ {
+-	ASSERT(flag == &kmem_reaping || flag == &kmem_reaping_idspace);
++	ASSERT(flag == &kmem_reaping || flag == &kmem_reaping_idspace ||
++	    flag == &kmem_reaping_short);
+ 
+-	if (flag == &kmem_reaping) {
++	if (flag == &kmem_reaping_short) {
++		kmem_cache_applyall(kmem_cache_reap_objects, kmem_taskq,
++		    TQ_NOSLEEP);
++		kmem_cache_applyall(kmem_cache_reap_quantum, kmem_taskq,
++		    TQ_NOSLEEP);
++	} else if (flag == &kmem_reaping) {
+ 		kmem_cache_applyall(kmem_cache_reap, kmem_taskq, TQ_NOSLEEP);
+ 		/*
+ 		 * if we have segkp under heap, reap segkp cache.
+@@ -2880,7 +2921,8 @@ kmem_reap_common(void *flag_arg)
+ {
+ 	uint32_t *flag = (uint32_t *)flag_arg;
+ 
+-	ASSERT(flag == &kmem_reaping || flag == &kmem_reaping_idspace);
++	ASSERT(flag == &kmem_reaping || flag == &kmem_reaping_idspace ||
++	    flag == &kmem_reaping_short);
+ 
+ 	/* If conditions are met, try to set flag to 1 */
+ 	if (MUTEX_HELD(&kmem_cache_lock) || kmem_taskq == NULL ||
+@@ -2925,6 +2967,45 @@ kmem_reap_idspace(void)
+ 	kmem_reap_common(&kmem_reaping_idspace);
+ }
+ 
++/*
++ * The bytes in the full magazines of all depots. The counts are read without
++ * the depot locks. Returns 0 if the list of caches is busy.
++ */
++static uint64_t
++kmem_depot_held(void)
++{
++	kmem_cache_t *cp;
++	uint64_t held = 0;
++
++	if (!mutex_tryenter(&kmem_cache_lock))
++		return (0);
++	for (cp = list_head(&kmem_caches); cp != NULL;
++	    cp = list_next(&kmem_caches, cp)) {
++		if (cp->cache_cflags & KMC_IDENTIFIER)
++			continue;
++		held += (uint64_t)cp->cache_full.ml_total *
++		    cp->cache_magtype->mt_magsize * cp->cache_chunksize;
++	}
++	mutex_exit(&kmem_cache_lock);
++	return (held);
++}
++
++/*
++ * Called by spl_free_thread() while the system is short of memory. Frees the
++ * magazines in all depots if they hold a 256th of the memory or more. The next
++ * reap starts kmem_reap_short_interval after the end of this one at the
++ * earliest. This does not depend on kmem_reaping, which stays set for
++ * kmem_reap_interval after each kmem_reap().
++ */
++static void
++kmem_reap_short(void)
++{
++	if (kmem_reaping_short != 0 ||
++	    kmem_depot_held() < real_total_memory >> 8)
++		return;
++	kmem_reap_common(&kmem_reaping_short);
++}
++
+ /*
+  * Purge all magazines from a cache and set its magazine limit to zero.
+  * All calls are serialized by the kmem_taskq lock, except for the final
+@@ -3014,7 +3095,7 @@ kmem_cache_magazine_disable(kmem_cache_t *cp)
+ boolean_t
+ kmem_cache_reap_active(void)
+ {
+-	return (kmem_reaping);
++	return (kmem_reaping || kmem_reaping_short);
+ }
+ 
+ /*
+@@ -4747,6 +4828,10 @@ spl_free_thread()
+ 			    kr_mon, spl_vm_pressure_level);
+ 		}
+ 
++		if (spl_vm_pages_wanted > 0 || (spl_vm_pressure_level > 0 &&
++		    spl_vm_pressure_level != MAGIC_PRESSURE_UNAVAILABLE))
++			kmem_reap_short();
++
+ 		if (spl_vm_pressure_level > 0 &&
+ 		    spl_vm_pressure_level != MAGIC_PRESSURE_UNAVAILABLE) {
+ 			/* there is pressure */
+@@ -5682,6 +5767,7 @@ spl_kmem_thread_fini(void)
+ 	bsd_untimeout(kmem_update,  0);
+ 	bsd_untimeout(kmem_reap_timeout, &kmem_reaping);
+ 	bsd_untimeout(kmem_reap_timeout, &kmem_reaping_idspace);
++	bsd_untimeout(kmem_reap_timeout, &kmem_reaping_short);
+ 
+ 	taskq_wait(kmem_taskq);
+ 

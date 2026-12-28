@@ -1,3 +1,45 @@
+xnu (12377.121.6+pie28) blueberry-pie-os; urgency=medium
+
+  * SIGPIPE goes to the thread that wrote to the closed pipe or socket. A
+    thread can block it, write, and take it with sigwait, also when other
+    threads do not block it. A thread that waits for the program's signals
+    with sigwait no longer gets it, but still gets a SIGPIPE from kill.
+    kqueue still reports it, once for each message of sendmsg_x that fails.
+  * The count of sent packets of a network interface no longer jumps by
+    4,294,967,296 when several threads send at once.
+  * When memory runs short, ZFS gives the memory of its shrunken cache back at
+    once. It took about a minute, and a machine with 2 GB could not be used
+    for that long.
+  * Copying a file that was mapped before is as fast as any other copy. It no
+    longer writes the source file's data again.
+  * The search for the root pool frees its list of vdevs with the right size.
+    With an old label on a disk it could damage the kernel's memory.
+  * A disk whose cache flush fails no longer makes ZFS complete the same
+    request twice, which could panic the kernel.
+  * ZFS refuses new file names above 255 bytes while the property longname is
+    off. Files that have such a name already can still be used, renamed and
+    removed.
+  * The memory of ZFS has an address range of its own in the kernel. On the
+    Raspberry Pi 4 and the RG40XX H it broke the common range into pieces, so
+    that large allocations of other drivers failed after some days.
+  * ZFS gives memory that its caches have not used for a while back also when
+    memory is not short. A Raspberry Pi 4 kept 1.8 GB for a cache of 49 MB.
+  * A large read of a mapped file no longer fails when the kernel has no large
+    free address range. Programs with large libraries did not start then.
+  * A write that fails as the program's memory cannot be read no longer makes
+    the file longer.
+  * Programs can use USB devices through the extension of pieusb: control
+    requests up to 64 KB, bulk and interrupt requests up to 256 KB, several
+    at a time, on xHCI controllers. A device that does not answer holds up no
+    other one.
+  * Each USB device has an entry in the registry with its descriptors, its
+    port and its way through the hubs.
+  * USB drivers claim their interfaces, find the other interfaces of a
+    device, choose alternate settings and reset a device. A driver that does
+    not claim holds its interface while it is attached.
+
+ -- Maxwell <maxwell@blueberrypieos.com>  Sun, 27 Dec 2026 07:28:08 +0000
+
 xnu (12377.121.6+pie27) blueberry-pie-os; urgency=medium
 
   * The package has a fifth kernel, for Arm servers and virtual machines that

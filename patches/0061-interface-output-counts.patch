@@ -1,0 +1,87 @@
+Description: Count a driver's sent packets once
+ Every sending thread adds what the driver has counted since the last look
+ to the interface's totals. Two threads at once could take the difference
+ against each other's count, and a difference below zero was added as nearly
+ 2^32. Now one atomic step takes the difference and stores the count. A
+ count that went back by at most 2^31, as after a driver's reset, adds nothing
+ and is the new start. The counts have 32 bits, so a larger step back looks
+ like new packets.
+Author: The Blueberry Pie OS Authors
+Forwarded: not-needed
+Last-Update: 2026-12-27
+
+--- a/src/IONetworkingFamily/IONetworkInterface.cpp
++++ b/src/IONetworkingFamily/IONetworkInterface.cpp
+@@ -19,6 +19,31 @@
+  * 
+  * @APPLE_LICENSE_HEADER_END@
+  */
++/*
++ * Modifications Copyright (c) 2026 The Blueberry Pie OS Authors.
++ * Modified 2026-12-25: the driver's output counts are taken over in one atomic step (APSL 2.0 section 2.2(b)).
++ *
++ * This file was originally made available by Apple under the Apple Public
++ * Source License Version 1.1. Pursuant to section 7 of that license, it is
++ * used and distributed here under the Apple Public Source License
++ * Version 2.0.
++ */
++/*
++ * This file contains Original Code and/or Modifications of Original Code
++ * as defined in and that are subject to the Apple Public Source License
++ * Version 2.0 (the 'License'). You may not use this file except in
++ * compliance with the License. Please obtain a copy of the License at
++ * http://www.opensource.apple.com/apsl/ and read it before using this
++ * file.
++ *
++ * The Original Code and all software distributed under the License are
++ * distributed on an 'AS IS' basis, WITHOUT WARRANTY OF ANY KIND, EITHER
++ * EXPRESS OR IMPLIED, AND APPLE HEREBY DISCLAIMS ALL SUCH WARRANTIES,
++ * INCLUDING WITHOUT LIMITATION, ANY WARRANTIES OF MERCHANTABILITY,
++ * FITNESS FOR A PARTICULAR PURPOSE, QUIET ENJOYMENT OR NON-INFRINGEMENT.
++ * Please see the License for the specific language governing rights and
++ * limitations under the License.
++ */
+ /*
+  * IONetworkInterface.cpp
+  *
+@@ -2605,22 +2630,29 @@ void IONetworkInterface::drainOutputQueue(
+ 
+ //------------------------------------------------------------------------------
+ 
++static uint32_t takeNewCount( const volatile UInt32 * count, volatile UInt32 * last )
++{
++    UInt32 before, now;
++
++    do
++    {
++        before = __atomic_load_n(last, __ATOMIC_ACQUIRE);
++        now    = *count;
++        if (now == before)
++            return 0;
++    }
++    while (!OSCompareAndSwap(before, now, last));
++
++    return ((int32_t)(now - before) > 0) ? now - before : 0;
++}
++
+ void IONetworkInterface::fetchDriverOutputStats(
+     uint32_t * outErrors,
+     uint32_t * outPackets )
+ {
+-    uint32_t deltaErrors;
+-    uint32_t deltaPackets;
+-
+     // Update the stats that the driver maintains
+-    deltaErrors = _driverStats.outputErrors - _lastDriverStats.outputErrors;
+-    _lastDriverStats.outputErrors = _driverStats.outputErrors;
+-
+-    deltaPackets = _driverStats.outputPackets - _lastDriverStats.outputPackets;
+-    _lastDriverStats.outputPackets = _driverStats.outputPackets;
+-
+-    *outErrors = ABS(deltaErrors);
+-    *outPackets = ABS(deltaPackets);
++    *outErrors  = takeNewCount(&_driverStats.outputErrors, &_lastDriverStats.outputErrors);
++    *outPackets = takeNewCount(&_driverStats.outputPackets, &_lastDriverStats.outputPackets);
+ }
+ 
+ IOReturn IONetworkInterface::dequeueOutputPackets(

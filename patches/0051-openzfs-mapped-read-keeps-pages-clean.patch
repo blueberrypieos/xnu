@@ -1,0 +1,41 @@
+Description: Reading a mapped file leaves its pages clean
+ A read of a file that has been mapped goes through its cached pages.
+ mappedread() entered them into the kernel map for writing, and pmap marks a
+ page as modified when it does that. A later SEEK_HOLE or SEEK_DATA flushed
+ the pages, which wrote the data again, and waited for a transaction group.
+ cp asks for the next hole after each piece, so it forced one transaction
+ group for each piece. The pages are now mapped read-only. Pages that a
+ program has modified stay modified.
+Author: The Blueberry Pie OS Authors
+Forwarded: not-needed
+Last-Update: 2026-12-26
+
+--- a/src/openzfs/module/os/macos/zfs/zfs_vnops_os.c
++++ b/src/openzfs/module/os/macos/zfs/zfs_vnops_os.c
+@@ -18,6 +18,7 @@
+  *
+  * CDDL HEADER END
+  */
++/* Modified 2026-12-26 by The Blueberry Pie OS Authors: a read of a mapped file maps the pages read-only, so that they stay clean (CDDL-1.0 section 3.3). */
+ /* Modified 2026-11-15 by The Blueberry Pie OS Authors: truncation by a user without the privilege clears the set-user-ID and set-group-ID bits of an executable file (CDDL-1.0 section 3.3). */
+ 
+ /*
+@@ -339,7 +340,8 @@ mappedread(struct znode *zp, int nbytes, zfs_uio_t *uio)
+ 		return (EIO);
+ 	}
+ 
+-	if (ubc_upl_map(upl, &vaddr) != KERN_SUCCESS) {
++	if (ubc_upl_map_range(upl, 0, upl_size, VM_PROT_READ, &vaddr) !=
++	    KERN_SUCCESS) {
+ 		(void) ubc_upl_abort(upl, UPL_ABORT_FREE_ON_EMPTY);
+ 		return (ENOMEM);
+ 	}
+@@ -365,7 +367,7 @@ mappedread(struct znode *zp, int nbytes, zfs_uio_t *uio)
+ 	/*
+ 	 * Unmap the page list and free the UPL.
+ 	 */
+-	(void) ubc_upl_unmap(upl);
++	(void) ubc_upl_unmap_range(upl, 0, upl_size);
+ 	(void) ubc_upl_abort(upl, UPL_ABORT_FREE_ON_EMPTY);
+ 
+ 	return (error);

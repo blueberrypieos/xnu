@@ -1,0 +1,83 @@
+Description: Free the list of the root pool's vdevs with its real size
+ zfs_boot_get_configs() shortens the list of the top-level vdevs when the
+ newest label counts fewer than the highest vdev number seen, and then freed
+ it with the shorter size. kmem_free() put the memory into the cache of a
+ smaller size. The number of allocated entries is kept beside the number of
+ used ones.
+Author: The Blueberry Pie OS Authors
+Forwarded: not-needed
+Last-Update: 2026-12-26
+
+--- a/src/openzfs/module/os/macos/zfs/zfs_boot.cpp
++++ b/src/openzfs/module/os/macos/zfs/zfs_boot.cpp
+@@ -18,6 +18,7 @@
+  *
+  * CDDL HEADER END
+  */
++/* Modified 2026-12-26 by The Blueberry Pie OS Authors: the list of a pool's vdevs is freed with the size that it was allocated with (CDDL-1.0 section 3.3). */
+ /* Modified 2026-12-25 by The Blueberry Pie OS Authors: whether a root is mounted, not the uptime, tells if this is the start (CDDL-1.0 section 3.3). */
+ /* Modified 2026-12-25 by The Blueberry Pie OS Authors: the list of a pool's vdevs is cleared before it is filled (CDDL-1.0 section 3.3). */
+ /* Modified 2026-12-25 by The Blueberry Pie OS Authors: the root pool is the one on the disk that the boot loader was started from, if the loader tells and that disk has one (CDDL-1.0 section 3.3). */
+@@ -549,7 +550,7 @@ zfs_boot_get_configs(pool_list_t *pl, boolean_t active_ok)
+ 	uint64_t best_txg;
+ 	const char *name, *hostname = NULL;
+ 	uint64_t guid;
+-	uint_t children = 0;
++	uint_t children = 0, slots = 0;
+ 	nvlist_t **child = NULL;
+ 	uint_t holes;
+ 	uint64_t *hole_array, max_id;
+@@ -706,10 +707,10 @@ zfs_boot_get_configs(pool_list_t *pl, boolean_t active_ok)
+ 				for (c = 0; c < children; c++)
+ 					newchild[c] = child[c];
+ 
+-				kmem_free(child, children *
++				kmem_free(child, slots *
+ 				    sizeof (nvlist_t *));
+ 				child = newchild;
+-				children = id + 1;
++				children = slots = id + 1;
+ 			}
+ 			if (nvlist_dup(nvtop, &child[id], 0) != 0)
+ 				goto nomem;
+@@ -739,10 +740,10 @@ zfs_boot_get_configs(pool_list_t *pl, boolean_t active_ok)
+ 				for (c = 0; c < children; c++)
+ 					newchild[c] = child[c];
+ 
+-				kmem_free(child, children *
++				kmem_free(child, slots *
+ 				    sizeof (nvlist_t *));
+ 				child = newchild;
+-				children = max_id;
++				children = slots = max_id;
+ 			}
+ 		}
+ 
+@@ -832,8 +833,8 @@ zfs_boot_get_configs(pool_list_t *pl, boolean_t active_ok)
+ 
+ 		for (c = 0; c < children; c++)
+ 			nvlist_free(child[c]);
+-		kmem_free(child, children * sizeof (nvlist_t *));
+-		children = 0;
++		kmem_free(child, slots * sizeof (nvlist_t *));
++		children = slots = 0;
+ 		child = NULL;
+ 
+ 		/*
+@@ -960,13 +961,13 @@ nomem:
+ 	if (ret) nvlist_free(ret);
+ 	for (c = 0; c < children; c++)
+ 		nvlist_free(child[c]);
+-	if (children > 0) {
+-		kmem_free(child, children * sizeof (nvlist_t *));
++	if (slots > 0) {
++		kmem_free(child, slots * sizeof (nvlist_t *));
+ 	}
+ 	/*
+ 	 * libzfs_import simply calls free(child), we need to
+ 	 * pass kmem_free the size of the array. Array is
+-	 * allocated above as (children * sizeof nvlist_t*).
++	 * allocated above as (slots * sizeof nvlist_t*).
+ 	 */
+ 
+ 	return (NULL);
