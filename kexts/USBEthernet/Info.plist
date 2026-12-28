@@ -22,6 +22,66 @@
 	<string>1.0</string>
 	<key>IOKitPersonalities</key>
 	<dict>
+		<key>AXUSBEthernet</key>
+		<dict>
+			<key>CFBundleIdentifier</key>
+			<string>com.blueberrypieos.driver.USBEthernet</string>
+			<key>IOClass</key>
+			<string>AXUSBEthernet</string>
+			<key>IOProviderClass</key>
+			<string>PIEUSBInterface</string>
+			<key>IOPropertyMatch</key>
+			<array>
+				<dict>
+					<key>idVendor</key>
+					<integer>2965</integer>
+					<key>idProduct</key>
+					<integer>6026</integer>
+					<key>bInterfaceClass</key>
+					<integer>255</integer>
+				</dict>
+				<dict>
+					<key>idVendor</key>
+					<integer>2965</integer>
+					<key>idProduct</key>
+					<integer>6032</integer>
+					<key>bInterfaceClass</key>
+					<integer>255</integer>
+				</dict>
+				<dict>
+					<key>idVendor</key>
+					<integer>1293</integer>
+					<key>idProduct</key>
+					<integer>296</integer>
+					<key>bInterfaceClass</key>
+					<integer>255</integer>
+				</dict>
+				<dict>
+					<key>idVendor</key>
+					<integer>8193</integer>
+					<key>idProduct</key>
+					<integer>18944</integer>
+					<key>bInterfaceClass</key>
+					<integer>255</integer>
+				</dict>
+				<dict>
+					<key>idVendor</key>
+					<integer>6127</integer>
+					<key>idProduct</key>
+					<integer>12363</integer>
+					<key>bInterfaceClass</key>
+					<integer>255</integer>
+				</dict>
+				<dict>
+					<key>idVendor</key>
+					<integer>3574</integer>
+					<key>idProduct</key>
+					<integer>114</integer>
+					<key>bInterfaceClass</key>
+					<integer>255</integer>
+				</dict>
+			</array>
+		</dict>
 		<key>RTLUSBEthernet</key>
 		<dict>
 			<key>CFBundleIdentifier</key>

@@ -199,8 +199,8 @@ H700GraphicsPlatform::slot(IOService *client, bool available)
 IOReturn
 H700GraphicsPlatform::domain(unsigned id, IOService *client, bool on, uint32_t flags)
 {
-    if (id > PIE_RK_PD_VO || !client || (on ? flags != 0 : flags != PIE_RK_POWER_QUIESCED)) return kIOReturnBadArgument;
-    if (id == PIE_RK_PD_VO) return kIOReturnNoDevice;
+    if (id > PIE_RK_PD_NPU || !client || (on ? flags != 0 : flags != PIE_RK_POWER_QUIESCED)) return kIOReturnBadArgument;
+    if (id != PIE_RK_PD_GPU) return kIOReturnNoDevice;
     IOLockLock(lock);
     int index = slot(client, on);
     IOService *released = NULL;
@@ -347,14 +347,14 @@ threadContext(void)
 
 IOReturn pie_rk_power_domain_on(unsigned domain, IOService *client)
 {
-    if (!client || domain > PIE_RK_PD_VO) return kIOReturnBadArgument;
+    if (!client || domain > PIE_RK_PD_NPU) return kIOReturnBadArgument;
     if (!threadContext()) return kIOReturnNotPermitted;
     H700GraphicsPlatform *platform = __atomic_load_n(&graphicsPlatform, __ATOMIC_ACQUIRE);
     return platform ? platform->domain(domain, client, true, 0) : kIOReturnNoDevice;
 }
 IOReturn pie_rk_power_domain_off(unsigned domain, IOService *client, uint32_t flags)
 {
-    if (!client || domain > PIE_RK_PD_VO || flags != PIE_RK_POWER_QUIESCED) return kIOReturnBadArgument;
+    if (!client || domain > PIE_RK_PD_NPU || flags != PIE_RK_POWER_QUIESCED) return kIOReturnBadArgument;
     if (!threadContext()) return kIOReturnNotPermitted;
     H700GraphicsPlatform *platform = __atomic_load_n(&graphicsPlatform, __ATOMIC_ACQUIRE);
     return platform ? platform->domain(domain, client, false, flags) : kIOReturnNoDevice;
@@ -362,7 +362,7 @@ IOReturn pie_rk_power_domain_off(unsigned domain, IOService *client, uint32_t fl
 IOReturn pie_rk_power_domain_state(unsigned domain, pie_rk_power_domain_info_t *info)
 {
     if (!info || info->version != PIE_RK_GRAPHICS_VERSION || info->size != sizeof(*info) ||
-        domain > PIE_RK_PD_VO) return kIOReturnBadArgument;
+        domain > PIE_RK_PD_NPU) return kIOReturnBadArgument;
     bzero(info, sizeof(*info));
     if (!threadContext()) return kIOReturnNotPermitted;
     H700GraphicsPlatform *platform = __atomic_load_n(&graphicsPlatform, __ATOMIC_ACQUIRE);

@@ -39,6 +39,7 @@ enum {
 	CSTS_CFS = 1U << 1,
 	CSTS_SHST_MASK = 3U << 2,
 	CSTS_SHST_DONE = 2U << 2,
+	CSTS_NSSRO = 1U << 4,
 };
 
 enum {
@@ -47,12 +48,32 @@ enum {
 
 	IDENTIFY_NAMESPACE = 0, IDENTIFY_CONTROLLER = 1,
 	FEATURE_NUMBER_OF_QUEUES = 0x07,
+
+	STATUS_CODE_MASK = 0x07ff,
+	STATUS_INVALID_OPCODE = 0x0001,
+	STATUS_INVALID_FIELD = 0x0002,
+	STATUS_INVALID_NAMESPACE = 0x000b,
+	STATUS_DO_NOT_RETRY = 0x4000,
 };
 
 #define PAGE            4096
 #define MAX_QUEUE       64
 #define MAX_TRANSFER    (128 * 1024)
 #define MAX_NAMESPACES  4
+
+#define ADMIN_TIMEOUT_MS   5000
+#define IO_TIMEOUT_S       30
+#define CLOSING_TOTAL_S    30
+#define CLOSING_COMMAND_S  15
+#define CLOSING_RESET_S    3
+#define MAX_REPEATS        3
+#define REPEAT_DELAY_MS    100
+#define GONE_MS            100
+#define CLOSED_GRACE_MS    100
+
+#define PCI_COMMAND              0x04
+#define PCI_COMMAND_BUS_MASTER   0x0004
+#define PCI_COMMAND_NO_INTX      0x0400
 
 enum {
 	POOL_ADMIN_SQ = 0x0000, POOL_ADMIN_CQ = 0x1000, POOL_IO_SQ = 0x2000, POOL_IO_CQ = 0x3000,
@@ -138,6 +159,15 @@ class PIENVMeController : public IOService
 	IOBufferMemoryDescriptor *bounceMem;
 	uint64_t bounceBus;
 	struct Queue admin, io;
+	bool running;
+	bool restartable;
+	bool offline;
+	bool failed;
+	volatile bool closing;
+	uint64_t closingDeadline, resetDeadline;
+	uint32_t unflushed;
+	uint16_t lastStatus;
+	uint32_t ioTimeoutMs;
 	IOLock *cmdLock;
 	IOLock *lock;
 	bool useInterrupt;
@@ -150,9 +180,20 @@ class PIENVMeController : public IOService
 	uint64_t rd64(uint32_t off) { return (uint64_t)rd32(off + 4) << 32 | rd32(off); }
 	void wr64(uint32_t off, uint64_t v) { wr32(off, (uint32_t)v); wr32(off + 4, (uint32_t)(v >> 32)); }
 
+	bool closingPast(uint64_t *limit);
 	bool waitReady(bool ready);
 	void initQueue(struct Queue *q, uint16_t id, uint16_t size, uint32_t sqOff, uint32_t cqOff);
 	IOReturn submit(struct Queue *q, struct NVMeCommand *cmd, uint32_t *result, uint32_t timeoutMs);
+	IOReturn command(struct Queue *q, struct NVMeCommand *cmd, uint32_t timeoutMs);
+	IOReturn createQueues(void);
+	bool takeDown(void);
+	bool restart(void);
+	bool subsystemWasReset(void);
+	bool keptAdminQueue(void);
+	void failDisk(const char *reason);
+	void giveUp(const char *reason);
+	void beginClosing(void);
+	void tearDown(void);
 	IOReturn identify(uint32_t cns, uint32_t nsid);
 	void interruptOccurred(IOInterruptEventSource *source, int count);
 
@@ -182,15 +223,35 @@ OSDefineMetaClassAndStructors(PIENVMeController, IOService);
 #pragma mark Queues and commands
 
 bool
+PIENVMeController::closingPast(uint64_t *limit)
+{
+	IOLockLock(lock);
+	bool past = closing && mach_absolute_time() >= *limit;
+	IOLockUnlock(lock);
+	return past;
+}
+
+bool
 PIENVMeController::waitReady(bool ready)
 {
+	uint32_t gone = 0;
 	for (uint32_t ms = 0; ms <= readyTimeoutMs; ms++) {
 		uint32_t csts = rd32(NVME_CSTS);
-		if (csts == 0xffffffff || (csts & CSTS_CFS)) {
+		if (csts & CSTS_CFS) {
+			failed = true;
+			if (ready) {
+				return false;
+			}
+		}
+		gone = csts == 0xffffffff ? gone + 1 : 0;
+		if (gone > GONE_MS) {
 			return false;
 		}
 		if (((csts & CSTS_RDY) != 0) == ready) {
 			return true;
+		}
+		if (ms >= CLOSED_GRACE_MS && closingPast(&resetDeadline)) {
+			return false;
 		}
 		IOSleep(1);
 	}
@@ -228,8 +289,11 @@ PIENVMeController::submit(struct Queue *q, struct NVMeCommand *cmd, uint32_t *re
 	__builtin_arm_dsb(0xf);
 	wr32(NVME_DOORBELLS + (2 * q->id) * doorbellStride, q->sqTail);
 
-	uint64_t deadline;
-	clock_interval_to_deadline(timeoutMs, kMillisecondScale, &deadline);
+	uint64_t deadline = UINT64_MAX;
+	if (timeoutMs != 0) {
+		clock_interval_to_deadline(timeoutMs, kMillisecondScale, &deadline);
+	}
+	bool limited = false, slept = false, fatal = false;
 	uint16_t status, cid;
 	IOLockLock(lock);
 	for (;;) {
@@ -252,10 +316,26 @@ PIENVMeController::submit(struct Queue *q, struct NVMeCommand *cmd, uint32_t *re
 			IOLog("NVMe: late completion for cid %u (waiting for %u)\n", cid, cmd->cid);
 			continue;
 		}
-		if (mach_absolute_time() >= deadline) {
+		if (slept && !fatal && (rd32(NVME_CSTS) & (CSTS_RDY | CSTS_CFS)) != CSTS_RDY) {
+			fatal = true;
+			continue;
+		}
+		if (closing && !limited) {
+			uint64_t limit;
+			if (q->id != 0) {
+				clock_interval_to_deadline(CLOSING_COMMAND_S, kSecondScale, &limit);
+				limit = closingDeadline < limit ? closingDeadline : limit;
+			} else {
+				clock_interval_to_deadline(CLOSED_GRACE_MS, kMillisecondScale, &limit);
+				limit = resetDeadline > limit ? resetDeadline : limit;
+			}
+			deadline = limit < deadline ? limit : deadline;
+			limited = true;
+		}
+		if (fatal || mach_absolute_time() >= deadline) {
 			IOLockUnlock(lock);
-			IOLog("NVMe: %s command 0x%02x (cid %u) timed out, CSTS 0x%08x\n", q->id ? "I/O" : "admin",
-			    cmd->opcode, cmd->cid, rd32(NVME_CSTS));
+			IOLog("NVMe: %s command 0x%02x (cid %u) %s, CSTS 0x%08x\n", q->id ? "I/O" : "admin",
+			    cmd->opcode, cmd->cid, fatal ? "lost: the controller stopped" : "timed out", rd32(NVME_CSTS));
 			return kIOReturnTimeout;
 		}
 		if (useInterrupt) {
@@ -264,15 +344,171 @@ PIENVMeController::submit(struct Queue *q, struct NVMeCommand *cmd, uint32_t *re
 		uint64_t wake;
 		clock_interval_to_deadline(10, kMillisecondScale, &wake);
 		IOLockSleepDeadline(lock, q, wake < deadline ? wake : deadline, THREAD_UNINT);
+		slept = true;
 	}
 	IOLockUnlock(lock);
 	uint16_t sf = status >> 1;
+	lastStatus = sf;
 	if (sf != 0) {
 		IOLog("NVMe: %s command 0x%02x failed: status type %u, code 0x%02x%s\n", q->id ? "I/O" : "admin",
 		    cmd->opcode, (sf >> 8) & 7, sf & 0xff, (sf & 0x4000) ? ", do not retry" : "");
 		return kIOReturnIOError;
 	}
 	return kIOReturnSuccess;
+}
+
+IOReturn
+PIENVMeController::command(struct Queue *q, struct NVMeCommand *cmd, uint32_t timeoutMs)
+{
+	for (unsigned repeats = 0;; repeats++) {
+		if (offline) {
+			return kIOReturnNoDevice;
+		}
+		if (closingPast(&closingDeadline)) {
+			return kIOReturnTimeout;
+		}
+		IOReturn ret = submit(q, cmd, NULL, timeoutMs);
+		if (ret != kIOReturnTimeout) {
+			return ret;
+		}
+		if (!restartable) {
+			giveUp("no answer while it is set up");
+			return kIOReturnNoDevice;
+		}
+		if (!restart()) {
+			return kIOReturnNoDevice;
+		}
+		if (repeats == MAX_REPEATS || (closing && (cmd->opcode != NVM_FLUSH || repeats != 0))) {
+			return kIOReturnTimeout;
+		}
+	}
+}
+
+IOReturn
+PIENVMeController::createQueues(void)
+{
+	struct NVMeCommand cmd = {};
+	cmd.opcode = ADMIN_SET_FEATURES;
+	cmd.cdw10 = FEATURE_NUMBER_OF_QUEUES;
+	cmd.cdw11 = 0;
+	IOReturn ret = submit(&admin, &cmd, NULL, ADMIN_TIMEOUT_MS);
+	if (ret == kIOReturnSuccess) {
+		initQueue(&io, 1, admin.size, POOL_IO_SQ, POOL_IO_CQ);
+		bzero(&cmd, sizeof(cmd));
+		cmd.opcode = ADMIN_CREATE_CQ;
+		cmd.prp1 = io.cqBus;
+		cmd.cdw10 = (uint32_t)(io.size - 1) << 16 | io.id;
+		cmd.cdw11 = 1U << 1 | 1U;
+		ret = submit(&admin, &cmd, NULL, ADMIN_TIMEOUT_MS);
+	}
+	if (ret == kIOReturnSuccess) {
+		bzero(&cmd, sizeof(cmd));
+		cmd.opcode = ADMIN_CREATE_SQ;
+		cmd.prp1 = io.sqBus;
+		cmd.cdw10 = (uint32_t)(io.size - 1) << 16 | io.id;
+		cmd.cdw11 = (uint32_t)io.id << 16 | 1U;
+		ret = submit(&admin, &cmd, NULL, ADMIN_TIMEOUT_MS);
+	}
+	return ret;
+}
+
+bool
+PIENVMeController::takeDown(void)
+{
+	if (!running) {
+		return true;
+	}
+	running = false;
+	wr32(NVME_CC, CC_IOCQES | CC_IOSQES);
+	if (waitReady(false)) {
+		return true;
+	}
+	uint16_t pciCommand = pci->configRead16(PCI_COMMAND);
+	pci->configWrite16(PCI_COMMAND, (uint16_t)((pciCommand & ~PCI_COMMAND_BUS_MASTER) | PCI_COMMAND_NO_INTX));
+	poolMem->retain();
+	poolMap->retain();
+	bounceMem->retain();
+	IOLog("NVMe: %s: the controller does not stop (CSTS 0x%08x); it is cut off from memory\n", model, rd32(NVME_CSTS));
+	return false;
+}
+
+bool
+PIENVMeController::subsystemWasReset(void)
+{
+	return (rd64(NVME_CAP) >> 36 & 1) && (rd32(NVME_CSTS) & CSTS_NSSRO);
+}
+
+bool
+PIENVMeController::keptAdminQueue(void)
+{
+	return rd32(NVME_AQA) == ((uint32_t)(admin.size - 1) << 16 | (uint32_t)(admin.size - 1)) &&
+	       rd64(NVME_ASQ) == admin.sqBus && rd64(NVME_ACQ) == admin.cqBus &&
+	       !subsystemWasReset();
+}
+
+bool
+PIENVMeController::restart(void)
+{
+	failed = (rd32(NVME_CSTS) & (CSTS_RDY | CSTS_CFS)) != CSTS_RDY;
+	if (!takeDown()) {
+		giveUp("the controller does not stop");
+		return false;
+	}
+	if (unflushed != 0 && (failed || !keptAdminQueue())) {
+		giveUp("the controller failed with writes in its cache");
+		return false;
+	}
+	if (unflushed == 0) {
+		wr32(NVME_CSTS, CSTS_NSSRO);
+	}
+	initQueue(&admin, 0, admin.size, POOL_ADMIN_SQ, POOL_ADMIN_CQ);
+	wr32(NVME_AQA, (uint32_t)(admin.size - 1) << 16 | (uint32_t)(admin.size - 1));
+	wr64(NVME_ASQ, admin.sqBus);
+	wr64(NVME_ACQ, admin.cqBus);
+	if (!useInterrupt) {
+		wr32(NVME_INTMS, 1);
+	}
+	running = true;
+	__builtin_arm_dsb(0xf);
+	wr32(NVME_CC, CC_IOCQES | CC_IOSQES | CC_EN);
+	if (!waitReady(true) || createQueues() != kIOReturnSuccess) {
+		giveUp("the controller does not start again");
+		return false;
+	}
+	if (unflushed != 0 && subsystemWasReset()) {
+		giveUp("the controller failed with writes in its cache");
+		return false;
+	}
+	IOLog("NVMe: %s: the controller was reset and works again\n", model);
+	return true;
+}
+
+void
+PIENVMeController::failDisk(const char *reason)
+{
+	if (!offline) {
+		offline = true;
+		IOLog("NVMe: %s: %s (CSTS 0x%08x); every command fails from now on\n", model, reason, rd32(NVME_CSTS));
+	}
+}
+
+void
+PIENVMeController::giveUp(const char *reason)
+{
+	failDisk(reason);
+	takeDown();
+}
+
+void
+PIENVMeController::beginClosing(void)
+{
+	IOLockLock(lock);
+	if (!closing) {
+		clock_interval_to_deadline(CLOSING_TOTAL_S, kSecondScale, &closingDeadline);
+		clock_interval_to_deadline(CLOSING_TOTAL_S + CLOSING_RESET_S, kSecondScale, &resetDeadline);
+		closing = true;
+	}
+	IOLockUnlock(lock);
 }
 
 void
@@ -296,7 +532,7 @@ PIENVMeController::identify(uint32_t cns, uint32_t nsid)
 	cmd.prp1 = poolBus + POOL_IDENTIFY;
 	cmd.cdw10 = cns;
 	bzero(pool + POOL_IDENTIFY, PAGE);
-	return submit(&admin, &cmd, NULL, 5000);
+	return command(&admin, &cmd, ADMIN_TIMEOUT_MS);
 }
 
 static void
@@ -321,6 +557,10 @@ PIENVMeController::readWrite(uint32_t nsid, uint64_t block, uint32_t count, uint
 	IOByteCount bytes = (IOByteCount)count * blockSize;
 	void *bounce = bounceMem->getBytesNoCopy();
 	IOLockLock(cmdLock);
+	if (offline) {
+		IOLockUnlock(cmdLock);
+		return kIOReturnNoDevice;
+	}
 	if (write) {
 		if (buffer->readBytes(offset, bounce, bytes) != bytes) {
 			IOLockUnlock(cmdLock);
@@ -343,7 +583,10 @@ PIENVMeController::readWrite(uint32_t nsid, uint64_t block, uint32_t count, uint
 	cmd.cdw10 = (uint32_t)block;
 	cmd.cdw11 = (uint32_t)(block >> 32);
 	cmd.cdw12 = count - 1;
-	IOReturn ret = submit(&io, &cmd, NULL, 30000);
+	IOReturn ret = command(&io, &cmd, ioTimeoutMs);
+	if (ret == kIOReturnSuccess && write && volatileCache) {
+		unflushed |= 1U << nsid;
+	}
 	if (ret == kIOReturnSuccess && !write) {
 		bounceMem->performOperation(kIOMemoryIncoherentIOFlush, 0, bytes);
 		if (buffer->writeBytes(offset, bounce, bytes) != bytes) {
@@ -366,8 +609,28 @@ PIENVMeController::flush(uint32_t nsid)
 	struct NVMeCommand cmd = {};
 	cmd.opcode = NVM_FLUSH;
 	cmd.nsid = nsid;
+	uint32_t covered = nsid == 0xffffffff ? ~0U : 1U << nsid;
 	IOLockLock(cmdLock);
-	IOReturn ret = submit(&io, &cmd, NULL, 30000);
+	IOReturn ret = command(&io, &cmd, ioTimeoutMs);
+	for (unsigned repeats = 0; ret == kIOReturnIOError && repeats < MAX_REPEATS && !(lastStatus & STATUS_DO_NOT_RETRY); repeats++) {
+		IOSleep(REPEAT_DELAY_MS);
+		ret = command(&io, &cmd, ioTimeoutMs);
+	}
+	uint16_t code = lastStatus & STATUS_CODE_MASK;
+	if (ret == kIOReturnSuccess) {
+		unflushed &= ~covered;
+	} else if (offline) {
+		ret = kIOReturnNoDevice;
+	} else if (!(unflushed & covered)) {
+		ret = kIOReturnSuccess;
+	} else if (ret == kIOReturnIOError &&
+	    (code == STATUS_INVALID_OPCODE || code == STATUS_INVALID_FIELD || code == STATUS_INVALID_NAMESPACE)) {
+		ret = kIOReturnUnsupported;
+	} else if (closing) {
+		failDisk("the write cache cannot be flushed");
+	} else {
+		giveUp("the write cache cannot be flushed");
+	}
 	IOLockUnlock(cmdLock);
 	return ret;
 }
@@ -445,6 +708,8 @@ PIENVMeController::start(IOService *provider)
 		IOLog("NVMe: the controller does not stop (CSTS 0x%08x)\n", rd32(NVME_CSTS));
 		return false;
 	}
+	running = true;
+	wr32(NVME_CSTS, CSTS_NSSRO);
 	initQueue(&admin, 0, qsize, POOL_ADMIN_SQ, POOL_ADMIN_CQ);
 	wr32(NVME_AQA, (uint32_t)(qsize - 1) << 16 | (uint32_t)(qsize - 1));
 	wr64(NVME_ASQ, admin.sqBus);
@@ -453,6 +718,7 @@ PIENVMeController::start(IOService *provider)
 	wr32(NVME_CC, CC_IOCQES | CC_IOSQES | CC_EN);
 	if (!waitReady(true)) {
 		IOLog("NVMe: the controller does not become ready (CSTS 0x%08x)\n", rd32(NVME_CSTS));
+		tearDown();
 		return false;
 	}
 
@@ -489,33 +755,17 @@ PIENVMeController::start(IOService *provider)
 		maxTransfer = PAGE << mdts;
 	}
 
-	struct NVMeCommand cmd = {};
+	uint32_t timeout = IO_TIMEOUT_S;
+	PE_parse_boot_argn("nvme_timeout", &timeout, sizeof(timeout));
+	ioTimeoutMs = (timeout < UINT32_MAX / 1000 ? timeout : UINT32_MAX / 1000) * 1000;
 	if (ret == kIOReturnSuccess) {
-		cmd.opcode = ADMIN_SET_FEATURES;
-		cmd.cdw10 = FEATURE_NUMBER_OF_QUEUES;
-		cmd.cdw11 = 0;
-		ret = submit(&admin, &cmd, NULL, 5000);
+		ret = createQueues();
 	}
-	if (ret == kIOReturnSuccess) {
-		initQueue(&io, 1, qsize, POOL_IO_SQ, POOL_IO_CQ);
-		bzero(&cmd, sizeof(cmd));
-		cmd.opcode = ADMIN_CREATE_CQ;
-		cmd.prp1 = io.cqBus;
-		cmd.cdw10 = (uint32_t)(qsize - 1) << 16 | io.id;
-		cmd.cdw11 = 1U << 1 | 1U;
-		ret = submit(&admin, &cmd, NULL, 5000);
-	}
-	if (ret == kIOReturnSuccess) {
-		bzero(&cmd, sizeof(cmd));
-		cmd.opcode = ADMIN_CREATE_SQ;
-		cmd.prp1 = io.sqBus;
-		cmd.cdw10 = (uint32_t)(qsize - 1) << 16 | io.id;
-		cmd.cdw11 = (uint32_t)io.id << 16 | 1U;
-		ret = submit(&admin, &cmd, NULL, 5000);
-	}
+	restartable = ret == kIOReturnSuccess;
 	IOLockUnlock(cmdLock);
 	if (ret != kIOReturnSuccess) {
 		IOLog("NVMe: controller set-up failed\n");
+		tearDown();
 		return false;
 	}
 	IOLog("NVMe: %s (serial %s, firmware %s), NVMe %u.%u, %u namespace(s), %u-entry queues, %u KB per "
@@ -571,16 +821,30 @@ PIENVMeController::start(IOService *provider)
 void
 PIENVMeController::shutDown(void)
 {
-	if (regs == 0 || !(rd32(NVME_CSTS) & CSTS_RDY)) {
+	if (regs == 0) {
 		return;
 	}
+	beginClosing();
 	flush(0xffffffff);
+	IOLockLock(cmdLock);
+	offline = true;
+	uint32_t csts = rd32(NVME_CSTS);
+	if (!running || (csts & (CSTS_RDY | CSTS_CFS | CSTS_SHST_MASK)) != CSTS_RDY) {
+		IOLockUnlock(cmdLock);
+		return;
+	}
 	wr32(NVME_CC, (rd32(NVME_CC) & ~CC_SHN_MASK) | CC_SHN_NORMAL);
 	uint32_t ms;
-	for (ms = 0; ms < readyTimeoutMs && (rd32(NVME_CSTS) & CSTS_SHST_MASK) != CSTS_SHST_DONE; ms++) {
+	for (ms = 0; ms < readyTimeoutMs; ms++) {
+		csts = rd32(NVME_CSTS);
+		if ((csts & CSTS_SHST_MASK) == CSTS_SHST_DONE || csts == 0xffffffff) {
+			break;
+		}
 		IODelay(1000);
 	}
-	IOLog("NVMe: %s: shut down %s (%u ms)\n", model, ms < readyTimeoutMs ? "cleanly" : "late", ms);
+	bool clean = (csts & CSTS_SHST_MASK) == CSTS_SHST_DONE;
+	IOLockUnlock(cmdLock);
+	IOLog("NVMe: %s: shut down %s (%u ms)\n", model, clean ? "cleanly" : "late", ms);
 }
 
 static IOReturn
@@ -597,19 +861,27 @@ nvme_power_message(void *target, void *refCon, UInt32 messageType, IOService *pr
 }
 
 void
+PIENVMeController::tearDown(void)
+{
+	beginClosing();
+	IOLockLock(cmdLock);
+	offline = true;
+	takeDown();
+	IOLockUnlock(cmdLock);
+	if (intSource != NULL) {
+		intSource->disable();
+		workLoop->removeEventSource(intSource);
+	}
+}
+
+void
 PIENVMeController::stop(IOService *provider)
 {
 	if (powerNotifier != NULL) {
 		powerNotifier->remove();
 		powerNotifier = NULL;
 	}
-	if (intSource != NULL) {
-		intSource->disable();
-		workLoop->removeEventSource(intSource);
-	}
-	if (regs != 0) {
-		wr32(NVME_CC, rd32(NVME_CC) & ~CC_EN);
-	}
+	tearDown();
 	super::stop(provider);
 }
 

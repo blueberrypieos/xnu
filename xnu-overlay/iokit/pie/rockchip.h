@@ -47,10 +47,15 @@ typedef struct IOService IOService;
 enum {
     PIE_RK_PD_GPU = 0,
     PIE_RK_PD_VO = 1,
+    PIE_RK_PD_VPU = 2,
+    PIE_RK_PD_RGA = 3,
+    PIE_RK_PD_RKVDEC = 4,
+    PIE_RK_PD_NPU = 5,
     PIE_RK_POWER_OFF = 0,
     PIE_RK_POWER_ON = 1,
     PIE_RK_POWER_UNKNOWN = 2,
     PIE_RK_POWER_QUIESCED = 1U << 0,
+    PIE_RK_POWER_CUT = 1U << 1,
     PIE_RK_POWER_FAULTED = 1U << 0,
     PIE_RK_POWER_SUSPENDED = 1U << 1,
     PIE_RK_CLOCK_CURRENT_KNOWN = 1U << 0,
@@ -110,7 +115,7 @@ IOReturn pie_rk_update(unsigned unit, uint32_t offset, uint32_t mask, uint32_t v
  * On RK3566, lock order is the graphics manager lock, then the RK817 regulator lock.
  * Do not hold RK817 state when calling graphics or suspend functions.
  *
- * Off requires exactly PIE_RK_POWER_QUIESCED. First revoke writable mappings,
+ * Off requires exactly PIE_RK_POWER_QUIESCED or PIE_RK_POWER_CUT. For QUIESCED, first revoke writable mappings,
  * stop register writers, finish DMA and prove retirement. Only the final
  * reference changes hardware. On RK3566 it requests bus idle, waits for ACK
  * and ST, requests power off and waits for the power status. Every wait is
@@ -133,6 +138,37 @@ IOReturn pie_rk_update(unsigned unit, uint32_t offset, uint32_t mask, uint32_t v
  * profile returns NotReady without a write; the GPU stays off. If the vote
  * is created and the select readback then fails, the select and the vote
  * are put back and the fault stays latched.
+ * PD_VPU, PD_RGA and PD_RKVDEC follow PD_VO's rules without a display. They
+ * are on at boot, and a kernel reference holds them until the boot tidy turns
+ * them off. If a client holds one by then, the kernel drops its own reference,
+ * and the client's final off turns the domain off. First-reference on needs
+ * these gates open: GATE_CON22 bits 0 to 3 for the VPU, GATE_CON23 bits 0 to 3
+ * and GATE_CON22 bits 12 and 13 for the RGA, GATE_CON25 bits 0 to 3 for the
+ * RKVDEC. The client opens and closes them with pie_rk_update, and owns the
+ * block's clock selects and resets. The boot tidy may close them once until
+ * the client holds a reference. Open them again after a NotReady.
+ *
+ * PD_NPU belongs to whoever turned it on. The boot tidy leaves the domain and
+ * its gates alone. The kernel does not touch PMU
+ * domain bit 1, idle bit 2, CLKSEL_CON7 and 8, GATE_CON3 or SOFTRST_CON2 for
+ * it until a client asks for the domain. If it is on already, on returns Busy
+ * without a write, and it stays on. State reports it with no references. On
+ * needs GATE_CON3 bits 0 and 2 to 6 open, PMU 0xa8 bit 1 set and the GPLL
+ * locked. The client holds its own BUCK2 vote.
+ *
+ * PIE_RK_POWER_CUT is for these four domains and for a client whose block may
+ * still use its bus. The caller leaves the block's clocks and address
+ * translation as they are. The kernel makes the bus idle and turns the power
+ * off, also when only the boot reference is left. Success proves that the
+ * power is off. If another client holds the domain, the result is Busy and
+ * nothing changes. After any other error the block was not stopped: the
+ * caller keeps the reference and all memory in the block's reach.
+ *
+ * A client releases these four domains in its sleep action. After a wake the
+ * kernel powers a domain that still has references on again if it is off. The
+ * block has lost its registers then. A domain that does not come back is
+ * logged and stays faulted.
+ *
  * All clients must use this manager for PD_GPU and PD_VO. Raw accesses to
  * its PMU fields and GPU clock fields must not race or bypass it.
  * The parent GPLL and its mux are shared and unguarded by pie_rk_update.
@@ -158,8 +194,8 @@ IOReturn pie_rk_update(unsigned unit, uint32_t offset, uint32_t mask, uint32_t v
  * a fixed shared 940 mV rail. There is no supply vote or VOTE_HELD flag.
  * Inherited reset de-assertion or an enabled GPU_CLK0 gate holds a kernel
  * reference and makes acquisition Busy. With both inactive the GPU is free
- * regardless of the PRCM gate. VO calls return NoDevice, and VO state clears
- * the validated output. The boot display stays with pieboot and the console.
+ * regardless of the PRCM gate. Calls for the other domains return NoDevice, and
+ * their state clears the validated output. The boot display stays with pieboot and the console.
  * Missing CCU or PPU device-tree registers leave the manager unavailable.
  *
  * Success means the transition and readback finished. BadArgument rejects

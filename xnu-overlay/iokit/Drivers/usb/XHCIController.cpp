@@ -7,6 +7,7 @@
 #include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOInterruptEventSource.h>
 #include <IOKit/IOLib.h>
+#include <IOKit/IOTimerEventSource.h>
 #include <IOKit/IOWorkLoop.h>
 #include <kern/clock.h>
 #include <kern/thread.h>
@@ -40,19 +41,21 @@ enum {
 enum {
 	TRB_CYCLE = 1U << 0, TRB_TOGGLE = 1U << 1, TRB_ISP = 1U << 2, TRB_IOC = 1U << 5,
 	TRB_IDT = 1U << 6, TRB_BSR = 1U << 9, TRB_DIR_IN = 1U << 16,
+	TRB_BEI = 1U << 9, TRB_TLBPC_SHIFT = 16, TRB_SIA = 1U << 31,
 	TRB_TYPE_SHIFT = 10,
 
-	TRB_NORMAL = 1, TRB_SETUP = 2, TRB_DATA = 3, TRB_STATUS = 4, TRB_LINK = 6,
+	TRB_NORMAL = 1, TRB_SETUP = 2, TRB_DATA = 3, TRB_STATUS = 4, TRB_ISOCH = 5, TRB_LINK = 6,
 	TRB_ENABLE_SLOT = 9, TRB_ADDRESS_DEVICE = 11, TRB_CONFIGURE_EP = 12, TRB_EVALUATE_CONTEXT = 13,
 	TRB_EV_TRANSFER = 32, TRB_EV_COMMAND = 33, TRB_EV_PORT = 34,
 
 	TRB_DISABLE_SLOT = 10, TRB_RESET_EP = 14, TRB_STOP_EP = 15, TRB_SET_TR_DEQUEUE = 16, TRB_NOOP_CMD = 23,
-	CC_SUCCESS = 1, CC_STALL = 6, CC_SHORT_PACKET = 13, CC_RING_STOPPED = 24, CC_COMMAND_ABORTED = 25,
+	CC_SUCCESS = 1, CC_STALL = 6, CC_SHORT_PACKET = 13, CC_RING_UNDERRUN = 14, CC_RING_OVERRUN = 15,
+	CC_MISSED_SERVICE = 23, CC_RING_STOPPED = 24, CC_COMMAND_ABORTED = 25, CC_STOPPED = 26, CC_STOPPED_SHORT = 28,
 	CC_GONE = 0x100,
 
 	EP_STATE_RUNNING = 1, EP_STATE_HALTED = 2,
 
-	EP_BULK_OUT = 2, EP_CONTROL = 4, EP_BULK_IN = 6, EP_INTERRUPT_IN = 7,
+	EP_ISOCH_OUT = 1, EP_BULK_OUT = 2, EP_CONTROL = 4, EP_ISOCH_IN = 5, EP_BULK_IN = 6, EP_INTERRUPT_IN = 7,
 	SPEED_FULL = 1, SPEED_LOW = 2, SPEED_HIGH = 3, SPEED_SUPER = 4,
 };
 
@@ -108,6 +111,9 @@ struct BulkPipe {
 #define QUEUE_BYTES_MAX        (256 * 1024)
 #define QUEUE_NONE             0xff
 #define QUEUE_NO_EVENT         0x80
+#define ISOCH_PACKETS_MAX      128
+#define ISOCH_CHECK_MS         100
+#define ISOCH_EVENTS_MAX       192             /* of all queues together: fewer than the event ring holds */
 
 struct BulkQueue {
 	struct Ring ring;
@@ -123,6 +129,17 @@ struct BulkQueue {
 	PIEUSBQueueAction action;
 	uint32_t lengths[QUEUE_BUFFERS_MAX];
 	uint8_t owner[RING_TRBS];
+	/* An isochronous queue has isochAction, packets in place of transfers, and one TRB for each. */
+	PIEUSBIsochAction isochAction;
+	uint32_t packets, packetSize;           /* in a buffer; bytes in one at most. size is the room for one */
+	uint32_t first, waiting;                /* the oldest TRB without an answer, and how many */
+	uint32_t buffer, packet;                /* what the oldest one belongs to */
+	uint32_t ended;                         /* packets in all, to see that it goes on */
+	uint32_t span;                          /* ms that all of its packets take */
+	uint64_t check;                         /* when to look whether it stands still; 0: not */
+	uint32_t endedThen;                     /* ended when the wait for check began */
+	bool stands;                            /* no event counts until restartQueues has stopped the endpoint */
+	uint32_t packetLengths[ISOCH_PACKETS_MAX];
 	struct BulkQueue *next;
 };
 
@@ -153,6 +170,13 @@ struct Device {
 	uint8_t maxDCI;
 };
 
+/* Transactions in an interval after the first one, at high speed. */
+static uint32_t
+isoch_burst(const struct PIEUSBEndpoint *ep)
+{
+	return (ep->maxPacket >> 11) & 3;
+}
+
 static bool
 kept_queue(const struct Device *d, uint32_t dci)
 {
@@ -162,6 +186,20 @@ kept_queue(const struct Device *d, uint32_t dci)
 		}
 	}
 	return false;
+}
+
+/* Events that wait at most, if nobody reads them: a packet that fails has one without asking for it, and so has an underrun. */
+static uint32_t
+isoch_events(const struct BulkQueue *s)
+{
+	return s == NULL || s->isochAction == NULL ? 0 : s->packets * s->count + 1;
+}
+
+/* Whether a pipe or a queue has the endpoint. Under cmdLock. */
+static bool
+endpoint_taken(const struct Device *d, uint32_t dci)
+{
+	return d->pipes[dci] != NULL || d->bulk[dci] != NULL || d->queues[dci] != NULL || kept_queue(d, dci);
 }
 
 class XHCIController : public PIEUSBHost
@@ -174,6 +212,8 @@ class XHCIController : public PIEUSBHost
 	uint32_t maxSlots, maxPorts, ctxSize;
 	IOWorkLoop *workLoop;
 	IOInterruptEventSource *intSource;
+	IOTimerEventSource *isochTimer;         /* in the gate, as isochPending */
+	bool isochPending;                      /* the timer is set */
 
 	IOBufferMemoryDescriptor *poolMem;
 	IOMemoryMap *poolMap;
@@ -210,6 +250,7 @@ class XHCIController : public PIEUSBHost
 
 	IOLock *portLock;
 	bool portsChanged;
+	bool queuesStand;                       /* restartQueues has work */
 	bool stopping;
 	uint32_t portSlot[256];
 
@@ -230,6 +271,20 @@ class XHCIController : public PIEUSBHost
 	static IOReturn gatedPipeStart(OSObject *owner, void *pipe, void *slot, void *dci, void *arg3);
 	void queueIn(struct BulkQueue *s, uint32_t b);
 	void queueEvent(uint32_t slot, struct BulkQueue *s, uint64_t trb, uint32_t code, uint32_t residual);
+	void isochCall(struct BulkQueue *s, uint32_t b);
+	void isochBuffer(struct BulkQueue *s, uint32_t b);
+	void isochEvent(uint32_t slot, struct BulkQueue *s, uint64_t trb, uint32_t code, uint32_t residual);
+	void isochWatch(struct BulkQueue *s);
+	void isochEnd(uint32_t slot, struct BulkQueue *s, uint32_t ended, uint32_t length);
+	static void isochCheck(OSObject *owner, IOTimerEventSource *timer);
+	static IOReturn gatedStanding(OSObject *owner, void *slot, void *dci, void *out, void *arg3);
+	static IOReturn gatedIsochAgain(OSObject *owner, void *queue, void *slot, void *arg2, void *arg3);
+	void restartQueues(void);
+	static IOReturn gatedTimerTake(OSObject *owner, void *out, void *arg1, void *arg2, void *arg3);
+	IOReturn openQueue(uint32_t slot, struct BulkQueue *s, uint32_t bytes, uint32_t type, uint32_t interval,
+	    uint32_t avgTRB, uint32_t generation);
+	bool roomForEventsLocked(const struct BulkQueue *s);
+	static IOReturn gatedEventCount(OSObject *owner, void *total, void *arg1, void *arg2, void *arg3);
 	static IOReturn gatedQueueStart(OSObject *owner, void *queue, void *slot, void *arg2, void *arg3);
 	static IOReturn gatedQueueTake(OSObject *owner, void *slot, void *dci, void *generation, void *out);
 	static IOReturn gatedQueueOut(OSObject *owner, void *args, void *arg1, void *arg2, void *arg3);
@@ -245,6 +300,7 @@ class XHCIController : public PIEUSBHost
 	void noOpCommand(uint32_t index);
 	bool roomForCommandLocked(void);
 	IOReturn stopEndpointLocked(uint32_t slot, uint32_t dci);
+	void dropEndpointLocked(uint32_t slot, uint32_t dci);
 	void expect(uint64_t trb, uint32_t slot, uint32_t dci, uint64_t data = 0);
 	uint32_t *slotContext(uint8_t *ctx, bool input) { return (uint32_t *)(void *)(ctx + (input ? ctxSize : 0)); }
 	uint32_t *endpointContext(uint8_t *ctx, bool input, unsigned dci)
@@ -288,6 +344,9 @@ public:
 	virtual IOReturn queueOut(uint32_t slot, uint8_t endpointAddress, const void *data, uint32_t length,
 	    uint32_t generation) APPLE_KEXT_OVERRIDE;
 	virtual IOReturn stopQueue(uint32_t slot, uint8_t endpointAddress, uint32_t generation) APPLE_KEXT_OVERRIDE;
+	virtual bool isochronous(uint8_t speed) const APPLE_KEXT_OVERRIDE { return speed == SPEED_FULL || speed == SPEED_HIGH; }
+	virtual IOReturn startIsoch(uint32_t slot, const struct PIEUSBEndpoint *ep, uint32_t packets, uint32_t count,
+	    OSObject *target, PIEUSBIsochAction action, uint32_t generation) APPLE_KEXT_OVERRIDE;
 };
 
 #define super PIEUSBHost
@@ -605,8 +664,12 @@ XHCIController::interruptOccurred(IOInterruptEventSource *src, int count)
 				pipe = devices[slot].pipes[dci];
 				queue = devices[slot].queues[dci];
 			}
-			if (queue != NULL) {
+			if (queue != NULL && queue->isochAction != NULL) {
+				isochEvent(slot, queue, e->param, code, e->status & 0xffffff);
+			} else if (queue != NULL) {
 				queueEvent(slot, queue, e->param, code, e->status & 0xffffff);
+			} else if (pipe != NULL && pipe->action != NULL && code >= CC_STOPPED && code <= CC_STOPPED_SHORT) {
+				/* The endpoint was stopped: its doorbell would start it again. */
 			} else if (pipe != NULL && pipe->action != NULL) {
 				uint32_t residual = e->status & 0xffffff;
 				if ((code == CC_SUCCESS || code == CC_SHORT_PACKET) && residual <= pipe->length) {
@@ -655,6 +718,10 @@ XHCIController::interruptOccurred(IOInterruptEventSource *src, int count)
 		if (++eventDequeue == RING_TRBS) {
 			eventDequeue = 0;
 			eventCycle ^= 1;
+		}
+		if (eventDequeue % 32 == 0) {
+			/* Give the room back while more events come. */
+			w64(rt, RT_ERDP, eventsPhys + eventDequeue * sizeof(struct TRB));
 		}
 	}
 	if (any) {
@@ -797,6 +864,8 @@ XHCIController::startInterruptIn(uint32_t slot, const struct PIEUSBEndpoint *ep,
 		ret = kIOReturnNoDevice;
 	} else if (d->pipes[dci] != NULL) {
 		ret = kIOReturnBadArgument;
+	} else if (endpoint_taken(d, dci)) {
+		ret = kIOReturnBusy;
 	} else {
 		ret = addEndpointLocked(slot, dci, EP_INTERRUPT_IN, ep, pipe->ring.phys | 1,
 		    interrupt_interval(d->speed, ep->interval), pipe->length, false);
@@ -851,9 +920,14 @@ XHCIController::addEndpointLocked(uint32_t slot, uint32_t dci, uint32_t type, co
 	uint32_t *epc = endpointContext(d->inCtx, true, dci);
 	epc[0] = interval << 16;
 	epc[1] = 3U << 1 | type << 3 | (uint32_t)(ep->maxPacket & 0x7ff) << 16;
+	bool isoch = type == EP_ISOCH_OUT || type == EP_ISOCH_IN;
+	if (isoch) {
+		/* No retries, and up to three transactions in an interval. */
+		epc[1] = isoch_burst(ep) << 8 | type << 3 | (uint32_t)(ep->maxPacket & 0x7ff) << 16;
+	}
 	epc[2] = (uint32_t)dequeue;
 	epc[3] = (uint32_t)(dequeue >> 32);
-	epc[4] = avgTRB | (type == EP_INTERRUPT_IN ? avgTRB << 16 : 0);
+	epc[4] = avgTRB | (type == EP_INTERRUPT_IN || isoch ? avgTRB << 16 : 0);
 	return commandLocked(d->inPhys, 0, TRB_CONFIGURE_EP << TRB_TYPE_SHIFT | slot << 24, NULL);
 }
 
@@ -878,7 +952,7 @@ XHCIController::bulkTransfer(uint32_t slot, const struct PIEUSBEndpoint *ep, voi
 		IOLockUnlock(cmdLock);
 		return kIOReturnNoDevice;
 	}
-	if (d->queues[dci] != NULL || kept_queue(d, dci)) {
+	if (d->bulk[dci] == NULL && endpoint_taken(d, dci)) {
 		IOLockUnlock(cmdLock);
 		return kIOReturnBusy;
 	}
@@ -1078,7 +1152,15 @@ XHCIController::gatedQueueStart(OSObject *owner, void *queue, void *slotArg, voi
 	uint32_t slot = (uint32_t)(uintptr_t)slotArg;
 	struct Device *d = &self->devices[slot];
 	d->queues[s->dci] = s;
-	if (s->in) {
+	if (s->isochAction != NULL) {
+		for (uint32_t b = 0; b < s->count; b++) {
+			if (!s->in) {
+				self->isochCall(s, b);
+			}
+			self->isochBuffer(s, b);
+		}
+		self->w32(self->db, 4 * slot, s->dci);
+	} else if (s->in) {
 		for (uint32_t b = 0; b < s->count; b++) {
 			self->queueIn(s, b);
 		}
@@ -1107,18 +1189,68 @@ XHCIController::startQueue(uint32_t slot, const struct PIEUSBEndpoint *ep, uint3
 	if (dci < 2 || dci >= MAX_DCI) {
 		return kIOReturnBadArgument;
 	}
+	struct BulkQueue *s = IOMallocType(struct BulkQueue);
+	s->size = size;
+	s->count = count;
+	s->dci = dci;
+	s->in = in;
+	s->ep = *ep;
+	s->target = target;
+	s->action = action;
+	return openQueue(slot, s, size * count, in ? EP_BULK_IN : EP_BULK_OUT, 0, 3072, generation);
+}
+
+/* Queues start under cmdLock only, and one that ends meanwhile makes more room. */
+bool
+XHCIController::roomForEventsLocked(const struct BulkQueue *s)
+{
+	uint32_t sum = isoch_events(s);
+	if (sum == 0) {
+		return true;
+	}
+	return workLoop->runAction(&XHCIController::gatedEventCount, this, &sum) == kIOReturnSuccess &&
+	       sum <= ISOCH_EVENTS_MAX;
+}
+
+IOReturn
+XHCIController::gatedEventCount(OSObject *owner, void *total, void *arg1, void *arg2, void *arg3)
+{
+	(void)arg1;
+	(void)arg2;
+	(void)arg3;
+	XHCIController *self = (XHCIController *)owner;
+	if (self->isochTimer == NULL) {
+		/* A queue could not start again after missed packets. */
+		return kIOReturnNoResources;
+	}
+	for (uint32_t slot = 1; slot <= MAX_SLOTS; slot++) {
+		for (uint32_t dci = 2; dci < MAX_DCI; dci++) {
+			*(uint32_t *)total += isoch_events(self->devices[slot].queues[dci]);
+		}
+		/* Their endpoints may still run. */
+		for (const struct BulkQueue *s = self->devices[slot].dead; s != NULL; s = s->next) {
+			*(uint32_t *)total += isoch_events(s);
+		}
+	}
+	return kIOReturnSuccess;
+}
+
+/* Takes s, whose buffers need bytes bytes. */
+IOReturn
+XHCIController::openQueue(uint32_t slot, struct BulkQueue *s, uint32_t bytes, uint32_t type, uint32_t interval,
+    uint32_t avgTRB, uint32_t generation)
+{
 	struct Device *d = &devices[slot];
-	if (d->queues[dci] != NULL || d->bulk[dci] != NULL) {
+	uint32_t dci = s->dci;
+	if (d->pipes[dci] != NULL || d->queues[dci] != NULL || d->bulk[dci] != NULL) {
+		freeQueue(s);
 		return kIOReturnBusy;
 	}
-
-	struct BulkQueue *s = IOMallocType(struct BulkQueue);
 	s->ring.trbs = (volatile struct TRB *)allocDMA(RING_TRBS * sizeof(struct TRB), 4096, &s->ring.phys);
 	s->mem = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
-	    kIODirectionInOut | kIOMemoryPhysicallyContiguous | kIOMapWriteCombineCache, (size_t)size * count,
-	    0x7fff0000ULL);
+	    kIODirectionInOut | kIOMemoryPhysicallyContiguous | kIOMapWriteCombineCache, bytes, 0x7fff0000ULL);
 	if (s->mem != NULL) {
-		s->mem->performOperation(kIOMemoryIncoherentIOFlush, 0, (size_t)size * count);
+		s->mem->performOperation(kIOMemoryIncoherentIOFlush, 0, bytes);
 		s->map = s->mem->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapWriteCombineCache);
 	}
 	uint64_t phys = s->mem != NULL ? s->mem->getPhysicalSegment(0, NULL, kIOMemoryMapperNone) : 0;
@@ -1127,13 +1259,6 @@ XHCIController::startQueue(uint32_t slot, const struct PIEUSBEndpoint *ep, uint3
 		return kIOReturnNoMemory;
 	}
 	s->buffers = (uint8_t *)s->map->getVirtualAddress();
-	s->size = size;
-	s->count = count;
-	s->dci = dci;
-	s->in = in;
-	s->ep = *ep;
-	s->target = target;
-	s->action = action;
 	memset(s->owner, QUEUE_NONE, sizeof(s->owner));
 	initRing(&s->ring);
 
@@ -1141,19 +1266,20 @@ XHCIController::startQueue(uint32_t slot, const struct PIEUSBEndpoint *ep, uint3
 	IOLockLock(cmdLock);
 	if (!current(slot, generation)) {
 		ret = kIOReturnNoDevice;
-	} else if (d->queues[dci] != NULL || d->bulk[dci] != NULL || kept_queue(d, dci)) {
+	} else if (endpoint_taken(d, dci)) {
 		ret = kIOReturnBusy;
+	} else if (!roomForEventsLocked(s)) {
+		ret = kIOReturnNoResources;
 	} else {
 		bool configured = (endpointContext(d->outCtx, false, dci)[0] & 7) != 0;
-		ret = addEndpointLocked(slot, dci, in ? EP_BULK_IN : EP_BULK_OUT, ep, s->ring.phys | 1, 0, 3072,
-		    configured);
+		ret = addEndpointLocked(slot, dci, type, &s->ep, s->ring.phys | 1, interval, avgTRB, configured);
 		if (ret == kIOReturnSuccess) {
 			workLoop->runAction(&XHCIController::gatedQueueStart, this, s, (void *)(uintptr_t)slot);
 		}
 	}
 	if (ret == kIOReturnTimeout) {
-		IOLog("XHCI: slot %u endpoint 0x%x: no answer to configuring a bulk queue; its memory is kept\n", slot,
-		    ep->address);
+		IOLog("XHCI: slot %u endpoint 0x%x: no answer to configuring a queue; its memory is kept\n", slot,
+		    s->ep.address);
 		workLoop->runAction(&XHCIController::gatedQueueKeep, this, s, (void *)(uintptr_t)slot);
 	}
 	IOLockUnlock(cmdLock);
@@ -1180,6 +1306,32 @@ XHCIController::gatedQueueTake(OSObject *owner, void *slotArg, void *dciArg, voi
 	return kIOReturnSuccess;
 }
 
+/* Gives the bandwidth of a stopped endpoint back. Under cmdLock. */
+void
+XHCIController::dropEndpointLocked(uint32_t slot, uint32_t dci)
+{
+	struct Device *d = &devices[slot];
+	uint8_t last = 1;
+	for (uint32_t i = 2; i < MAX_DCI; i++) {
+		if (i != dci && (endpointContext(d->outCtx, false, i)[0] & 7) != 0) {
+			last = (uint8_t)i;
+		}
+	}
+	bzero(d->inCtx, ctxSize * 33);
+	uint32_t *icc = (uint32_t *)(void *)d->inCtx;
+	icc[0] = 1U << dci;
+	icc[1] = 1U << 0;
+	uint32_t *slotIn = slotContext(d->inCtx, true);
+	uint32_t *slotOut = slotContext(d->outCtx, false);
+	for (int i = 0; i < 8; i++) {
+		slotIn[i] = slotOut[i];
+	}
+	slotIn[0] = (slotIn[0] & ~(0x1fU << 27)) | (uint32_t)last << 27;
+	if (commandLocked(d->inPhys, 0, TRB_CONFIGURE_EP << TRB_TYPE_SHIFT | slot << 24, NULL) == kIOReturnSuccess) {
+		d->maxDCI = last;
+	}
+}
+
 IOReturn
 XHCIController::stopQueue(uint32_t slot, uint8_t endpointAddress, uint32_t generation)
 {
@@ -1198,6 +1350,9 @@ XHCIController::stopQueue(uint32_t slot, uint8_t endpointAddress, uint32_t gener
 	ret = stopEndpointLocked(slot, dci);
 	bool stopped = ret == kIOReturnSuccess;
 	bool live = current(slot, generation);
+	if (stopped && live && s->isochAction != NULL) {
+		dropEndpointLocked(slot, dci);
+	}
 	if (!stopped) {
 		if (live) {
 			IOLog("XHCI: slot %u endpoint 0x%x: the bulk queue did not stop; it is freed when the device goes\n",
@@ -1230,7 +1385,7 @@ XHCIController::gatedQueueOut(OSObject *owner, void *args, void *arg1, void *arg
 		return kIOReturnNoDevice;
 	}
 	struct BulkQueue *s = self->devices[a->slot].queues[a->dci];
-	if (s == NULL || s->in) {
+	if (s == NULL || s->in || s->isochAction != NULL) {
 		return kIOReturnNotFound;
 	}
 	if (s->halted) {
@@ -1278,6 +1433,252 @@ XHCIController::queueOut(uint32_t slot, uint8_t endpointAddress, const void *dat
 		return kIOReturnBadArgument;
 	}
 	return workLoop->runAction(&XHCIController::gatedQueueOut, this, &a);
+}
+
+#pragma mark Isochronous queues
+
+void
+XHCIController::isochCall(struct BulkQueue *s, uint32_t b)
+{
+	struct PIEUSBIsochBuffer buffer = {
+		.data = s->buffers + (size_t)b * s->packets * s->size, .lengths = &s->packetLengths[b * s->packets],
+		.packets = s->packets, .stride = s->size, .size = s->packetSize,
+	};
+	s->isochAction(s->target, &buffer);
+}
+
+/* Queues the packets of a buffer. Its last one raises an interrupt. */
+void
+XHCIController::isochBuffer(struct BulkQueue *s, uint32_t b)
+{
+	uint32_t mps = s->ep.maxPacket & 0x7ff;
+	for (uint32_t p = 0; p < s->packets; p++) {
+		uint32_t index = b * s->packets + p;
+		uint32_t length = s->in || s->packetLengths[index] > s->packetSize ? s->packetSize : s->packetLengths[index];
+		/* All of its transactions are one burst, of which the last has this many less one. */
+		uint32_t last = length > mps ? (length - 1) / mps : 0;
+		uint32_t control = TRB_ISOCH << TRB_TYPE_SHIFT | TRB_SIA | last << TRB_TLBPC_SHIFT;
+		if (p + 1 == s->packets) {
+			control |= TRB_IOC;
+		} else if (s->in) {
+			control |= TRB_IOC | TRB_BEI;
+		}
+		ringPut(&s->ring, s->buffersPhys + (uint64_t)index * s->size, length, control | (s->in ? TRB_ISP : 0));
+	}
+	s->waiting += s->packets;
+}
+
+/*
+ * Packets end in order. One before the event's without an event of its own
+ * was sent, or did not arrive.
+ */
+void
+XHCIController::isochEvent(uint32_t slot, struct BulkQueue *s, uint64_t trb, uint32_t code, uint32_t residual)
+{
+	uint64_t off = trb - s->ring.phys;
+	if (s->stands) {
+		return;
+	}
+	if (code == CC_RING_UNDERRUN || code == CC_RING_OVERRUN) {
+		/*
+		 * The ring was empty. Either that is older than the last refill and
+		 * the queue goes on, or packets were missed without an event and it
+		 * stands still. isochCheck tells which.
+		 */
+		isochWatch(s);
+		return;
+	}
+	if (off >= (RING_TRBS - 1) * sizeof(struct TRB)) {
+		/* Packets were missed, and it does not say which. */
+		isochWatch(s);
+		return;
+	}
+	uint32_t ended = ((uint32_t)(off / sizeof(struct TRB)) + RING_TRBS - 1 - s->first) % (RING_TRBS - 1) + 1;
+	if (ended <= s->waiting) {
+		bool ok = (code == CC_SUCCESS || code == CC_SHORT_PACKET) && residual <= s->packetSize;
+		isochEnd(slot, s, ended, ok ? s->packetSize - residual : 0);
+	}
+}
+
+/* Looks later whether the queue stands still. More events do not put that off while no packet ends. */
+void
+XHCIController::isochWatch(struct BulkQueue *s)
+{
+	if (s->waiting == 0 || isochTimer == NULL) {
+		return;
+	}
+	if (s->check == 0 || s->ended != s->endedThen) {
+		clock_interval_to_deadline(2 * s->span + ISOCH_CHECK_MS, kMillisecondScale, &s->check);
+		s->endedThen = s->ended;
+	}
+	if (!isochPending) {
+		isochPending = true;
+		isochTimer->setTimeoutMS(ISOCH_CHECK_MS);
+	}
+}
+
+/* Ends the oldest packets. The last of them has length bytes. One doorbell for all new ones keeps the events few. */
+void
+XHCIController::isochEnd(uint32_t slot, struct BulkQueue *s, uint32_t ended, uint32_t length)
+{
+	bool filled = false;
+	s->ended += ended;
+	while (ended-- > 0) {
+		uint32_t b = s->buffer;
+		if (s->in) {
+			s->packetLengths[b * s->packets + s->packet] = ended == 0 ? length : 0;
+		}
+		s->first = (s->first + 1) % (RING_TRBS - 1);
+		s->waiting--;
+		if (++s->packet == s->packets) {
+			s->packet = 0;
+			s->buffer = (b + 1) % s->count;
+			isochCall(s, b);
+			isochBuffer(s, b);
+			filled = true;
+		}
+	}
+	if (filled) {
+		w32(db, 4 * slot, s->dci);
+	}
+}
+
+/*
+ * A queue that ended no packet for longer than all of its packets take, after
+ * an underrun or packets that were missed, seems to stand still. The time is
+ * taken before the events are read, so that a thread that was held up does
+ * not count it. The controller may still have the packets: restartQueues
+ * takes them back.
+ */
+void
+XHCIController::isochCheck(OSObject *owner, IOTimerEventSource *timer)
+{
+	XHCIController *self = (XHCIController *)owner;
+	bool more = false, stands = false;
+	uint64_t now = mach_absolute_time();
+	self->isochPending = true;              /* so that no underrun sets the timer now */
+	self->interruptOccurred(NULL, 0);
+	for (uint32_t slot = 1; slot <= MAX_SLOTS; slot++) {
+		for (uint32_t dci = 2; dci < MAX_DCI; dci++) {
+			struct BulkQueue *s = self->devices[slot].queues[dci];
+			if (s == NULL || s->isochAction == NULL || s->check == 0) {
+				continue;
+			}
+			if (s->ended != s->endedThen) {
+				s->check = 0;
+			} else if (now >= s->check) {
+				s->check = 0;
+				s->stands = stands = true;
+			} else {
+				more = true;
+			}
+		}
+	}
+	self->isochPending = more;
+	if (more) {
+		timer->setTimeoutMS(ISOCH_CHECK_MS);
+	}
+	if (stands) {
+		IOLockLock(self->portLock);
+		self->queuesStand = true;
+		IOLockWakeup(self->portLock, &self->portsChanged, true);
+		IOLockUnlock(self->portLock);
+	}
+}
+
+IOReturn
+XHCIController::gatedStanding(OSObject *owner, void *slotArg, void *dciArg, void *out, void *arg3)
+{
+	(void)arg3;
+	XHCIController *self = (XHCIController *)owner;
+	uint32_t slot = (uint32_t)(uintptr_t)slotArg;
+	struct BulkQueue *s = self->devices[slot].queues[(uint32_t)(uintptr_t)dciArg];
+	*(struct BulkQueue **)out = s != NULL && s->stands && self->current(slot, 0) ? s : NULL;
+	return kIOReturnSuccess;
+}
+
+IOReturn
+XHCIController::gatedIsochAgain(OSObject *owner, void *queue, void *slotArg, void *arg2, void *arg3)
+{
+	(void)arg2;
+	(void)arg3;
+	struct BulkQueue *s = (struct BulkQueue *)queue;
+	s->stands = false;
+	((XHCIController *)owner)->isochEnd((uint32_t)(uintptr_t)slotArg, s, s->waiting, 0);
+	return kIOReturnSuccess;
+}
+
+/*
+ * Starts timed queues that stand still again. The endpoint is stopped first,
+ * and goes on behind the old packets. So the controller has none of them, and
+ * their events were read, before their buffers are used again. Under cmdLock
+ * nobody else takes the queue.
+ */
+void
+XHCIController::restartQueues(void)
+{
+	for (uint32_t slot = 1; slot <= MAX_SLOTS; slot++) {
+		for (uint32_t dci = 2; dci < MAX_DCI; dci++) {
+			struct BulkQueue *s = NULL;
+			IOLockLock(cmdLock);
+			workLoop->runAction(&XHCIController::gatedStanding, this, (void *)(uintptr_t)slot,
+			    (void *)(uintptr_t)dci, &s);
+			if (s != NULL) {
+				uint64_t next = (s->ring.phys + s->ring.enqueue * sizeof(struct TRB)) | s->ring.cycle;
+				bool ok = stopEndpointLocked(slot, dci) == kIOReturnSuccess &&
+				    commandLocked(next, 0, TRB_SET_TR_DEQUEUE << TRB_TYPE_SHIFT | slot << 24 | dci << 16,
+				    NULL) == kIOReturnSuccess;
+				if (ok) {
+					workLoop->runAction(&XHCIController::gatedIsochAgain, this, s, (void *)(uintptr_t)slot);
+				}
+				IOLog("XHCI: slot %u endpoint 0x%x: packets missed, the queue %s\n", slot, s->ep.address,
+				    ok ? "starts again" : "did not stop and stays still");
+			}
+			IOLockUnlock(cmdLock);
+		}
+	}
+}
+
+IOReturn
+XHCIController::startIsoch(uint32_t slot, const struct PIEUSBEndpoint *ep, uint32_t packets, uint32_t count,
+    OSObject *target, PIEUSBIsochAction action, uint32_t generation)
+{
+	if (!current(slot, generation)) {
+		return kIOReturnNoDevice;
+	}
+	uint8_t speed = devices[slot].speed;
+	if (!isochronous(speed)) {
+		return kIOReturnUnsupported;
+	}
+	bool in = (ep->address & 0x80) != 0;
+	uint32_t dci = (ep->address & 0xf) * 2U + (in ? 1 : 0), mps = ep->maxPacket & 0x7ff;
+	uint32_t bytes = mps * (isoch_burst(ep) + 1), room = 64;
+	if (action == NULL || packets < 1 || count < 2 || count > QUEUE_BUFFERS_MAX || packets > ISOCH_PACKETS_MAX / count ||
+	    (ep->attributes & 3) != 1 || mps == 0 || mps > 1024 || isoch_burst(ep) > (speed == SPEED_HIGH ? 2U : 0U) ||
+	    ep->interval < 1 || ep->interval > 16 || dci < 2 || dci >= MAX_DCI) {
+		return kIOReturnBadArgument;
+	}
+	/* A power of two, so that no packet crosses 64 KB. */
+	while (room < bytes) {
+		room <<= 1;
+	}
+	if (room * packets * count > QUEUE_BYTES_MAX) {
+		return kIOReturnBadArgument;
+	}
+	struct BulkQueue *s = IOMallocType(struct BulkQueue);
+	s->size = room;
+	s->packetSize = bytes;
+	s->packets = packets;
+	s->count = count;
+	s->dci = dci;
+	s->in = in;
+	s->ep = *ep;
+	s->target = target;
+	s->isochAction = action;
+	s->span = (packets * count << (ep->interval - 1U + (speed == SPEED_HIGH ? 0 : 3))) / 8;
+	/* In units of 125 us, as a power of two: a full-speed interval counts in ms. */
+	return openQueue(slot, s, room * packets * count, in ? EP_ISOCH_IN : EP_ISOCH_OUT,
+	           ep->interval - 1U + (speed == SPEED_HIGH ? 0 : 3), bytes, generation);
 }
 
 #pragma mark Enumeration
@@ -1795,7 +2196,14 @@ XHCIController::enumerationThread(void *arg, wait_result_t wr)
 		self->scanPorts();
 		IOLockLock(self->portLock);
 		while (!self->portsChanged && !self->stopping) {
-			IOLockSleep(self->portLock, &self->portsChanged, THREAD_UNINT);
+			if (self->queuesStand) {
+				self->queuesStand = false;
+				IOLockUnlock(self->portLock);
+				self->restartQueues();
+				IOLockLock(self->portLock);
+			} else {
+				IOLockSleep(self->portLock, &self->portsChanged, THREAD_UNINT);
+			}
 		}
 		self->portsChanged = false;
 		bool stop = self->stopping;
@@ -1948,6 +2356,10 @@ XHCIController::start(IOService *provider)
 		IOLog("XHCI: no interrupt\n");
 		return false;
 	}
+	isochTimer = IOTimerEventSource::timerEventSource(this, &XHCIController::isochCheck);
+	if (isochTimer != NULL && workLoop->addEventSource(isochTimer) != kIOReturnSuccess) {
+		OSSafeReleaseNULL(isochTimer);
+	}
 	intSource->enable();
 
 	w32(op, OP_USBCMD, USBCMD_RS | USBCMD_INTE);
@@ -1975,6 +2387,18 @@ XHCIController::start(IOService *provider)
 	return true;
 }
 
+IOReturn
+XHCIController::gatedTimerTake(OSObject *owner, void *out, void *arg1, void *arg2, void *arg3)
+{
+	(void)arg1;
+	(void)arg2;
+	(void)arg3;
+	XHCIController *self = (XHCIController *)owner;
+	*(IOTimerEventSource **)out = self->isochTimer;
+	self->isochTimer = NULL;
+	return kIOReturnSuccess;
+}
+
 void
 XHCIController::stop(IOService *provider)
 {
@@ -1982,6 +2406,16 @@ XHCIController::stop(IOService *provider)
 	stopping = true;
 	IOLockWakeup(portLock, &portsChanged, false);
 	IOLockUnlock(portLock);
+	/* Before the controller stops: a queue must not be taken for one that stands still. */
+	IOTimerEventSource *timer = NULL;
+	if (workLoop != NULL) {
+		workLoop->runAction(&XHCIController::gatedTimerTake, this, &timer);
+	}
+	if (timer != NULL) {
+		timer->cancelTimeout();
+		workLoop->removeEventSource(timer);
+		timer->release();
+	}
 	w32(op, OP_USBCMD, r32(op, OP_USBCMD) & ~USBCMD_RS);
 	if (intSource != NULL) {
 		intSource->disable();

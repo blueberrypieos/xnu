@@ -21,9 +21,12 @@
  * controller when it halts, reports a host system error, or does not stop
  * or start its asynchronous schedule.
  *
- * A kext may call controlRequest, clearHalt and the bulk queue calls.
+ * A kext may call controlRequest, clearHalt, and the bulk and isochronous
+ * queue calls.
  * startInterruptIn and bulkTransfer are for the kernel's own drivers; on
  * the EHCI driver's devices startInterruptIn returns kIOReturnUnsupported.
+ * startIsochQueue does so too, and for a device faster than high speed. An
+ * interface where it works has the property isochronous.
  * Every call but queueBulkOut waits for the device or the controller, so
  * a driver makes them from its own threads, never from an action.
  */
@@ -48,6 +51,26 @@ typedef void (*PIEUSBInterruptAction)(OSObject *target, const uint8_t *data, uin
  * holds around a call.
  */
 typedef void (*PIEUSBQueueAction)(OSObject *target, void *data, uint32_t length, IOReturn status);
+
+/*
+ * A buffer of an isochronous queue: packets packets, one for each of the
+ * endpoint's service intervals. Packet n starts stride * n bytes into data,
+ * holds lengths[n] bytes, and has room for size bytes.
+ */
+struct PIEUSBIsochBuffer {
+	uint8_t *data;
+	uint32_t *lengths;
+	uint32_t packets, stride, size;
+};
+
+/*
+ * An isochronous queue's action, under the same rules as a bulk queue's. On
+ * an OUT endpoint it writes the next packets and their lengths, for each
+ * buffer before the queue starts and again once the buffer was sent. On an
+ * IN endpoint the buffer holds what arrived, until the action returns; the
+ * length of a packet that was lost is 0.
+ */
+typedef void (*PIEUSBIsochAction)(OSObject *target, const struct PIEUSBIsochBuffer *buffer);
 
 struct PIEUSBEndpoint {
 	uint8_t address;
@@ -109,6 +132,22 @@ public:
 	    PIEUSBQueueAction action);
 	IOReturn queueBulkOut(uint8_t endpointAddress, const void *data, uint32_t length);
 	IOReturn stopBulkQueue(uint8_t endpointAddress);
+
+	/*
+	 * An isochronous queue: count buffers, 2 to 32, of packets packets, at
+	 * most 128 packets and 256 KiB in all. A packet takes the endpoint's
+	 * size rounded up to a power of two. The endpoint is usually one of an
+	 * alternate setting, which endpoints above does not have: the driver
+	 * reads it from the configuration descriptor, and sets the alternate
+	 * setting before it starts the queue. Such a queue does not halt. What
+	 * stopBulkQueue promises holds for stopIsochQueue, and no clearHalt is
+	 * needed before the next start. An endpoint that another queue or pipe
+	 * has gives kIOReturnBusy, and too many packets in the queues of all
+	 * devices together give kIOReturnNoResources.
+	 */
+	IOReturn startIsochQueue(const struct PIEUSBEndpoint *endpoint, uint32_t packets, uint32_t count,
+	    OSObject *target, PIEUSBIsochAction action);
+	IOReturn stopIsochQueue(uint8_t endpointAddress);
 };
 
 #endif /* _PIE_USB_H_ */

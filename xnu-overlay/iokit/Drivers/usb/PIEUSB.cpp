@@ -15,6 +15,18 @@
 #define super IOService
 OSDefineMetaClassAndAbstractStructors(PIEUSBHost, IOService);
 
+IOReturn
+PIEUSBHost::startIsoch(uint32_t slot, const struct PIEUSBEndpoint *ep, uint32_t packets, uint32_t count,
+    OSObject *target, PIEUSBIsochAction action, uint32_t generation)
+{
+	(void)ep;
+	(void)packets;
+	(void)count;
+	(void)target;
+	(void)action;
+	return current(slot, generation) ? kIOReturnUnsupported : kIOReturnNoDevice;
+}
+
 void
 PIEUSBHost::publishInterfaces(uint32_t slot, uint32_t generation, uint8_t port, uint8_t speed, const uint8_t *dev,
     const uint8_t *cfg, uint32_t cfgLength)
@@ -52,6 +64,9 @@ PIEUSBHost::publishInterfaces(uint32_t slot, uint32_t generation, uint8_t port, 
 			intf->setProperty("bInterfaceProtocol", desc[7], 32);
 			intf->setProperty("port", port, 32);
 			intf->setProperty("speed", speed, 32);
+			if (isochronous(speed)) {
+				intf->setProperty("isochronous", true);
+			}
 			char loc[8];
 			snprintf(loc, sizeof(loc), "%u", desc[2]);
 			intf->setLocation(loc);
@@ -160,6 +175,22 @@ PIEUSBInterface::queueBulkOut(uint8_t endpointAddress, const void *data, uint32_
 
 IOReturn
 PIEUSBInterface::stopBulkQueue(uint8_t endpointAddress)
+{
+	return controller->stopQueue(slot, endpointAddress, generation);
+}
+
+IOReturn
+PIEUSBInterface::startIsochQueue(const struct PIEUSBEndpoint *endpoint, uint32_t packets, uint32_t count,
+    OSObject *target, PIEUSBIsochAction action)
+{
+	if ((endpoint->attributes & 3) != 1) {
+		return controller->current(slot, generation) ? kIOReturnBadArgument : kIOReturnNoDevice;
+	}
+	return controller->startIsoch(slot, endpoint, packets, count, target, action, generation);
+}
+
+IOReturn
+PIEUSBInterface::stopIsochQueue(uint8_t endpointAddress)
 {
 	return controller->stopQueue(slot, endpointAddress, generation);
 }

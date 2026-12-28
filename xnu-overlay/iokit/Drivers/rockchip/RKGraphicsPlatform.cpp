@@ -16,6 +16,10 @@
 #include "RKGraphicsPower.h"
 #include "RKSoC.h"
 
+static_assert((int)PIE_RK_PD_GPU == (int)rkgraphics::GPU && (int)PIE_RK_PD_VO == (int)rkgraphics::VO &&
+    (int)PIE_RK_PD_VPU == (int)rkgraphics::VPU && (int)PIE_RK_PD_RGA == (int)rkgraphics::RGA &&
+    (int)PIE_RK_PD_RKVDEC == (int)rkgraphics::RKVDEC && (int)PIE_RK_PD_NPU == (int)rkgraphics::NPU, "domain numbers");
+
 static IOReturn
 powerResult(rkgraphics::Error error)
 {
@@ -38,7 +42,7 @@ class RKGraphicsPlatform : public IOService
     IOService *suspendClient;
     IONotifier *suspendInterest;
     bool suspendTerminating;
-    struct Client { IOService *service; uint32_t references[2]; } clients[16];
+    struct Client { IOService *service; uint32_t references[rkgraphics::Domains]; } clients[16];
     bool hookSet, stepActive, stepCaptured;
     IOService *stepClients[16];
     unsigned stepCount;
@@ -71,6 +75,7 @@ public:
     IOReturn suspendBegin(IOService *client);
     IOReturn suspendEnd(IOService *client);
     IOReturn releaseBoot(unsigned domain);
+    bool closeGates(unsigned domain, uint32_t offset, uint32_t mask);
     IOReturn voWake(void);
 };
 
@@ -187,7 +192,7 @@ RKGraphicsPlatform::start(IOService *provider)
     lock = IOLockAlloc();
     cru = RKMapCompatible("rockchip,rk3568-cru");
     pmu = RKMapNode(provider);
-    if (!lock || !cru || cru->getLength() < 0x358 || !pmu || pmu->getLength() < 0xac) return false;
+    if (!lock || !cru || cru->getLength() < 0x368 || !pmu || pmu->getLength() < 0xac) return false;
     static const struct {
         const char *compatible;
         const rkgraphics::Profile *profile;
@@ -271,7 +276,8 @@ RKGraphicsPlatform::slot(IOService *client, bool available)
 IOReturn
 RKGraphicsPlatform::domain(unsigned id, IOService *client, bool on, uint32_t flags)
 {
-    if (id >= rkgraphics::Domains || !client || (on ? flags != 0 : flags != PIE_RK_POWER_QUIESCED)) return kIOReturnBadArgument;
+    if (id >= rkgraphics::Domains || !client ||
+        (on ? flags != 0 : flags != PIE_RK_POWER_QUIESCED && flags != PIE_RK_POWER_CUT)) return kIOReturnBadArgument;
     IOLockLock(lock);
     int index = slot(client, on);
     IOService *released = NULL;
@@ -281,7 +287,7 @@ RKGraphicsPlatform::domain(unsigned id, IOService *client, bool on, uint32_t fla
     else if (index < 0) error = on ? kIOReturnNoResources : kIOReturnBadArgument;
     else if (!on && !clients[index].references[id]) error = kIOReturnBadArgument;
     else {
-        error = powerResult(on ? power->on(id) : power->off(id, true));
+        error = powerResult(on ? power->on(id) : flags == PIE_RK_POWER_CUT ? power->cut(id) : power->off(id, true));
         if (on && id == PIE_RK_PD_GPU && !power->suspendIsAdmitted() && !power->gpuIsSuspended() &&
             (error == kIOReturnUnsupported || error == kIOReturnBusy || error == kIOReturnNotReady ||
             error == kIOReturnTimeout)) {
@@ -294,7 +300,9 @@ RKGraphicsPlatform::domain(unsigned id, IOService *client, bool on, uint32_t fla
                 entry.references[id]++;
             } else {
                 entry.references[id]--;
-                if (!entry.references[0] && !entry.references[1]) {
+                bool used = false;
+                for (uint32_t references : entry.references) used |= references != 0;
+                if (!used) {
                     released = entry.service;
                     entry.service = NULL;
                 }
@@ -570,7 +578,9 @@ RKGraphicsPlatform::releaseBoot(unsigned id)
     IOReturn error;
     if (stopping) error = kIOReturnNotReady;
     else if (!power->kernelReferences[id]) error = powerResult(power->releaseBoot(id));
-    else if (power->references[id] != power->kernelReferences[id] || power->suspendIsAdmitted()) error = kIOReturnBusy;
+    else if (power->suspendIsAdmitted()) error = kIOReturnBusy;
+    else if (id > rkgraphics::VO) error = powerResult(power->releaseBoot(id));
+    else if (power->references[id] != power->kernelReferences[id]) error = kIOReturnBusy;
     else if (power->faulted[id]) error = kIOReturnNotReady;
     else {
         rkgraphics::State current = power->hardwareState(id);
@@ -589,12 +599,28 @@ RKGraphicsReleaseBoot(unsigned domain)
     return platform ? platform->releaseBoot(domain) : kIOReturnNoDevice;
 }
 
+bool
+RKGraphicsPlatform::closeGates(unsigned id, uint32_t offset, uint32_t mask)
+{
+    IOLockLock(lock);
+    bool closed = !stopping && power->closeGates(id, offset, mask);
+    IOLockUnlock(lock);
+    return closed;
+}
+
+bool
+RKGraphicsCloseGates(unsigned domain, uint32_t offset, uint32_t mask)
+{
+    RKGraphicsPlatform *platform = __atomic_load_n(&graphicsPlatform, __ATOMIC_ACQUIRE);
+    return platform && platform->closeGates(domain, offset, mask);
+}
+
 IOReturn
 RKGraphicsPlatform::voWake(void)
 {
     IOLockLock(lock);
     rkgraphics::State before = power->hardwareState(rkgraphics::VO);
-    IOReturn error = stopping ? kIOReturnNotReady : powerResult(power->resumeVO());
+    IOReturn error = stopping ? kIOReturnNotReady : powerResult(power->resume(rkgraphics::VO));
     IOLockUnlock(lock);
     if (before != rkgraphics::On) IOLog("RKGraphicsPlatform: VO was %s after the wake: 0x%x\n",
         before == rkgraphics::Off ? "off" : "unknown", error);
@@ -687,9 +713,16 @@ RKGraphicsPlatform::gpuResume(void)
     uintptr_t cycled = power->gpuPoweredDown();
     rkgraphics::Error end = power->gpuSuspendEnd();
     rkgraphics::Error vo = power->references[rkgraphics::VO] &&
-        power->hardwareState(rkgraphics::VO) == rkgraphics::Off ? power->resumeVO() : rkgraphics::Success;
+        power->hardwareState(rkgraphics::VO) == rkgraphics::Off ? power->resume(rkgraphics::VO) : rkgraphics::Success;
+    uint32_t restored = 0, lost = 0;
+    for (unsigned id = rkgraphics::VPU; id < rkgraphics::Domains; id++) {
+        bool on = !power->references[id] || power->hardwareState(id) == rkgraphics::On;
+        if (power->restore(id) != rkgraphics::Success) lost |= 1U << id;
+        else if (!on) restored |= 1U << id;
+    }
     if (end != rkgraphics::Success) logRegisters("restore", powerResult(end));
     IOLockUnlock(lock);
+    if (restored || lost) IOLog("RKGraphicsPlatform: domains 0x%x back after the wake, 0x%x not\n", restored, lost);
     if (vo != rkgraphics::Success) IOLog("RKGraphicsPlatform: VO not restored: 0x%x\n", powerResult(vo));
     for (unsigned i = 0; i < count; i++) {
         notify[i]->message(PIE_RK_GPU_MESSAGE_RESUME, this, (void *)cycled);

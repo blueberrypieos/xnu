@@ -33,6 +33,11 @@ public:
 	virtual IOReturn queueOut(uint32_t slot, uint8_t endpointAddress, const void *data, uint32_t length,
 	    uint32_t generation) = 0;
 	virtual IOReturn stopQueue(uint32_t slot, uint8_t endpointAddress, uint32_t generation) = 0;
+	/* Whether startIsoch works for a device of this speed. */
+	virtual bool isochronous(uint8_t speed) const { (void)speed; return false; }
+	/* stopQueue stops it. A controller without it returns kIOReturnUnsupported. */
+	virtual IOReturn startIsoch(uint32_t slot, const struct PIEUSBEndpoint *ep, uint32_t packets, uint32_t count,
+	    OSObject *target, PIEUSBIsochAction action, uint32_t generation);
 
 	void publishInterfaces(uint32_t slot, uint32_t generation, uint8_t port, uint8_t speed, const uint8_t *dev,
 	    const uint8_t *cfg, uint32_t cfgLength);

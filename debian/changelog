@@ -1,3 +1,32 @@
+xnu (12377.121.6+pie26) blueberry-pie-os; urgency=medium
+
+  * PIEUSBEthernet.kext drives USB Ethernet adapters with an ASIX
+    AX88178A, AX88179 or AX88179A. The speed and duplex can be set with
+    ifconfig. After the link changes between 1000 and 100 or 10 Mbit/s,
+    take the interface down and up once with ifconfig.
+  * On the RK3566, drivers can turn on the power domains of the video
+    decoders and the blitter. A domain that a driver holds is powered again
+    after sleep.
+  * The RK3566 kernel leaves the NPU's power domain and clocks as they are
+    until a driver asks for them.
+  * The xHCI driver has timed transfers for USB sound cards. An endpoint is
+    refused to a second user, so that a faulty USB device cannot make the
+    controller write into freed memory.
+  * When an NVMe disk does not answer in time, the driver resets it before
+    it uses the command's memory again, and repeats the command. A disk
+    that cannot be reset fails every later command. nvme_timeout=SECONDS
+    changes the limit of 30 seconds, and 0 removes it.
+  * Data that fsync has confirmed stays over a sudden stop also when a
+    program wrote the file twice within some seconds and cut it to length 0
+    in between. The file came back with zeros. This holds for data that was
+    written with this kernel, not for a stop just before the update.
+  * On a pool with the feature async_destroy off, let this kernel mount a
+    file system after a sudden stop before an older kernel destroys it. The
+    older kernel can free a block of its log twice. The pools of our images
+    have the feature on.
+
+ -- Maxwell <maxwell@blueberrypieos.com>  Sun, 27 Dec 2026 06:22:53 +0000
+
 xnu (12377.121.6+pie25) blueberry-pie-os; urgency=high
 
   * A program that adds to a file on ZFS with one writev or pwritev call from

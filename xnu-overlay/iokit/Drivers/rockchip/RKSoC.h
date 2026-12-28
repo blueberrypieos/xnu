@@ -47,6 +47,7 @@ IOMemoryMap *RKMapNode(IORegistryEntry *node);
 IOMemoryMap *RKMapNodeRange(IORegistryEntry *node, unsigned index);
 IOMemoryMap *RKMapCompatible(const char *compat);
 IOReturn RKGraphicsReleaseBoot(unsigned domain);
+bool RKGraphicsCloseGates(unsigned domain, uint32_t offset, uint32_t mask);
 IOReturn RKGraphicsVOWake(void);
 IOMemoryMap *RKMapPHandle(uint32_t phandle);
 IORegistryEntry *RKFindPHandle(IORegistryEntry *root, uint32_t phandle);

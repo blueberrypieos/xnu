@@ -30,13 +30,12 @@ struct rk_domain {
 };
 
 static const struct rk_domain kDomains[] = {
-	{ PD_NPU, 1, 2, false, -1 },
 	{ PD_GPU, 0, 1, false, PIE_RK_PD_GPU },
 	{ PD_VI, 6, 3, true, -1 },
 	{ PD_VO, 7, 4, false, PIE_RK_PD_VO },
-	{ PD_RGA, 5, 5, true, -1 },
-	{ PD_VPU, 2, 6, true, -1 },
-	{ PD_RKVDEC, 4, 8, true, -1 },
+	{ PD_RGA, 5, 5, true, PIE_RK_PD_RGA },
+	{ PD_VPU, 2, 6, true, PIE_RK_PD_VPU },
+	{ PD_RKVDEC, 4, 8, true, PIE_RK_PD_RKVDEC },
 	{ PD_RKVENC, 3, 7, true, -1 },
 };
 
@@ -47,7 +46,6 @@ struct rk_gate {
 };
 
 static const struct rk_gate kGates[] = {
-	{ 0,  3, 0x0f9d, { 0x6 } },
 	{ 0,  5, 0x0400, { 0xfe400000 } },
 	{ 0,  5, 0x0800, { 0xfe410000 } },
 	{ 0,  5, 0x1000, { 0xfe420000 } },
@@ -145,6 +143,7 @@ class RKPowerTidy : public IOService
 	bool scan(void);
 	bool baseInUse(uint32_t base);
 	bool userInUse(uint32_t user);
+	int managedUser(const struct rk_gate *g);
 	bool waitBits(uint32_t off, uint32_t mask, uint32_t want);
 	bool domainOff(const struct rk_domain *d);
 	void busBack(const struct rk_domain *d);
@@ -375,6 +374,14 @@ RKPowerTidy::userInUse(uint32_t user)
 	return findDomain(user) == NULL || (offDomains & (1U << user)) == 0;
 }
 
+/* The domain of a gate row that a driver may turn on at any time, or -1. */
+int
+RKPowerTidy::managedUser(const struct rk_gate *g)
+{
+	const struct rk_domain *d = g->users[0] < 0x100 ? findDomain(g->users[0]) : NULL;
+	return d != NULL && d->noDriver ? d->graphics : -1;
+}
+
 bool
 RKPowerTidy::waitBits(uint32_t off, uint32_t mask, uint32_t want)
 {
@@ -473,7 +480,10 @@ RKPowerTidy::tidy(void)
 		for (unsigned u = 0; u < MAX_USERS && g->users[u] != 0 && !used; u++) {
 			used = userInUse(g->users[u]);
 		}
-		if (!used) {
+		int managed = managedUser(g);
+		if (!used && managed >= 0) {
+			closed += RKGraphicsCloseGates((unsigned)managed, RK_CRU_GATE(g->reg), g->mask);
+		} else if (!used) {
 			RKWriteMasked(g->pmu ? pmucru : cru, g->pmu ? RK_PMUCRU_GATE(g->reg) : RK_CRU_GATE(g->reg), g->mask, g->mask);
 			closed++;
 		}

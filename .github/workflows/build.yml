@@ -6,8 +6,8 @@ on:
   workflow_dispatch:
 
 env:
-  PIETOOLCHAIN_HOST_VERSION: '0.3.4'
-  PIETOOLCHAIN_HOST_SHA256: d2380619c5d2c2b184c71edc867e269cdc6d5785f75eaf2cfae44ddac8418265
+  PIETOOLCHAIN_HOST_VERSION: '0.3.5'
+  PIETOOLCHAIN_HOST_SHA256: fc99069733c5697f660981777a988e90ae61b1a84485463012a9290151c9767b
   PIETOOLCHAIN_SDK_VERSION: '0.3.6'
   PIETOOLCHAIN_SDK_SHA256: 81950984e3722eef47e534549badad415ed7e5c01f8cc2f46500a8ec1ac1be53
 
@@ -40,7 +40,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: blueberrypieos/workflows
-          ref: 80e802616f2d9969cf29857bdf213341078924fd # v10
+          ref: v17
           path: .workflows
           persist-credentials: false
 
@@ -90,7 +90,7 @@ jobs:
           host="pietoolchain-host_${PIETOOLCHAIN_HOST_VERSION}_amd64.deb"
           sdk="pietoolchain-sdk_${PIETOOLCHAIN_SDK_VERSION}_all.deb"
           curl -fsSL --retry 3 -o "/tmp/$host" \
-            "$github/pietoolchain-host/releases/download/$PIETOOLCHAIN_HOST_VERSION/$host"
+            "$github/pietoolchain-host/releases/download/blueberry-pie-os/$PIETOOLCHAIN_HOST_VERSION/$host"
           curl -fsSL --retry 3 -o "/tmp/$sdk" \
             "$github/pietoolchain/releases/download/$PIETOOLCHAIN_SDK_VERSION/$sdk"
           printf '%s  %s\n' "$PIETOOLCHAIN_HOST_SHA256" "/tmp/$host" \
@@ -142,7 +142,7 @@ jobs:
       id-token: write
       attestations: write
       artifact-metadata: write
-    uses: blueberrypieos/workflows/.github/workflows/attest.yml@653b8d896aea739d5b13e3b9581122f765c657aa # v8
+    uses: blueberrypieos/workflows/.github/workflows/attest.yml@v17
     with:
       artifact: ${{ needs.binary.outputs.artifact }}
 
@@ -151,6 +151,6 @@ jobs:
     if: github.event_name == 'push' && github.ref_type == 'tag'
     permissions:
       contents: write
-    uses: blueberrypieos/workflows/.github/workflows/release.yml@653b8d896aea739d5b13e3b9581122f765c657aa # v8
+    uses: blueberrypieos/workflows/.github/workflows/release.yml@v17
     with:
       artifact: ${{ needs.binary.outputs.artifact }}

@@ -10,7 +10,7 @@
 namespace rkgraphics {
 enum Error { Success, BadArgument, Busy, Unsupported, NotReady, Timeout, NoResources };
 enum State { Off, On, Unknown };
-enum { GPU, VO, Domains, CRU = 0, PMU = 1 };
+enum { GPU, VO, VPU, RGA, RKVDEC, NPU, Domains, CRU = 0, PMU = 1 };
 enum { VoteObserve, VoteCreate, VoteRelease };
 static const uint64_t GPUHz = 200000000;
 
@@ -20,6 +20,21 @@ struct Profile {
 };
 static const Profile RG353V = {0x2064, GPUHz};
 static const Profile MiyooFlip = {0x2063, 198000000};
+
+/* power is the bit in PMU 0xa0 and 0x98, idle the bit in PMU 0x50, 0x60 and 0x68. The clock gates must be open while
+ * the domain powers up and its bus leaves idle. */
+struct DomainBits {
+    uint32_t power, idle;
+    struct { uint32_t offset, mask; } gates[2];
+};
+static const DomainBits kDomainBits[Domains] = {
+    {1U << 0, 1U << 1, {{0, 0}, {0, 0}}},
+    {1U << 7, 1U << 4, {{0x350, 0xfe}, {0, 0}}},
+    {1U << 2, 1U << 6, {{0x358, 0x0f}, {0, 0}}},
+    {1U << 5, 1U << 5, {{0x35c, 0x0f}, {0x358, 0x3000}}},
+    {1U << 4, 1U << 8, {{0x364, 0x0f}, {0, 0}}},
+    {1U << 1, 1U << 2, {{0x30c, 0x7d}, {0, 0}}},
+};
 
 struct IO {
     void *context;
@@ -44,12 +59,20 @@ class Power {
     }
     Error failed(unsigned domain, Error error) { faulted[domain] = true; return error; }
 
+    bool gatesOpen(unsigned domain) const {
+        for (const auto &gate : kDomainBits[domain].gates) {
+            if (gate.mask && (read(CRU, gate.offset) & gate.mask)) return false;
+        }
+        return true;
+    }
+
+    bool npuParentReady(void) const { return (read(PMU, 0xa8) & 2) && (read(CRU, 0x44) & 0x400); }
+
     Error powerUp(unsigned domain) {
-        uint32_t bit = domain == GPU ? 1U : 1U << 7;
-        uint32_t idle = domain == GPU ? 1U << 1 : 1U << 4;
+        uint32_t bit = kDomainBits[domain].power, idle = kDomainBits[domain].idle;
         write(PMU, 0xa0, bit, 0);
         if (!poll(PMU, 0x98, bit, 0)) return failed(domain, Timeout);
-        if (domain == VO && (read(CRU, 0x350) & 0xfe)) return failed(domain, NotReady);
+        if (!gatesOpen(domain)) return failed(domain, NotReady);
         write(PMU, 0x50, idle, 0);
         if (!poll(PMU, 0x60, idle, 0) || !poll(PMU, 0x68, idle, 0)) return failed(domain, Timeout);
         if (hardwareState(domain) != On || (domain == GPU && !clockValid())) return failed(domain, NotReady);
@@ -57,8 +80,7 @@ class Power {
     }
 
     Error powerDown(unsigned domain) {
-        uint32_t bit = domain == GPU ? 1U : 1U << 7;
-        uint32_t idle = domain == GPU ? 1U << 1 : 1U << 4;
+        uint32_t bit = kDomainBits[domain].power, idle = kDomainBits[domain].idle;
         write(PMU, 0x50, idle, idle);
         if (!poll(PMU, 0x60, idle, idle) || !poll(PMU, 0x68, idle, idle)) return failed(domain, Timeout);
         write(PMU, 0xa0, bit, bit);
@@ -91,8 +113,7 @@ public:
         references{}, kernelReferences{}, faulted{} {}
 
     State hardwareState(unsigned domain) const {
-        uint32_t bit = domain == GPU ? 1U : 1U << 7;
-        uint32_t idle = domain == GPU ? 1U << 1 : 1U << 4;
+        uint32_t bit = kDomainBits[domain].power, idle = kDomainBits[domain].idle;
         uint32_t first = read(PMU, 0xa0) & bit, status = read(PMU, 0x98) & bit;
         uint32_t request = read(PMU, 0x50) & idle;
         uint32_t ack = read(PMU, 0x60) & idle, bus = read(PMU, 0x68) & idle;
@@ -103,7 +124,7 @@ public:
     }
 
     void preserveBootUsers(void) {
-        for (unsigned domain = 0; domain < Domains; domain++) {
+        for (unsigned domain = 0; domain < NPU; domain++) {
             if (hardwareState(domain) != Off) references[domain] = kernelReferences[domain] = 1;
         }
     }
@@ -213,12 +234,19 @@ public:
         return powerUp(GPU);
     }
 
-    Error resumeVO(void) {
-        if (faulted[VO]) return NotReady;
-        State current = hardwareState(VO);
+    Error resume(unsigned domain) {
+        if (faulted[domain]) return NotReady;
+        State current = hardwareState(domain);
         if (current == On) return Success;
-        if (current != Off || !references[VO] || (read(CRU, 0x350) & 0xfe)) return NotReady;
-        return powerUp(VO);
+        if (current != Off || !references[domain] || !gatesOpen(domain) ||
+            (domain == NPU && !npuParentReady())) return NotReady;
+        return powerUp(domain);
+    }
+
+    bool closeGates(unsigned domain, uint32_t offset, uint32_t mask) {
+        if (domain >= Domains || references[domain] || hardwareState(domain) != Off) return false;
+        write(CRU, offset, mask, mask);
+        return true;
     }
 
     Error on(unsigned domain) {
@@ -238,7 +266,7 @@ public:
             return Success;
         }
         if (hardwareState(domain) != Off) return Busy;
-        if (domain == VO && (read(CRU, 0x350) & 0xfe)) return NotReady;
+        if (!gatesOpen(domain) || (domain == NPU && !npuParentReady())) return NotReady;
         if (domain == GPU) {
             if (!parentValid()) return NotReady;
             uint32_t select = read(CRU, 0x118), gates = read(CRU, 0x308);
@@ -289,18 +317,45 @@ public:
         return Success;
     }
 
+    /* For a block that may still use its bus. Only the last reference may do this, and a boot reference goes with it.
+     * Success means that the bus was idle and the power is off. */
+    Error cut(unsigned domain) {
+        if (domain >= Domains || domain <= VO) return BadArgument;
+        if (references[domain] <= kernelReferences[domain]) return BadArgument;
+        if (references[domain] > kernelReferences[domain] + 1) return Busy;
+        if (hardwareState(domain) != Off) {
+            if (faulted[domain] || hardwareState(domain) != On) return failed(domain, NotReady);
+            Error down = powerDown(domain);
+            if (down != Success) return down;
+        }
+        references[domain] = kernelReferences[domain] = 0;
+        return Success;
+    }
+
+    /* After a wake. A held domain that does not come back is faulted. */
+    Error restore(unsigned domain) {
+        if (domain >= Domains) return BadArgument;
+        if (!references[domain]) return Success;
+        Error result = resume(domain);
+        return result == Success ? Success : failed(domain, result);
+    }
+
     Error releaseBoot(unsigned domain) {
         if (domain >= Domains) return BadArgument;
         if (!kernelReferences[domain]) {
             if (references[domain]) return Busy;
             return !faulted[domain] && hardwareState(domain) == Off ? Success : NotReady;
         }
+        if (domain > VO && references[domain] > kernelReferences[domain]) {
+            references[domain] -= kernelReferences[domain];
+            kernelReferences[domain] = 0;
+            return Busy;
+        }
         if (suspendAdmitted || (domain == GPU && gpuSuspended) || references[domain] != kernelReferences[domain]) return Busy;
         if (faulted[domain]) return NotReady;
         State current = hardwareState(domain);
         if (current == Unknown) return NotReady;
-        uint32_t bit = domain == GPU ? 1U : 1U << 7;
-        uint32_t idle = domain == GPU ? 1U << 1 : 1U << 4;
+        uint32_t bit = kDomainBits[domain].power, idle = kDomainBits[domain].idle;
         if (current == On) {
             write(PMU, 0x50, idle, idle);
             if (!poll(PMU, 0x60, idle, idle) || !poll(PMU, 0x68, idle, idle)) {

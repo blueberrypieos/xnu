@@ -28,6 +28,7 @@
 /* Modified 2026-11-18: an IOEthernetController on the kernel's USB interfaces, for the RTL8152, RTL8153 and RTL8153B. */
 /* Modified 2026-12-03: short startup logging for H700 USB hosts. */
 /* Modified 2026-12-07: suppress routine H700 link logs and keep one startup line. */
+/* Modified 2026-12-24: the start fails when the output queue cannot be allocated. */
 
 #include <IOKit/IOInterruptEventSource.h>
 #include <IOKit/IOLib.h>
@@ -1102,6 +1103,10 @@ RTLUSBEthernet::start(IOService *provider)
 	}
 	usb = intf;
 	usb->retain();
+	if (txQueue == NULL) {
+		super::stop(provider);
+		return false;
+	}
 	for (unsigned i = 0; i < usb->numEndpoints; i++) {
 		const struct PIEUSBEndpoint *ep = &usb->endpoints[i];
 		if ((ep->attributes & 3) != 2) {
