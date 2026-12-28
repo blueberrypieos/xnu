@@ -1,0 +1,26 @@
+Description: Message interrupts of a GICv3
+ Interrupt IDs from 8192 on are messages. The IDs from 1020 to 8191 stay
+ spurious.
+Author: The Blueberry Pie OS Authors
+Forwarded: not-needed
+Last-Update: 2026-12-25
+
+--- a/xnu/osfmk/arm64/sleh.c
++++ b/xnu/osfmk/arm64/sleh.c
+@@ -27,6 +27,7 @@
+  */
+ /* Modified 2026-11-01: Raspberry Pi 4 and 5 support (APSL 2.0 section 2.2(b)). */
+ /* Modified 2026-11-18: Rockchip RK3566 support (APSL 2.0 section 2.2(b)). */
++/* Modified 2026-12-25: message interrupts of a GICv3 (APSL 2.0 section 2.2(b)). */
+ 
+ #include <arm/caches_internal.h>
+ #include <arm/cpu_data.h>
+@@ -3023,7 +3024,7 @@ sleh_irq(arm_saved_state_t *state)
+ 
+ 	sleh_interrupt_handler_prologue(state, type);
+ 
+-	if (irq >= PIE_GIC_SPURIOUS_MIN) {
++	if (irq >= PIE_GIC_SPURIOUS_MIN && irq < PIE_GIC_LPI_MIN) {
+ 	} else if (type == DBG_INTR_TYPE_IPI) {
+ 		pe_gic_eoi(iar);
+ 		cpu_signal_handler();

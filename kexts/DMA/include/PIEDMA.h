@@ -31,6 +31,47 @@
  *
  * A transfer's channel is the caller's alone: Start and Wait in turn, from
  * one thread at a time.
+ *
+ * A ring is a transfer to the device without end: the same memory again and
+ * again, for sound. A channel has a ring or a transfer, never both: the
+ * second is kIOReturnBusy. Release stops a ring as StopRing does, with
+ * 50 ms, and fails as it does; after kIOReturnTimeout the channel is still
+ * the caller's.
+ *
+ * - kPIEDMAStartRing (channel, PIEDMARing *): starts at the memory's first
+ *   byte. 2 to 256 periods, 256 KB at most, in whole registers; the memory
+ *   as for Start. A small channel takes periods up to 65532 bytes.
+ *   kIOReturnUnsupported if the controller, the direction or that channel
+ *   cannot do it. memory is retained until the channel is proved idle.
+ * - kPIEDMARingPosition (channel, uint32_t *offset): the offset in the ring
+ *   that the controller reads next, exact to a burst. The device is behind
+ *   by what the controller holds. From action or any thread, not from
+ *   primary interrupt context. kIOReturnNotOpen if no ring runs, and
+ *   kIOReturnUnsupported if the controller or the direction has none: a
+ *   driver can ask that before it starts one.
+ * - kPIEDMAStopRing (channel, uint64_t *timeoutNs): stops at once, not at a
+ *   period's end, and answers within timeoutNs, 5 ms or more. The device's
+ *   request line may be silent. The time is not exact: a stop that is not
+ *   proved by then takes 0.1 ms more for its last steps, and all of it is
+ *   longer if the calling thread loses the CPU. That alone never brings a
+ *   quarantine.
+ *   kIOReturnSuccess: the channel is proved idle, memory is released, and
+ *   action does not run and will not. Also if no ring ran.
+ *   kIOReturnNotResponding: not proved. The quarantine is Wait's. Call
+ *   again: the channel may be idle later, and memory is then released, but
+ *   the quarantine lasts until reboot.
+ *   kIOReturnTimeout: action did not return, or another thread's start or
+ *   stop did not. Call again.
+ *   kIOReturnNotPermitted: from action. Release from there too.
+ *
+ * action runs on the controller's work loop, a thread that all of its
+ * channels share. It may take a lock and wake a thread. It must be short,
+ * and not sleep for long or wait for what the thread in StopRing holds.
+ * periods is how many ended since the last call, at least 1. None is
+ * forgotten unless the work loop is held up for a whole ring, but one may
+ * be counted a call later: RingPosition says where the ring is. If status is
+ * kIOReturnIOError the ring has failed: periods is 0, no call follows, and
+ * StopRing must still be called.
  */
 
 #ifndef _PIEDMA_H_
@@ -47,8 +88,14 @@
 #define kPIEDMAStart                  "PIEDMAStart"
 #define kPIEDMAWait                   "PIEDMAWait"
 #define kPIEDMARelease                "PIEDMARelease"
+#define kPIEDMAStartRing              "PIEDMAStartRing"
+#define kPIEDMARingPosition           "PIEDMARingPosition"
+#define kPIEDMAStopRing               "PIEDMAStopRing"
 
 #ifdef KERNEL
+#include <IOKit/IOReturn.h>
+
+class IOBufferMemoryDescriptor;
 class IORegistryEntry;
 
 typedef struct PIEDMARequest {
@@ -64,6 +111,17 @@ typedef struct PIEDMARequest {
 	uint64_t maxAddress;            /* the highest CPU physical address the controller reaches */
 	uint32_t maxLength;             /* the longest transfer */
 } PIEDMARequest;
+
+typedef void (*PIEDMARingAction)(void *argument, uint32_t periods, IOReturn status);
+
+typedef struct PIEDMARing {
+	uint64_t pa;                    /* CPU physical */
+	uint32_t length;                /* the whole ring's bytes: a multiple of period */
+	uint32_t period;                /* bytes from one call of action to the next */
+	IOBufferMemoryDescriptor *memory;       /* holds pa and length */
+	PIEDMARingAction action;
+	void *argument;
+} PIEDMARing;
 #endif
 
 #endif /* _PIEDMA_H_ */

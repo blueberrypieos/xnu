@@ -1,3 +1,49 @@
+xnu (12377.121.6+pie27) blueberry-pie-os; urgency=medium
+
+  * The package has a fifth kernel, for Arm servers and virtual machines that
+    start with UEFI and have ACPI tables: a GICv3 with an ITS, PCI Express,
+    NVMe disks and up to 32 processors. The power button of a virtual machine
+    halts the system.
+  * Extensions can drive PCI functions through <pie/pci.h>: configuration
+    space, memory and message interrupts. The class of a function is
+    PIEPCIDevice, which was RPiPCIDevice.
+  * The kernel no longer counts the gaps between ranges of RAM as memory in
+    use. hw.memsize_usable, the memory pressure and the limits of the caches
+    fit the RAM that is there.
+  * The NVMe driver uses message interrupts where the PCI host has them, and
+    logs a line if a disk's interrupt never comes.
+  * The FAT file system is loaded when a FAT volume is mounted, not at every
+    start.
+  * The RK817 turns BOOST off when its device tree node is not always on.
+    It checks every second, and turns it off again if it reads on. The
+    Miyoo Flip's top USB-C port then has no 5 V on battery.
+  * Extensions can use the RK817's sound registers, and DMA rings on the
+    Raspberry Pi that run without an end, for sound.
+  * The root pool is the one on the disk that the boot loader was started
+    from, when pieboot 0.1.7 tells which disk that is and it has the pool. A
+    second disk from the same image can stay attached. The console names each
+    part of the pool that comes from another disk. If that disk does not
+    appear, or its pool cannot be used, the start waits five minutes for it
+    before it takes the pool of another disk. If the pool has several disks
+    and there is a copy of one of them, the kernel cannot tell them apart and
+    says so on the console. Remove the copy then.
+  * A disk that does not answer no longer keeps the other disks from
+    appearing at the start.
+  * With rd=uuid and an HFS+ root, the kernel takes the volume that answers
+    first when a copy with the same UUID is attached. Our released images
+    have a ZFS root.
+  * The kernel no longer panics at the start when the root pool lacks one of
+    its disks. It waits for the disk.
+  * The root pool is found also when the machine's uptime counter goes on
+    over a restart, as on some virtual machines.
+  * A device that raises an interrupt very early in the start no longer
+    makes the kernel panic. Drivers find the interrupt controller only when
+    the kernel can take its interrupts.
+  * The start no longer waits for ever for the interrupt controller when the
+    controller is ready very early.
+
+ -- Maxwell <maxwell@blueberrypieos.com>  Sun, 27 Dec 2026 07:27:45 +0000
+
 xnu (12377.121.6+pie26) blueberry-pie-os; urgency=medium
 
   * PIEUSBEthernet.kext drives USB Ethernet adapters with an ASIX

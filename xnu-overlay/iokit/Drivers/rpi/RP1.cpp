@@ -8,6 +8,7 @@
 #include <IOKit/IOPlatformExpert.h>
 #include <libkern/OSByteOrder.h>
 
+#include "../pci/PIEPCI.h"
 #include "RPiPlatform.h"
 
 #define RP1_VENDOR              0x1de4
@@ -32,7 +33,7 @@ class RP1 : public IOInterruptController
 {
 	OSDeclareDefaultStructors(RP1);
 
-	RPiPCIDevice *pci;
+	PIEPCIDevice *pci;
 	IOMemoryMap *bar1Map;
 	uintptr_t bar1;
 	IOMemoryMap *tableMap;
@@ -209,7 +210,7 @@ RP1::start(IOService *provider)
 	if (!super::start(provider)) {
 		return false;
 	}
-	pci = OSDynamicCast(RPiPCIDevice, provider);
+	pci = OSDynamicCast(PIEPCIDevice, provider);
 	if (pci == NULL) {
 		return false;
 	}

@@ -11,7 +11,7 @@ KX   := $(W)/kexts
 BOOT := usr/lib/blueberry-pie-os/boot
 EXT  := System/Library/Extensions
 DEV  := usr/lib/blueberry-pie-os/kernel
-SOCS := bcm2711 bcm2712 rk3566 h700
+SOCS := bcm2711 bcm2712 rk3566 h700 sbsa
 T    := $(CURDIR)/debian/build/tree
 PATCHED := IONetworkingFamily IOSerialFamily msdosfs openzfs
 
@@ -36,7 +36,7 @@ KEXT_NOTICE := KEXT_LDFLAGS="-Wl,-sectcreate,__TEXT,__source,$(CURDIR)/debian/ke
 
 PI_SOCS := bcm2711 bcm2712
 LEGACY_SOCS := $(PI_SOCS) rk3566
-EARLY := PIEWatchdog PIERandom@pi PIERTC@pi PIEDMA@pi piegpio msdosfs IONetworkingFamily \
+EARLY := PIEWatchdog PIERandom@pi PIERTC@pi PIEDMA@pi piegpio IONetworkingFamily \
 	PIEEthernet@pi PIEThermal@pi PIEBoard@pi IOSerialFamily PIESerial@pi PIECPUFreq@pi
 
 install:
@@ -83,6 +83,7 @@ install:
 		-k "bcm2712=$(patsubst $(CURDIR)/%,%,$(call KERNEL,bcm2712)):brcm,bcm2712:brcm,bcm2712d0+16k,lse,pan" \
 		-k "rk3566=$(patsubst $(CURDIR)/%,%,$(call KERNEL,rk3566)):rockchip,rk3566+16k,lse,pan" \
 		-k "h700=$(patsubst $(CURDIR)/%,%,$(call KERNEL,h700)):allwinner,sun50i-h700:allwinner,sun50i-h616:allwinner,sun50i-h618" \
+		-k "sbsa=$(patsubst $(CURDIR)/%,%,$(call KERNEL,sbsa)):pie,sbsa+16k,lse,pan" \
 		-k "bcm2711=$(patsubst $(CURDIR)/%,%,$(call KERNEL,bcm2711))"
 	install -D -m 644 $(W)/xnu.bundle $(ROOT)/$(BOOT)/xnu.bundle
 	printf '1\n' > $(ROOT)/$(BOOT)/pie-root-trial.version
@@ -131,6 +132,7 @@ install:
 	install -m 444 kexts/DMA/include/PIEDMA.h kexts/DMA/include/PIEDMAKernel.h \
 		$(KSDK)/System/Library/Frameworks/Kernel.framework/Versions/A/PrivateHeaders/pie/
 	install -m 444 xnu-overlay/iokit/Drivers/rockchip/PieRegulator.h \
+		xnu-overlay/iokit/Drivers/rockchip/PieRK817Codec.h \
 		xnu-overlay/iokit/Drivers/rockchip/PieThermal.h \
 		$(KSDK)/System/Library/Frameworks/Kernel.framework/Versions/A/PrivateHeaders/pie/
 	debian/sdk-delta.sh $(SDK) $(KSDK) $(ROOT)

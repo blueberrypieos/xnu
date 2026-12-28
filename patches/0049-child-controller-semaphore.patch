@@ -1,0 +1,34 @@
+Description: Make the semaphore for the child controller first
+ The processors' interrupt controller made itself known before it had the
+ semaphore that its child signals. A child that registered in between
+ signalled nothing, and the thread that starts the processors waited for
+ ever. The semaphore is made first.
+Author: The Blueberry Pie OS Authors
+Forwarded: not-needed
+Last-Update: 2026-12-26
+
+--- a/xnu/iokit/Kernel/PassthruInterruptController.cpp
++++ b/xnu/iokit/Kernel/PassthruInterruptController.cpp
+@@ -25,6 +25,7 @@
+  *
+  * @APPLE_OSREFERENCE_LICENSE_HEADER_END@
+  */
++/* Modified 2026-12-26: the semaphore for the child controller is made before the child can find this controller (APSL 2.0 section 2.2(b)). */
+ 
+ extern "C" {
+ #include <mach/task.h>
+@@ -47,11 +48,11 @@
+ 	    !this->attach(getPlatform())) {
+ 		return false;
+ 	}
+-	registerService();
+-	if (getPlatform()->registerInterruptController(gPlatformInterruptControllerName, this) != kIOReturnSuccess) {
++	if (semaphore_create(kernel_task, &child_sentinel, SYNC_POLICY_FIFO, 0) != KERN_SUCCESS) {
+ 		return false;
+ 	}
+-	if (semaphore_create(kernel_task, &child_sentinel, SYNC_POLICY_FIFO, 0) != KERN_SUCCESS) {
++	registerService();
++	if (getPlatform()->registerInterruptController(gPlatformInterruptControllerName, this) != kIOReturnSuccess) {
+ 		return false;
+ 	}
+ 	return true;

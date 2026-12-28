@@ -3349,6 +3349,7 @@ Files-Included:
  kexts/CPUFreq/Info.plist
  kexts/CPUFreq/RPiCPUFreq.cpp
  kexts/DMA/DMABCM2835.cpp
+ kexts/DMA/DMABCM2835.h
  kexts/DMA/DMAController.cpp
  kexts/DMA/DMAController.h
  kexts/DMA/DMADWAxi.cpp
@@ -7366,14 +7367,18 @@ Files: debian/*
  xnu-overlay/config/kernel-source-notice.txt
  xnu-overlay/iokit/Drivers/allwinner/*
  xnu-overlay/iokit/Drivers/nvme/*
+ xnu-overlay/iokit/Drivers/pci/*
  xnu-overlay/iokit/Drivers/rockchip/*
  xnu-overlay/iokit/Drivers/rpi/*
+ xnu-overlay/iokit/Drivers/sbsa/*
  xnu-overlay/iokit/Drivers/sdmmc/*
  xnu-overlay/iokit/Drivers/usb/*
+ xnu-overlay/iokit/conf/*
  xnu-overlay/iokit/pie/*
  xnu-overlay/libkern/amfi/amfi_builtin.c
  xnu-overlay/libkern/amfi/amfi_builtin_xml.cpp
  xnu-overlay/libkern/crypto/builtin_crypto.c
+ xnu-overlay/makedefs/pie/*
  xnu-overlay/osfmk/arm64/amcc_rorgn_common.c
  xnu-overlay/osfmk/arm64/ppl/*
  xnu-overlay/osfmk/arm64/tunables/*
@@ -7386,6 +7391,7 @@ Files: debian/*
  xnu-overlay/pexpert/pexpert/arm64/BCM2712.h
  xnu-overlay/pexpert/pexpert/arm64/H700.h
  xnu-overlay/pexpert/pexpert/arm64/RK3566.h
+ xnu-overlay/pexpert/pexpert/arm64/SBSA.h
  xnu-overlay/pexpert/pexpert/arm64/cortex_arm64_common.h
  xnu-overlay/pexpert/pexpert/arm64/pie_gic.h
  xnu-overlay/tools/filter_kernel_exports.py
@@ -7741,6 +7747,7 @@ Files: xnu/config/MASTER
  xnu-overlay/config/MASTER.arm64.bcm2712
  xnu-overlay/config/MASTER.arm64.h700
  xnu-overlay/config/MASTER.arm64.rk3566
+ xnu-overlay/config/MASTER.arm64.sbsa
 Copyright: 1986 Carnegie-Mellon University
  2001-2024 Apple Inc.
  2026 The Blueberry Pie OS Authors
@@ -8011,6 +8018,7 @@ Files: patches/0014-rk3566-sdio.patch
  patches/0025-rk3566-power-tidy.patch
  patches/0026-rk3566-boot-mode.patch
  patches/0027-h700-graphics-power.patch
+ patches/0042-pci-base.patch
 Copyright: 1998-2012 Apple Inc.
  2026 The Blueberry Pie OS Authors
 License: LicenseRef-APSL-2.0-OS-reference AND APSL-2.0
@@ -8052,6 +8060,62 @@ Copyright: 1995-2016 Apple Inc.
  UNIX System Laboratories, Inc.
  2026 The Blueberry Pie OS Authors
 License: LicenseRef-APSL-2.0-OS-reference AND BSD-4-Clause-UC
+
+Files: patches/0040-memory-amount-without-holes.patch
+Copyright: 2007-2011 Apple Inc.
+ 2026 The Blueberry Pie OS Authors
+License: LicenseRef-APSL-2.0-OS-reference
+
+Files: patches/0041-pmap-map-by-address.patch
+Copyright: 2011-2021, 2023-2024 Apple Inc.
+ 2026 The Blueberry Pie OS Authors
+License: LicenseRef-APSL-2.0-OS-reference
+
+Files: patches/0043-gicv3-message-interrupts.patch
+Copyright: 2012-2023 Apple Inc.
+ 2026 The Blueberry Pie OS Authors
+License: LicenseRef-APSL-2.0-OS-reference
+
+Files: patches/0049-child-controller-semaphore.patch
+Copyright: 2019 Apple Computer, Inc.
+ 2026 The Blueberry Pie OS Authors
+License: LicenseRef-APSL-2.0-OS-reference
+
+Files: patches/0044-pie-machine-files.patch
+Copyright: 1998-2025 Apple Inc.
+ 1999, 2005-2006 Apple Computer, Inc.
+ 1987-1990 Carnegie-Mellon University
+ 1980 Regents of the University of California
+ 2026 The Blueberry Pie OS Authors
+License: LicenseRef-APSL-2.0-OS-reference AND APSL-2.0 AND BSD-4.3TAHOE AND CMU-Mach
+
+Files: patches/0045-sbsa-support.patch
+Copyright: 1998-2025 Apple Inc.
+ 1987-1991 Carnegie Mellon University
+ 2026 The Blueberry Pie OS Authors
+License: APSL-2.0 AND LicenseRef-APSL-2.0-OS-reference AND CMU-Mach
+
+Files: patches/0068-cpu-numbers-of-three-levels.patch
+Copyright: 2007-2022 Apple Inc.
+ 2026 The Blueberry Pie OS Authors
+License: LicenseRef-APSL-2.0-OS-reference
+
+Files: patches/0046-start-disk.patch
+Copyright: 1994, 2005, 2010 Oracle and/or its affiliates
+ 2007 Sun Microsystems, Inc.
+ 2012, 2016 Delphix
+ 2013 Joyent, Inc.
+ 2014, 2016 Jorgen Lundman
+ 2015 Evan Susarret
+ 2016 Nexenta Systems, Inc.
+ 2026 The Blueberry Pie OS Authors
+License: CDDL-1.0
+
+Files: patches/0047-root-pool-lacks-a-vdev.patch
+ patches/0048-root-pool-at-any-uptime.patch
+Copyright: 2015 Evan Susarret
+ 2026 The Blueberry Pie OS Authors
+License: CDDL-1.0
 
 Files: patches/0058-openzfs-pageout-log-ends-with-the-file.patch
 Copyright: 2013 Will Andrews <will@firepipe.net>

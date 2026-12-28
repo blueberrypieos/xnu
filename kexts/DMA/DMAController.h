@@ -14,6 +14,12 @@
  * error raises the channel's interrupt, whose primary filter quenches it
  * (hwFilter) and whose action, on the work loop, ends the transfer
  * (hwService, complete), waking the thread in kPIEDMAWait.
+ *
+ * A ring is a chain without end. Its channel's interrupts go through the
+ * same filter and action to serviceRing, which calls the client. Its state
+ * is written under fLock and fHardwareLock, so either is enough to read
+ * it. Its stop takes no gate: whoever holds the work loop cannot make it
+ * late, and transfers on other channels go on.
  */
 
 #ifndef _PIEDMA_CONTROLLER_H
@@ -33,6 +39,8 @@
 #define kDMACBPages             2       /* each channel's control blocks: 8 KB */
 
 enum { kDMAMemToDev, kDMADevToMem, kDMAMemToMem };
+/* After an error too a ring is kDMARingStops, until the channel is proved idle. */
+enum { kDMARingNone, kDMARingStarts, kDMARingRuns, kDMARingStops };
 
 class PIEDMAController : public IOService
 {
@@ -61,6 +69,19 @@ public:
 		IORegistryEntry *client;
 		IOReturn status;
 		uint64_t transfers, errors;
+		struct {
+			uint32_t state;
+			bool busy;              /* a start or a stop is at work */
+			bool calling;           /* the client's function runs */
+			bool proved;            /* idle after all, though quarantined */
+			uint64_t src;           /* the memory's bus address */
+			uint32_t length, count; /* its bytes and periods */
+			uint32_t served;        /* the period the last call came up to */
+			IOBufferMemoryDescriptor *memory;
+			IORegistryEntry *client;
+			PIEDMARingAction action;
+			void *argument;
+		} ring;
 	};
 
 	virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
@@ -97,12 +118,26 @@ protected:
 	virtual void hwFilter(unsigned line) = 0;
 	/* On the work loop: the line's channels' ends and errors (complete). */
 	virtual void hwService(unsigned line) = 0;
+	/* Rings, if it has them. Start one, on the work loop. */
+	virtual bool hwRings(void) { return false; }
+	virtual IOReturn hwRingStart(Channel &c, uint64_t src, uint32_t length, uint32_t period)
+	{
+		(void)c; (void)src; (void)length; (void)period;
+		return kIOReturnUnsupported;
+	}
+	/* All four under fHardwareLock. The period and the offset it reads now; false on an error, its status in *period. */
+	virtual bool hwRingPeriod(Channel &c, uint32_t *period) { (void)c; (void)period; return false; }
+	virtual bool hwRingPosition(Channel &c, uint32_t *offset) { (void)c; (void)offset; return false; }
+	/* Begin a stop; then its next step, until it says that the channel is idle. late: the gentle steps had their time. */
+	virtual void hwRingStop(Channel &c) { (void)c; }
+	virtual bool hwRingIdle(Channel &c, bool late) { (void)c; (void)late; return false; }
 	/* How much memory each channel's control blocks take (page-aligned, so any CB alignment holds). */
 	virtual uint32_t hwCBBytes(void) { return kDMACBPages * 4096; }
 
 	/* For the subclasses: an interrupt (the provider's index) as line; a transfer ended. */
 	bool addInterrupt(IOService *provider, unsigned index, unsigned line);
 	void complete(Channel &c, IOReturn status);
+	void serviceRing(Channel &c);
 	bool isQEMU(void);
 
 	IOMemoryMap *fMap;
@@ -128,6 +163,13 @@ private:
 	    IOBufferMemoryDescriptor *sourceMemory, IOBufferMemoryDescriptor *destinationMemory);
 	IOReturn wait(Channel &c, uint64_t timeoutNs);
 	void release(Channel &c);
+	bool hasRing(Channel &c) { return __atomic_load_n(&c.ring.state, __ATOMIC_RELAXED) != kDMARingNone; }
+	void setRing(Channel &c, uint32_t state);
+	bool ringSettles(Channel &c, const bool &flag, uint64_t deadline);
+	void quarantineRing(Channel &c);
+	IOReturn startRing(Channel &c, const PIEDMARing &r, uint64_t bus);
+	IOReturn stopRing(Channel &c, uint64_t timeoutNs);
+	IOReturn positionRing(Channel &c, uint32_t *offset);
 	bool setUpCB(Channel &c);
 	static bool interruptFilter(OSObject *owner, IOFilterInterruptEventSource *source);
 	static void interruptAction(OSObject *owner, IOInterruptEventSource *source, int count);

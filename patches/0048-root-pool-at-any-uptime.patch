@@ -1,0 +1,51 @@
+Description: Find the root pool at any uptime
+ The search for the root pool took a system for started when the uptime
+ counter was past a fixed value. On a machine whose counter goes on over a
+ restart, such as some virtual machines, a restart after some minutes did
+ not find its root. Now a mounted root tells.
+Author: The Blueberry Pie OS Authors
+Forwarded: not-needed
+Last-Update: 2026-12-25
+
+--- a/src/openzfs/module/os/macos/zfs/zfs_boot.cpp
++++ b/src/openzfs/module/os/macos/zfs/zfs_boot.cpp
+@@ -18,6 +18,7 @@
+  *
+  * CDDL HEADER END
+  */
++/* Modified 2026-12-25 by The Blueberry Pie OS Authors: whether a root is mounted, not the uptime, tells if this is the start (CDDL-1.0 section 3.3). */
+ /* Modified 2026-12-25 by The Blueberry Pie OS Authors: the list of a pool's vdevs is cleared before it is filled (CDDL-1.0 section 3.3). */
+ /* Modified 2026-12-25 by The Blueberry Pie OS Authors: the root pool is the one on the disk that the boot loader was started from, if the loader tells and that disk has one (CDDL-1.0 section 3.3). */
+ /* Modified 2026-12-20 by The Blueberry Pie OS Authors: a protected trial root needs pie_watchdog=1 or none, and an armed watchdog, else bootfs boots (CDDL-1.0 section 3.3). */
+@@ -2299,7 +2300,6 @@ zfs_boot_check_mountroot(char **pool_name, uint64_t *pool_guid)
+ 	char *split;
+ 	uint64_t len;
+ 	bool result = false;
+-	uint64_t uptime =   0;
+ 
+ 
+ 	if (!pool_name || !pool_guid) {
+@@ -2317,20 +2317,11 @@ zfs_boot_check_mountroot(char **pool_name, uint64_t *pool_guid)
+ 		return (true);
+ 	}
+ 
+-	/* XXX Ugly hack to determine if this is early boot */
+ 	/*
+-	 * Could just check if boot-uuid (or rd= or rootdev=)
+-	 * are set, and abort otherwise
+-	 * IOResource "boot-uuid" only published before root is
+-	 * mounted, or "boot-uuid-media" once discovered
++	 * This is early boot as long as no root is mounted. The uptime does not
++	 * tell: on some machines its counter goes on over a restart.
+ 	 */
+-	clock_get_uptime(&uptime); /* uptime since boot in nanoseconds */
+-	dprintf("%s uptime: %llu\n", __func__, uptime);
+-
+-	/* 3 billion nanoseconds ~= 3 seconds */
+-	// if (uptime >= 3LLU<<30) {
+-	/* 60 billion nanoseconds ~= 60 seconds */
+-	if (uptime >= 7LLU<<33) {
++	if (getrootdir() != NULL) {
+ 		dprintf("%s %s\n", __func__, "Already booted");
+ 		/*
+ 		 * Start the getrootdir() from working, the vfs_start() call

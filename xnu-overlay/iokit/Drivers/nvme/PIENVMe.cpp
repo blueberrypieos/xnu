@@ -13,6 +13,7 @@
 #include <kern/clock.h>
 #include <libkern/OSByteOrder.h>
 #include <pexpert/pexpert.h>
+#include <pexpert/arm64/board_config.h>
 
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wzero-as-null-pointer-constant"
@@ -22,6 +23,7 @@
 #include <IOKit/storage/IOStorageProtocolCharacteristics.h>
 #pragma clang diagnostic pop
 
+#include "../pci/PIEPCI.h"
 #include "../rpi/RPiPlatform.h"
 
 enum {
@@ -61,8 +63,14 @@ enum {
 #define MAX_TRANSFER    (128 * 1024)
 #define MAX_NAMESPACES  4
 
-#define ADMIN_TIMEOUT_MS   5000
-#define IO_TIMEOUT_S       30
+#ifndef PIE_NVME_ADMIN_TIMEOUT_S
+#define PIE_NVME_ADMIN_TIMEOUT_S 5
+#endif
+#ifndef PIE_NVME_IO_TIMEOUT_S
+#define PIE_NVME_IO_TIMEOUT_S 30
+#endif
+#define ADMIN_TIMEOUT_MS   (PIE_NVME_ADMIN_TIMEOUT_S * 1000)
+#define IO_TIMEOUT_S       PIE_NVME_IO_TIMEOUT_S
 #define CLOSING_TOTAL_S    30
 #define CLOSING_COMMAND_S  15
 #define CLOSING_RESET_S    3
@@ -147,8 +155,8 @@ class PIENVMeController : public IOService
 		uint8_t phase;
 	};
 
-	RPiPCIDevice *pci;
-	IOMemoryMap *regsMap;
+	PIEPCIDevice *pci;
+	uint64_t regsSize;
 	uintptr_t regs;
 	uint32_t doorbellStride;
 	uint32_t readyTimeoutMs;
@@ -171,6 +179,8 @@ class PIENVMeController : public IOService
 	IOLock *cmdLock;
 	IOLock *lock;
 	bool useInterrupt;
+	bool messages;
+	volatile uint32_t interrupts;
 	IOWorkLoop *workLoop;
 	IOInterruptEventSource *intSource;
 	IONotifier *powerNotifier;
@@ -338,7 +348,7 @@ PIENVMeController::submit(struct Queue *q, struct NVMeCommand *cmd, uint32_t *re
 			    cmd->opcode, cmd->cid, fatal ? "lost: the controller stopped" : "timed out", rd32(NVME_CSTS));
 			return kIOReturnTimeout;
 		}
-		if (useInterrupt) {
+		if (useInterrupt && !messages) {
 			wr32(NVME_INTMC, 1);
 		}
 		uint64_t wake;
@@ -465,7 +475,7 @@ PIENVMeController::restart(void)
 	wr32(NVME_AQA, (uint32_t)(admin.size - 1) << 16 | (uint32_t)(admin.size - 1));
 	wr64(NVME_ASQ, admin.sqBus);
 	wr64(NVME_ACQ, admin.cqBus);
-	if (!useInterrupt) {
+	if (!useInterrupt && !messages) {
 		wr32(NVME_INTMS, 1);
 	}
 	running = true;
@@ -516,7 +526,10 @@ PIENVMeController::interruptOccurred(IOInterruptEventSource *source, int count)
 {
 	(void)source;
 	(void)count;
-	wr32(NVME_INTMS, 1);
+	interrupts++;
+	if (!messages) {
+		wr32(NVME_INTMS, 1);
+	}
 	IOLockLock(lock);
 	IOLockWakeup(lock, &admin, false);
 	IOLockWakeup(lock, &io, false);
@@ -643,17 +656,15 @@ PIENVMeController::start(IOService *provider)
 	if (!super::start(provider)) {
 		return false;
 	}
-	pci = OSDynamicCast(RPiPCIDevice, provider);
+	pci = OSDynamicCast(PIEPCIDevice, provider);
 	if (pci == NULL) {
 		return false;
 	}
-	int bar0 = pci->barIndex(0);
-	regsMap = bar0 >= 0 ? provider->mapDeviceMemoryWithIndex((unsigned)bar0, kIOMapInhibitCache) : NULL;
-	if (regsMap == NULL) {
+	regs = pci->mapMemory(0, false, &regsSize);
+	if (regs == 0) {
 		IOLog("NVMe: no BAR0\n");
 		return false;
 	}
-	regs = (uintptr_t)regsMap->getVirtualAddress();
 
 	uint64_t cap = rd64(NVME_CAP);
 	uint32_t vs = rd32(NVME_VS);
@@ -676,16 +687,18 @@ PIENVMeController::start(IOService *provider)
 	if (cmdLock == NULL || lock == NULL) {
 		return false;
 	}
+	IOOptionBits caching = provider->getProperty("dma-coherent") != NULL ? 0 : kIOMapWriteCombineCache;
+	mach_vm_address_t reach = pci->dmaMask() & ~(PAGE - 1ULL);
 	poolMem = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
-	    kIODirectionInOut | kIOMemoryPhysicallyContiguous | kIOMapWriteCombineCache, POOL_SIZE, 0x7ffff000ULL);
+	    kIODirectionInOut | kIOMemoryPhysicallyContiguous | caching, POOL_SIZE, reach);
 	bounceMem = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
-	    kIODirectionInOut | kIOMemoryPhysicallyContiguous, MAX_TRANSFER, 0x7ffff000ULL);
+	    kIODirectionInOut | kIOMemoryPhysicallyContiguous, MAX_TRANSFER, reach);
 	if (poolMem == NULL || bounceMem == NULL) {
 		IOLog("NVMe: no DMA memory\n");
 		return false;
 	}
 	poolMem->performOperation(kIOMemoryIncoherentIOFlush, 0, POOL_SIZE);
-	poolMap = poolMem->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapWriteCombineCache);
+	poolMap = poolMem->createMappingInTask(kernel_task, 0, kIOMapAnywhere | caching);
 	if (poolMap == NULL) {
 		return false;
 	}
@@ -714,7 +727,12 @@ PIENVMeController::start(IOService *provider)
 	wr32(NVME_AQA, (uint32_t)(qsize - 1) << 16 | (uint32_t)(qsize - 1));
 	wr64(NVME_ASQ, admin.sqBus);
 	wr64(NVME_ACQ, admin.cqBus);
-	wr32(NVME_INTMS, 1);
+	uint32_t irq = 1;
+	PE_parse_boot_argn("nvme_irq", &irq, sizeof(irq));
+	messages = irq && pci->enableMessages(1) == 0;
+	if (!messages) {
+		wr32(NVME_INTMS, 1);
+	}
 	wr32(NVME_CC, CC_IOCQES | CC_IOSQES | CC_EN);
 	if (!waitReady(true)) {
 		IOLog("NVMe: the controller does not become ready (CSTS 0x%08x)\n", rd32(NVME_CSTS));
@@ -722,16 +740,17 @@ PIENVMeController::start(IOService *provider)
 		return false;
 	}
 
-	uint32_t irq = 1;
-	PE_parse_boot_argn("nvme_irq", &irq, sizeof(irq));
 	if (irq) {
 		workLoop = IOWorkLoop::workLoop();
 		intSource = IOInterruptEventSource::interruptEventSource(this,
-		    OSMemberFunctionCast(IOInterruptEventAction, this, &PIENVMeController::interruptOccurred), provider, 0);
+		    OSMemberFunctionCast(IOInterruptEventAction, this, &PIENVMeController::interruptOccurred), provider,
+		    messages ? 1 : 0);
 		if (workLoop != NULL && intSource != NULL && workLoop->addEventSource(intSource) == kIOReturnSuccess) {
 			intSource->enable();
 			useInterrupt = true;
-			wr32(NVME_INTMC, 1);
+			if (!messages) {
+				wr32(NVME_INTMC, 1);
+			}
 		} else {
 			IOLog("NVMe: no interrupt; completions are polled\n");
 			OSSafeReleaseNULL(intSource);
@@ -771,7 +790,10 @@ PIENVMeController::start(IOService *provider)
 	IOLog("NVMe: %s (serial %s, firmware %s), NVMe %u.%u, %u namespace(s), %u-entry queues, %u KB per "
 	    "command, %s, %s\n", model, serial, firmware, vs >> 16, (vs >> 8) & 0xff, namespaces, qsize,
 	    maxTransfer / 1024, volatileCache ? "volatile write cache" : "no write cache",
-	    useInterrupt ? "INTx" : "polled");
+	    !useInterrupt ? "polled" : messages ? "message interrupts" : "INTx");
+	if (useInterrupt && interrupts == 0) {
+		IOLog("NVMe: %s: its interrupt does not come\n", model);
+	}
 	setProperty("Model", model);
 	setProperty("Serial Number", serial);
 	setProperty("Firmware Revision", firmware);
@@ -871,6 +893,10 @@ PIENVMeController::tearDown(void)
 	if (intSource != NULL) {
 		intSource->disable();
 		workLoop->removeEventSource(intSource);
+		OSSafeReleaseNULL(intSource);
+	}
+	if (messages) {
+		pci->disableMessages();
 	}
 }
 
@@ -893,7 +919,7 @@ PIENVMeController::free(void)
 	OSSafeReleaseNULL(poolMap);
 	OSSafeReleaseNULL(poolMem);
 	OSSafeReleaseNULL(bounceMem);
-	OSSafeReleaseNULL(regsMap);
+	PIEPCIDevice::unmapMemory(regs, regsSize);
 	if (lock != NULL) {
 		IOLockFree(lock);
 	}
@@ -934,6 +960,7 @@ PIENVMeNamespace::start(IOService *provider)
 		setProperty(kIOPropertyDeviceCharacteristicsKey, dev);
 		dev->release();
 	}
+	setProperty("nvme-namespace", nsid, 32);
 	setProperty(kIOMaximumBlockCountReadKey, controller->maxTransfer / blockSize, 64);
 	setProperty(kIOMaximumBlockCountWriteKey, controller->maxTransfer / blockSize, 64);
 	registerService();

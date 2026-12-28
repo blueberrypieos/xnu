@@ -1,0 +1,34 @@
+Description: Amounts of memory without the holes between RAM ranges
+ max_mem and sane_size leave out the DRAM holes. The page counts, limits and
+ cache sizes made from them then fit the RAM that the machine has.
+Author: The Blueberry Pie OS Authors
+Forwarded: not-needed
+Last-Update: 2026-12-25
+
+--- a/xnu/osfmk/arm64/arm_vm_init.c
++++ b/xnu/osfmk/arm64/arm_vm_init.c
+@@ -26,6 +26,7 @@
+  * @APPLE_OSREFERENCE_LICENSE_HEADER_END@
+  */
+ /* Modified 2026-11-01: Raspberry Pi 4 and 5 support (APSL 2.0 section 2.2(b)). */
++/* Modified 2026-12-25: amounts of memory without the holes between RAM ranges (APSL 2.0 section 2.2(b)). */
+ 
+ #include <mach_kdp.h>
+ #include <debug.h>
+@@ -2247,8 +2248,15 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+ 		flush_mmu_tlb();
+ 	}
+ 
+-	sane_size = mem_size - (avail_start - gPhysBase);
+ 	max_mem = mem_size;
++	for (unsigned int i = 0; i < gDramHoleCount; i++) {
++		uint64_t hole = MAX((uint64_t)gDramHoles[i].base, (uint64_t)gPhysBase);
++		uint64_t hole_end = MIN((uint64_t)gDramHoles[i].base + gDramHoles[i].size, (uint64_t)gPhysBase + mem_size);
++		if (hole_end > hole) {
++			max_mem -= hole_end - hole;
++		}
++	}
++	sane_size = max_mem - (avail_start - gPhysBase);
+ 	vm_kernel_slid_base = segLOWESTTEXT;
+ 	// vm_kernel_slide is set by arm_init()->arm_slide_rebase_and_sign_image()
+ 	vm_kernel_stext = segTEXTB;

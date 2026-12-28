@@ -71,6 +71,14 @@ _pie_sdio_vendor
 _pie_sdio_device
 _pie_sdio_block_size
 _pie_sdio_function
+_pie_pci_read32
+_pie_pci_write32
+_pie_pci_find_capability
+_pie_pci_memory_index
+_pie_pci_map_memory
+_pie_pci_unmap_memory
+_pie_pci_enable_messages
+_pie_pci_disable_messages
 _evdev_alloc
 _evdev_free
 _evdev_set_name

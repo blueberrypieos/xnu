@@ -1,0 +1,182 @@
+Description: Arm servers and virtual machines
+ A 16550 serial port may have registers of one byte. Physical addresses have
+ 48 bits. The time limits of locks and the like are in ticks of 24 MHz: on a
+ board with HAS_PIE_FAST_COUNTER they are scaled by the counter's frequency,
+ and are 8 times as long, as a hypervisor can stop a processor. A board with
+ PIE_NO_PCI_XHCI has no driver for USB controllers on PCI.
+Author: The Blueberry Pie OS Authors
+Forwarded: not-needed
+Last-Update: 2026-12-25
+
+--- a/xnu/iokit/KernelConfigTables.cpp
++++ b/xnu/iokit/KernelConfigTables.cpp
+@@ -43,6 +43,7 @@
+ /* Modified 2026-12-07: Manage H700 graphics power and clocks (APSL 2.0 section 2.2(b)). */
+ /* Modified 2026-12-25: neutral names for PCI functions (APSL 2.0 section 2.2(b)). */
+ /* Modified 2026-12-25: PIE machines in files of their own (APSL 2.0 section 2.2(b)). */
++/* Modified 2026-12-25: a board can leave out USB controllers on PCI (APSL 2.0 section 2.2(b)). */
+ /*
+  * NOTICE: This file was modified by SPARTA, Inc. in 2005 to introduce
+  * support for mandatory and extensible security protections.  This notice
+@@ -213,7 +214,7 @@ const char * gIOKernelConfigTables =
+     "     'IONameMatch'     = ('brcm,bcm2711-pcie', 'brcm,bcm2712-pcie');"
+     "   },"
+ #endif
+-#if !CONFIG_H700
++#if !CONFIG_H700 && !PIE_NO_PCI_XHCI
+     "   {"
+     "     'IOClass'         = XHCIController;"
+     "     'IOProviderClass' = PIEPCIDevice;"
+--- a/xnu/osfmk/arm64/machine_routines.c
++++ b/xnu/osfmk/arm64/machine_routines.c
+@@ -27,6 +27,7 @@
+  */
+ /* Modified 2026-11-01: Raspberry Pi 4 and 5 support (APSL 2.0 section 2.2(b)). */
+ /* Modified 2026-11-18: Rockchip RK3566 support (APSL 2.0 section 2.2(b)). */
++/* Modified 2026-12-25: time limits for fast counters (APSL 2.0 section 2.2(b)). */
+ 
+ #include <arm64/machine_machdep.h>
+ #include <arm64/proc_reg.h>
+@@ -734,6 +735,10 @@ ml_init_lock_timeout(void)
+ 		os_atomic_store(&MutexSpin, mtx_abstime, relaxed);
+ 	} else {
+ 		mtx_abstime = os_atomic_load(&MutexSpin, relaxed);
++#if HAS_PIE_FAST_COUNTER
++		nanoseconds_to_absolutetime(10 * NSEC_PER_USEC, &mtx_abstime);
++		os_atomic_store(&MutexSpin, mtx_abstime, relaxed);
++#endif
+ 	}
+ 
+ 	low_MutexSpin = os_atomic_load(&MutexSpin, relaxed);
+--- a/xnu/osfmk/arm64/proc_reg.h
++++ b/xnu/osfmk/arm64/proc_reg.h
+@@ -28,6 +28,7 @@
+ /* Modified 2026-11-01: Raspberry Pi 4 and 5 support (APSL 2.0 section 2.2(b)). */
+ /* Modified 2026-11-18: Rockchip RK3566 support (APSL 2.0 section 2.2(b)). */
+ /* Modified 2026-12-03: H700 platform support (APSL 2.0 section 2.2(b)). */
++/* Modified 2026-12-25: 48-bit physical addresses (APSL 2.0 section 2.2(b)). */
+ /*
+  * @OSF_COPYRIGHT@
+  */
+@@ -1144,7 +1145,9 @@
+ #define T1SZ_BOOT T0SZ_BOOT
+ #endif /* HAS_ARM_INDEPENDENT_TNSZ */
+ 
+-#if __ARM_42BIT_PA_SPACE__
++#if __ARM_48BIT_PA_SPACE__
++#define TCR_IPS_VALUE TCR_IPS_48BITS
++#elif __ARM_42BIT_PA_SPACE__
+ #define TCR_IPS_VALUE TCR_IPS_42BITS
+ #else /* !__ARM_42BIT_PA_SPACE__ */
+ #define TCR_IPS_VALUE TCR_IPS_40BITS
+--- a/xnu/osfmk/kern/machine.c
++++ b/xnu/osfmk/kern/machine.c
+@@ -25,6 +25,7 @@
+  *
+  * @APPLE_OSREFERENCE_LICENSE_HEADER_END@
+  */
++/* Modified 2026-12-25: time limits for fast counters (APSL 2.0 section 2.2(b)). */
+ /*
+  * @OSF_COPYRIGHT@
+  */
+@@ -1663,6 +1664,16 @@ machine_timeout_init_with_suffix(const struct machine_timeout_spec *spec, char c
+ 			timeout = 1;
+ 		}
+ 	}
++#if HAS_PIE_FAST_COUNTER
++	if (!found && spec->unit_scale == MACHINE_TIMEOUT_UNIT_TIMEBASE) {
++		uint64_t mhz = __builtin_arm_rsr64("CNTFRQ_EL0") / 1000000;
++		if (os_mul_overflow(timeout, 8 * MAX(mhz, 24), &timeout)) {
++			timeout = UINT64_MAX;
++		} else {
++			timeout /= 24;
++		}
++	}
++#endif
+ 
+ 	if (os_mul_overflow(timeout, scale, &timeout)) {
+ 		timeout = UINT64_MAX;         // clamp
+--- a/xnu/pexpert/arm/pe_serial.c
++++ b/xnu/pexpert/arm/pe_serial.c
+@@ -15,6 +15,7 @@
+  */
+ /* Modified 2026-11-01: Raspberry Pi 4 and 5 support (APSL 2.0 section 2.2(b)). */
+ /* Modified 2026-11-18: Rockchip RK3566 support (APSL 2.0 section 2.2(b)). */
++/* Modified 2026-12-25: serial ports with registers of one byte (APSL 2.0 section 2.2(b)). */
+ /*
+  * This file contains Original Code and/or Modifications of Original Code
+  * as defined in and that are subject to the Apple Public Source License
+@@ -762,29 +763,48 @@ pl011_uart_setup(const DeviceTreeNode *const devicetree_node)
+ 
+ static vm_offset_t dw8250_base;
+ static uint32_t dw8250_shift;
++static bool dw8250_bytes;
++
++static uint32_t
++dw8250_read(uint32_t reg)
++{
++	vm_offset_t va = dw8250_base + (reg << dw8250_shift);
++	return dw8250_bytes ? ml_io_read8(va) : ml_io_read32(va);
++}
++
++static void
++dw8250_write(uint32_t reg, uint8_t v)
++{
++	vm_offset_t va = dw8250_base + (reg << dw8250_shift);
++	if (dw8250_bytes) {
++		ml_io_write8(va, v);
++	} else {
++		ml_io_write32(va, v);
++	}
++}
+ 
+ static unsigned int
+ dw8250_uart_transmit_ready(void)
+ {
+-	return ml_io_read32(dw8250_base + (DW8250_LSR << dw8250_shift)) & DW8250_LSR_THRE;
++	return dw8250_read(DW8250_LSR) & DW8250_LSR_THRE;
+ }
+ 
+ static void
+ dw8250_uart_transmit_data(uint8_t c)
+ {
+-	ml_io_write32(dw8250_base + (DW8250_THR << dw8250_shift), c);
++	dw8250_write(DW8250_THR, c);
+ }
+ 
+ static unsigned int
+ dw8250_uart_receive_ready(void)
+ {
+-	return ml_io_read32(dw8250_base + (DW8250_LSR << dw8250_shift)) & DW8250_LSR_DR;
++	return dw8250_read(DW8250_LSR) & DW8250_LSR_DR;
+ }
+ 
+ static uint8_t
+ dw8250_uart_receive_data(void)
+ {
+-	return (uint8_t)ml_io_read32(dw8250_base + (DW8250_RBR << dw8250_shift));
++	return (uint8_t)dw8250_read(DW8250_RBR);
+ }
+ 
+ static void
+@@ -820,6 +840,12 @@ dw8250_uart_setup(const DeviceTreeNode *const devicetree_node)
+ 	    shift_size == sizeof(*shift)) {
+ 		dw8250_shift = OSSwapBigToHostInt32(*shift);
+ 	}
++	const uint32_t *width;
++	unsigned int width_size;
++	if (SecureDTGetProperty(devicetree_node, "reg-io-width", (const void **)&width, &width_size) == kSuccess &&
++	    width_size == sizeof(*width)) {
++		dw8250_bytes = OSSwapBigToHostInt32(*width) == 1;
++	}
+ 	const vm_offset_t soc_base_phys = pe_arm_get_soc_base_phys();
+ 	dw8250_base = ml_io_map(soc_base_phys + reg->block_offset, reg->block_size);
+ 	register_serial_functions(&dw8250_uart_serial_functions);
+@@ -1004,6 +1030,7 @@ static const struct {
+ #endif // PL011_UART
+ #ifdef DW8250_UART
+ 	{ .compatible = "snps,dw-apb-uart", .setup = dw8250_uart_setup },
++	{ .compatible = "ns16550a", .setup = dw8250_uart_setup },
+ #endif // DW8250_UART
+ };
+ 

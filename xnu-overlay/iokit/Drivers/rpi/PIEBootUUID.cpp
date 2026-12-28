@@ -36,6 +36,7 @@ class PIEBootUUID : public IOService
 
 	bool probe(IOMedia *media);
 	void announceLocked(void);
+	static void search(void *target, wait_result_t result);
 	static bool published(void *target, void *refCon, IOService *service, IONotifier *notifier);
 	static bool clientPublished(void *target, void *refCon, IOService *service, IONotifier *notifier);
 
@@ -104,7 +105,13 @@ PIEBootUUID::published(void *target, void *refCon, IOService *service, IONotifie
 		return true;
 	}
 	IOLockLock(self->lock);
-	if (self->root == NULL && self->probe(media)) {
+	bool found = self->root != NULL;
+	IOLockUnlock(self->lock);
+	if (found || !self->probe(media)) {
+		return true;
+	}
+	IOLockLock(self->lock);
+	if (self->root == NULL) {
 		media->retain();
 		self->root = media;
 		self->announceLocked();
@@ -127,6 +134,17 @@ PIEBootUUID::clientPublished(void *target, void *refCon, IOService *service, ION
 	return true;
 }
 
+void
+PIEBootUUID::search(void *target, wait_result_t result)
+{
+	(void)result;
+	PIEBootUUID *self = (PIEBootUUID *)target;
+	self->notifier = addMatchingNotification(gIOFirstPublishNotification, serviceMatching("IOMedia"),
+	    &PIEBootUUID::published, self, NULL, 0);
+	self->release();
+	thread_terminate(current_thread());
+}
+
 bool
 PIEBootUUID::start(IOService *provider)
 {
@@ -144,7 +162,16 @@ PIEBootUUID::start(IOService *provider)
 	}
 	clientNotifier = addMatchingNotification(gIOFirstPublishNotification, serviceMatching("IOMediaBSDClient"),
 	    &PIEBootUUID::clientPublished, this, NULL, 0);
-	notifier = addMatchingNotification(gIOFirstPublishNotification, serviceMatching("IOMedia"),
-	    &PIEBootUUID::published, this, NULL, 0);
-	return clientNotifier != NULL && notifier != NULL;
+	thread_t thread;
+	retain();
+	if (clientNotifier == NULL || kernel_thread_start(&PIEBootUUID::search, this, &thread) != KERN_SUCCESS) {
+		if (clientNotifier != NULL) {
+			clientNotifier->remove();
+			clientNotifier = NULL;
+		}
+		release();
+		return false;
+	}
+	thread_deallocate(thread);
+	return true;
 }

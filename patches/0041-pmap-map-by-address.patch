@@ -1,0 +1,28 @@
+Description: Map device memory at any physical address
+ pmap_map enters each page by its physical address. A page number has 32
+ bits, which end at 64 TB with 16 KB pages.
+Author: The Blueberry Pie OS Authors
+Forwarded: not-needed
+Last-Update: 2026-12-25
+
+--- a/xnu/osfmk/arm/pmap/pmap.c
++++ b/xnu/osfmk/arm/pmap/pmap.c
+@@ -27,6 +27,7 @@
+  */
+ /* Modified 2026-11-01: Raspberry Pi 4 and 5 support (APSL 2.0 section 2.2(b)). */
+ /* Modified 2026-11-18: a kext's first executable segment, whose table entries change, flushes the whole TLB (APSL 2.0 section 2.2(b)). */
++/* Modified 2026-12-25: map device memory by its physical address (APSL 2.0 section 2.2(b)). */
+ #include <string.h>
+ #include <stdlib.h>
+ #include <mach_assert.h>
+@@ -1877,8 +1878,8 @@ pmap_map(
+ 
+ 	ps = PAGE_SIZE;
+ 	while (start < end) {
+-		kr = pmap_enter(kernel_pmap, virt, (ppnum_t)atop(start),
+-		    prot, VM_PROT_NONE, flags, FALSE, PMAP_MAPPING_TYPE_INFER);
++		kr = pmap_enter_addr(kernel_pmap, virt, start,
++		    prot, VM_PROT_NONE, flags, FALSE);
+ 
+ 		if (kr != KERN_SUCCESS) {
+ 			panic("%s: failed pmap_enter, "

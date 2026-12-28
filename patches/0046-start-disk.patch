@@ -1,0 +1,620 @@
+Description: Take the root pool from the disk that the boot loader started from
+ Two disks written from one image, or a disk and a copy of it, have the same
+ partition UUIDs and pool name, and often the same pool GUID. The loader
+ passes on the PCI function of its own disk. The pool of that disk is
+ imported. Only when it lacks a vdev are the other disks looked at, and only
+ the vdevs that it asks for are taken, as pie/start_pool.h has it. The import
+ opens only these, and only the same disk or partition that the label was read
+ from. When the start disk has no such pool, does not appear for 300 s, or its
+ pool still cannot be imported 300 s after the first failure, the pools on the
+ other disks are tried, each as a whole. When two disks have the same vdev, it
+ is taken from all disks as before. The console says so, and names each vdev
+ that is taken from another disk or left out. For a mirror whose other disk
+ does not answer, the start waits until that disk's driver gives up. All disks
+ are searched as before when the loader does not name a disk, and when rd= or
+ rootdev= names a device.
+Author: The Blueberry Pie OS Authors
+Forwarded: not-needed
+Last-Update: 2026-12-27
+
+--- a/src/openzfs/include/os/macos/zfs/sys/ldi_impl_osx.h
++++ b/src/openzfs/include/os/macos/zfs/sys/ldi_impl_osx.h
+@@ -18,6 +18,7 @@
+  *
+  * CDDL HEADER END
+  */
++/* Modified 2026-12-27 by The Blueberry Pie OS Authors: tell the number of an open medium (CDDL-1.0 section 3.3). */
+ /*
+  * Copyright (c) 1994, 2010, Oracle and/or its affiliates. All rights reserved.
+  */
+@@ -127,6 +128,7 @@ int handle_alloc_ioservice(struct ldi_handle *);
+ int handle_remove_notifier(struct ldi_handle *);
+ int handle_set_wce_iokit(struct ldi_handle *, int *);
+ int handle_get_size_iokit(struct ldi_handle *, uint64_t *);
++uint64_t handle_get_media_id_iokit(struct ldi_handle *);
+ int handle_get_dev_path_iokit(struct ldi_handle *lh,
+     char *path, int len);
+ int handle_get_media_info_iokit(struct ldi_handle *,
+--- a/src/openzfs/module/os/macos/zfs/ldi_iokit.cpp
++++ b/src/openzfs/module/os/macos/zfs/ldi_iokit.cpp
+@@ -18,6 +18,7 @@
+  *
+  * CDDL HEADER END
+  */
++/* Modified 2026-12-27 by The Blueberry Pie OS Authors: tell the number of an open medium (CDDL-1.0 section 3.3). */
+ /*
+  * Copyright (c) 1994, 2010, Oracle and/or its affiliates. All rights reserved.
+  */
+@@ -333,6 +334,14 @@ handle_open_iokit(struct ldi_handle *lhp, IOMedia *media)
+ 	return (0);
+ }
+ 
++/* The registry's number of an open medium, or 0. */
++uint64_t
++handle_get_media_id_iokit(struct ldi_handle *lhp)
++{
++	return (lhp->lh_type == LDI_TYPE_IOKIT && LH_MEDIA(lhp) != NULL ?
++	    LH_MEDIA(lhp)->getRegistryEntryID() : 0);
++}
++
+ int
+ handle_get_size_iokit(struct ldi_handle *lhp, uint64_t *dev_size)
+ {
+--- a/src/openzfs/module/os/macos/zfs/vdev_disk.c
++++ b/src/openzfs/module/os/macos/zfs/vdev_disk.c
+@@ -18,6 +18,7 @@
+  *
+  * CDDL HEADER END
+  */
++/* Modified 2026-12-27 by The Blueberry Pie OS Authors: a disk that the start pool is not imported from is closed again (CDDL-1.0 section 3.3). */
+ /*
+  * Based on Apple MacZFS source code
+  * Copyright (c) 2014,2016 by Jorgen Lundman. All rights reserved.
+@@ -58,6 +59,8 @@ static void vdev_disk_close(vdev_t *);
+ 
+ extern unsigned int spl_split_stack_below;
+ 
++extern int zfs_boot_refuses(ldi_handle_t);
++
+ extern uint64_t zfs_iokit_sync_paranoia;
+ 
+ typedef struct vdev_disk_ldi_cb {
+@@ -286,6 +289,13 @@ vdev_disk_open(vdev_t *vd, uint64_t *psize, uint64_t *max_psize,
+ 			    kcred, &dvd->vd_lh, zfs_li);
+ 	}
+ 
++	if (error == 0 && vd->vdev_aux == NULL &&
++	    zfs_boot_refuses(dvd->vd_lh)) {
++		(void) ldi_close(dvd->vd_lh, spa_mode(spa), kcred);
++		dvd->vd_lh = NULL;
++		error = SET_ERROR(ENXIO);
++	}
++
+ 	if (error) {
+ 		vd->vdev_stat.vs_aux = VDEV_AUX_OPEN_FAILED;
+ 		vdev_dbgmsg(vd, "vdev_disk_open: failed to open [error=%d]",
+--- a/src/openzfs/module/os/macos/zfs/zfs_boot.cpp
++++ b/src/openzfs/module/os/macos/zfs/zfs_boot.cpp
+@@ -18,6 +18,7 @@
+  *
+  * CDDL HEADER END
+  */
++/* Modified 2026-12-25 by The Blueberry Pie OS Authors: the root pool is the one on the disk that the boot loader was started from, if the loader tells and that disk has one (CDDL-1.0 section 3.3). */
+ /* Modified 2026-12-20 by The Blueberry Pie OS Authors: a protected trial root needs pie_watchdog=1 or none, and an armed watchdog, else bootfs boots (CDDL-1.0 section 3.3). */
+ /* Modified 2026-11-28 by The Blueberry Pie OS Authors: select one validated per-boot root and keep bootfs (CDDL-1.0 section 3.3). */
+ /* Modified 2026-11-14 by The Blueberry Pie OS Authors: only zfs_boot= names the pool to import for the root, not rd= or rootdev=, and a pool without bootfs says so (CDDL-1.0 section 3.3). */
+@@ -83,6 +84,7 @@
+  */
+ 
+ #include <sys/types.h>
++#include <pie/start_disk.h>
+ #include <pie/trial_boot.h>
+ #include <pie/watchdog.h>
+ #include <IOKit/IOLib.h>
+@@ -116,13 +118,20 @@ extern "C" {
+ #include <sys/zvol.h>
+ #include <sys/zvol_impl.h>
+ #include <sys/nvpair.h>
++#include <sys/ldi_impl_osx.h>
+ 
+ int dsl_dsobj_to_dsname(char *pname, uint64_t obj, char *buf);
+ 
+ } /* extern "C" */
+ 
++#include <pie/start_pool.h>
++
+ static taskq_t *zfs_boot_taskq;
+ 
++/* There when the start disk is known, and the pool while it is imported. */
++static IOLock *zfs_boot_open_lock;
++static const struct pie_start_pool *zfs_boot_open_pool;
++
+ #include <sys/zvolIO.h>
+ #include <sys/ZFSPool.h>
+ #include <sys/ZFSDatasetScheme.h>
+@@ -192,6 +201,12 @@ typedef struct pool_list {
+ 	OSSet			*new_disks;
+ 	OSSet			*disks;
+ 	OSSet			*deferred_disks;
++	OSSet			*other_disks;	/* not on the start disk */
++	struct pie_start_disk	start;
++	struct pie_start_pool	start_pool;
++	boolean_t		start_known;	/* start is in force */
++	boolean_t		start_settled;	/* its partitions are known */
++	boolean_t		start_told;
+ 	kmutex_t		lock;
+ 	kcondvar_t		cv;
+ 	IOService		*zfs_hl;
+@@ -1125,6 +1140,215 @@ error:
+ 	return (-1);
+ }
+ 
++DSTATIC void
++zfs_boot_free_configs(pool_list_t *pools)
++{
++	pool_entry_t *pe, *penext;
++	vdev_entry_t *ve, *venext;
++	config_entry_t *ce, *cenext;
++	name_entry_t *ne, *nenext;
++
++	/* Clear the pool config list */
++	for (pe = pools->pools; pe != NULL; pe = penext) {
++		/* Clear the vdev list */
++		penext = pe->pe_next;
++		for (ve = pe->pe_vdevs; ve != NULL; ve = venext) {
++			/* Clear the vdev config list */
++			venext = ve->ve_next;
++			for (ce = ve->ve_configs; ce != NULL; ce = cenext) {
++				cenext = ce->ce_next;
++				if (ce->ce_config)
++					nvlist_free(ce->ce_config);
++				kmem_free(ce, sizeof (config_entry_t));
++			}
++			kmem_free(ve, sizeof (vdev_entry_t));
++		}
++		kmem_free(pe, sizeof (pool_entry_t));
++	}
++	pools->pools = 0;
++
++	/* Clear the vdev name list */
++	for (ne = pools->names; ne != NULL; ne = nenext) {
++		nenext = ne->ne_next;
++		if (ne->ne_name)
++			spa_strfree(ne->ne_name);
++		kmem_free(ne, sizeof (name_entry_t));
++	}
++	pools->names = 0;
++}
++
++/*
++ * Whether media is on the disk that the boot loader was started from.
++ */
++DSTATIC bool
++zfs_boot_on_start_disk(const pool_list_t *pools, IOMedia *media)
++{
++	IORegistryEntry *entry, *parent;
++	OSNumber *number;
++	uint32_t nsid = 0, segment = 0;
++	bool found;
++
++	media->retain();
++	for (entry = media; entry != NULL; entry = parent) {
++		number = OSDynamicCast(OSNumber,
++		    entry->getProperty("nvme-namespace"));
++		if (number != NULL)
++			nsid = number->unsigned32BitValue();
++		number = OSDynamicCast(OSNumber,
++		    entry->getProperty("pci-segment"));
++		if (number != NULL)
++			segment = number->unsigned32BitValue();
++		number = OSDynamicCast(OSNumber,
++		    entry->getProperty("pci-location"));
++		if (number != NULL) {
++			found = pie_start_disk_is(&pools->start, segment,
++			    number->unsigned32BitValue(), nsid);
++			entry->release();
++			return (found);
++		}
++		parent = entry->copyParentEntry(gIOServicePlane);
++		entry->release();
++	}
++	return (false);
++}
++
++/*
++ * Add a vdev label with the pool's name to those that the root pool is made
++ * from. Takes config.
++ */
++DSTATIC void
++zfs_boot_add_label(pool_list_t *pools, const char *path, uint64_t media,
++    int num_labels, nvlist_t *config, bool own)
++{
++	struct pie_pool_label *label;
++	uint64_t state;
++
++	if (nvlist_lookup_uint64(config, ZPOOL_CONFIG_POOL_STATE,
++	    &state) != 0 || state == POOL_STATE_DESTROYED) {
++		nvlist_free(config);
++		return;
++	}
++	label = (struct pie_pool_label *)kmem_zalloc(sizeof (*label),
++	    KM_SLEEP);
++	label->config = config;
++	label->path = spa_strdup(path);
++	label->media = media;
++	label->num_labels = num_labels;
++	label->own = own;
++	pie_start_pool_add(&pools->start_pool, label);
++}
++
++DSTATIC void
++zfs_boot_free_labels(pool_list_t *pools)
++{
++	struct pie_pool_label *label;
++
++	while ((label = pools->start_pool.labels) != NULL) {
++		pools->start_pool.labels = label->next;
++		nvlist_free(label->config);
++		nvlist_free(label->pool);
++		spa_strfree(label->path);
++		kmem_free(label, sizeof (*label));
++	}
++}
++
++/*
++ * From now on, open only the disks of this pool that are taken; or with NULL,
++ * every disk.
++ */
++DSTATIC void
++zfs_boot_open_only(const struct pie_start_pool *pool)
++{
++	if (zfs_boot_open_lock == NULL)
++		return;
++	IOLockLock(zfs_boot_open_lock);
++	zfs_boot_open_pool = pool;
++	IOLockUnlock(zfs_boot_open_lock);
++}
++
++/*
++ * Whether an open disk is not one of those that the pool of the start disk is
++ * imported from.
++ */
++extern "C" int
++zfs_boot_refuses(ldi_handle_t handle)
++{
++	int refuses;
++
++	if (zfs_boot_open_lock == NULL)
++		return (0);
++	IOLockLock(zfs_boot_open_lock);
++	refuses = zfs_boot_open_pool != NULL &&
++	    pie_start_pool_refuses(zfs_boot_open_pool,
++	    handle_get_media_id_iokit((struct ldi_handle *)handle));
++	IOLockUnlock(zfs_boot_open_lock);
++	return (refuses);
++}
++
++/*
++ * Called with the lock held, when all disks in the list are probed: choose
++ * what to import, and add the other disks to the list when they are wanted.
++ * Returns true if there is something to import.
++ */
++DSTATIC bool
++zfs_boot_choose(pool_list_t *pools)
++{
++	struct pie_start_pool *sp = &pools->start_pool;
++	struct pie_pool_label *label;
++	nvlist_t *config;
++	int next;
++
++	next = pie_start_pool_next(sp, ddi_get_lbolt() / hz,
++	    pools->start_settled);
++	if (sp->twice && !pools->start_told) {
++		printf("ZFS: two disks have the same part of the pool %s; "
++		    "choosing from all disks, as without a start disk. Remove "
++		    "the copy\n", pools->pool_name);
++		pools->start_told = B_TRUE;
++	}
++	if (sp->lost && !pools->start_told) {
++		for (label = sp->labels; label != NULL && !label->own;
++		    label = label->next)
++			;
++		printf("ZFS: %s pool %s on the disk at PCI %u:%u:%u.%u that "
++		    "the system was started from; looking on all disks\n",
++		    label != NULL ? "cannot import the" : "no",
++		    pools->pool_name, pools->start.segment,
++		    pools->start.location >> 16,
++		    pools->start.location >> 8 & 0xff,
++		    pools->start.location & 0xff);
++		pools->start_told = B_TRUE;
++	}
++	if (next == PIE_POOL_LOOK) {
++		pools->disks->merge(pools->other_disks);
++		pools->other_disks->flushCollection();
++	}
++	if (next != PIE_POOL_IMPORT)
++		return (false);
++
++	zfs_boot_free_configs(pools);
++	for (label = sp->labels; label != NULL; label = label->next) {
++		if (!label->taken) {
++			if (!label->own && !(label->told & 1))
++				printf("ZFS: pool %s: leaving out %s, not a "
++				    "part of the pool of %s\n",
++				    pools->pool_name, label->path,
++				    sp->first->path);
++			label->told |= label->own ? 0 : 1;
++			continue;
++		}
++		if (!label->own && !(label->told & 2)) {
++			printf("ZFS: pool %s: taking %s, on another disk\n",
++			    pools->pool_name, label->path);
++			label->told |= 2;
++		}
++		if (nvlist_dup(label->config, &config, 0) == 0)
++			(void) zfs_boot_add_config(pools, label->path, 1,
++			    label->num_labels, config);
++	}
++	return (true);
++}
++
+ DSTATIC bool
+ zfs_boot_probe_media(void* target, void* refCon,
+     IOService* newService, __unused IONotifier* notifier)
+@@ -1169,7 +1393,8 @@ zfs_boot_probe_media(void* target, void* refCon,
+ 	}
+ 
+ 	isLeaf = media->getProperty(kIOMediaLeafKey);
+-	if (isLeaf != kOSBooleanTrue) {
++	if (isLeaf != kOSBooleanTrue &&
++	    !(pools->start_known && media->isWhole())) {
+ 		dprintf("%s skipping non-leaf\n", __func__);
+ 		goto out;
+ 	}
+@@ -1232,6 +1457,7 @@ zfs_boot_probe_disk(pool_list_t *pools, IOMedia *media)
+ 	int num_labels, err, len = 0;
+ 	nvlist_t *config;
+ 	boolean_t matched = B_FALSE;
++	bool own = false;
+ 
+ 	dprintf("%s: with %s media\n", __func__,
+ 	    (media ? "valid" : "missing"));
+@@ -1255,8 +1481,17 @@ zfs_boot_probe_disk(pool_list_t *pools, IOMedia *media)
+ 		return (false);
+ 	}
+ 
+-	if (media->isWhole() &&
+-	    media->waitQuiet(5ULL * NSEC_PER_SEC) != kIOReturnSuccess) {
++	if (pools->start_known) {
++		own = zfs_boot_on_start_disk(pools, media);
++		if (!own && !pools->start_pool.look) {
++			pools->other_disks->setObject(media);
++			return (false);
++		}
++	}
++
++	if (media->isWhole() && (pools->start_known && !own ?
++	    media->getBusyState() != 0 :
++	    media->waitQuiet(5ULL * NSEC_PER_SEC) != kIOReturnSuccess)) {
+ 		dprintf("%s matching not settled, probing later\n", __func__);
+ 		mutex_enter(&pools->lock);
+ 		if (pools->terminating == ZFS_BOOT_ACTIVE) {
+@@ -1265,14 +1500,19 @@ zfs_boot_probe_disk(pool_list_t *pools, IOMedia *media)
+ 		mutex_exit(&pools->lock);
+ 		return (false);
+ 	}
++	if (media->isWhole() && own)
++		pools->start_settled = B_TRUE;
+ 	if (media->getProperty(kIOMediaLeafKey) != kOSBooleanTrue) {
+ 		dprintf("%s skipping non-leaf\n", __func__);
+ 		return (false);
+ 	}
+ 
+-	/* Try to get a UUID from the media */
++	/*
++	 * Try to get a UUID from the media. A copy of the start disk has the
++	 * same UUIDs, so there the path is the disk's name.
++	 */
+ 	uuid = OSDynamicCast(OSString, media->getProperty(kIOMediaUUIDKey));
+-	if (uuid && uuid->getLength() != 0) {
++	if (uuid && uuid->getLength() != 0 && !pools->start_known) {
+ 		/* Allocate room for prefix, UUID, and null terminator */
+ 		len = (strlen(prefix) + uuid->getLength()) + 1;
+ 
+@@ -1345,6 +1585,12 @@ zfs_boot_probe_disk(pool_list_t *pools, IOMedia *media)
+ 		goto out;
+ 	}
+ 
++	if (pools->start_known) {
++		zfs_boot_add_label(pools, path,
++		    media->getRegistryEntryID(), num_labels, config, own);
++		goto out;
++	}
++
+ 	/*
+ 	 * Add this config to the pool list.
+ 	 * Always assigns order 1 since all disks are
+@@ -1368,10 +1614,6 @@ out:
+ DSTATIC void
+ zfs_boot_free()
+ {
+-	pool_entry_t *pe, *penext;
+-	vdev_entry_t *ve, *venext;
+-	config_entry_t *ce, *cenext;
+-	name_entry_t *ne, *nenext;
+ 	pool_list_t *pools = zfs_boot_pool_list;
+ 
+ 	/* Verify pool list can be cast */
+@@ -1405,6 +1647,7 @@ zfs_boot_free()
+ 		pools->deferred_disks->release();
+ 		pools->deferred_disks = 0;
+ 	}
++	OSSafeReleaseNULL(pools->other_disks);
+ 
+ 	/* Clear the zfs IOService handle */
+ 	if (pools->zfs_hl) {
+@@ -1417,33 +1660,8 @@ zfs_boot_free()
+ 		pools->pool_name = 0;
+ 	}
+ 
+-	/* Clear the pool config list */
+-	for (pe = pools->pools; pe != NULL; pe = penext) {
+-		/* Clear the vdev list */
+-		penext = pe->pe_next;
+-		for (ve = pe->pe_vdevs; ve != NULL; ve = venext) {
+-			/* Clear the vdev config list */
+-			venext = ve->ve_next;
+-			for (ce = ve->ve_configs; ce != NULL; ce = cenext) {
+-				cenext = ce->ce_next;
+-				if (ce->ce_config)
+-					nvlist_free(ce->ce_config);
+-				kmem_free(ce, sizeof (config_entry_t));
+-			}
+-			kmem_free(ve, sizeof (vdev_entry_t));
+-		}
+-		kmem_free(pe, sizeof (pool_entry_t));
+-	}
+-	pools->pools = 0;
+-
+-	/* Clear the vdev name list */
+-	for (ne = pools->names; ne != NULL; ne = nenext) {
+-		nenext = ne->ne_next;
+-		if (ne->ne_name)
+-			spa_strfree(ne->ne_name);
+-		kmem_free(ne, sizeof (name_entry_t));
+-	}
+-	pools->names = 0;
++	zfs_boot_free_configs(pools);
++	zfs_boot_free_labels(pools);
+ 
+ 	/* Finally, free the pool list struct */
+ 	kmem_free(pools, sizeof (pool_list_t));
+@@ -1843,7 +2061,7 @@ zfs_boot_import_thread(void *arg)
+ 		}
+ 
+ 		/* Check for work */
+-		if (pools->disks->getCount() == 0) {
++		if (pools->disks->getCount() == 0 && !pools->start_known) {
+ 			dprintf("%s no disks to check\n", __func__);
+ 			goto next_locked;
+ 		}
+@@ -1926,9 +2144,14 @@ zfs_boot_import_thread(void *arg)
+ 			dprintf("%s more disks available, looping\n", __func__);
+ 			continue;
+ 		}
++		if (pools->start_known && !zfs_boot_choose(pools))
++			goto next_locked;
+ 		/* Release pool list lock */
+ 		mutex_exit(&pools->lock);
+ 
++		if (pools->start_known)
++			zfs_boot_open_only(&pools->start_pool);
++
+ 		/* Generate a list of pool configs to import */
+ 		configs = zfs_boot_get_configs(pools, B_TRUE);
+ 
+@@ -1966,11 +2189,16 @@ zfs_boot_import_thread(void *arg)
+ 			newnv = spa_tryimport(nv);
+ 			nvlist_free(nv);
+ 			nv = 0;
++			if (newnv && pools->start_known &&
++			    pie_start_pool_learn(&pools->start_pool, newnv)) {
++				nvlist_free(newnv);
++				newnv = 0;
++			}
+ 			if (newnv) {
+ 				dprintf("%s newnv: %p\n", __func__, newnv);
+ 
+ 				/* Stop probing disks */
+-				if (pools->notifier)
++				if (pools->notifier && !pools->start_known)
+ 					pools->notifier->disable();
+ 
+ 				/* Do import */
+@@ -1997,13 +2225,14 @@ zfs_boot_import_thread(void *arg)
+ 				goto out_unlocked;
+ 			} else {
+ 				/* Resume notifications */
+-				if (pools->notifier)
++				if (pools->notifier && !pools->start_known)
+ 					pools->notifier->enable(true);
+ 			}
+ 		}
+ 
+ 		nvlist_free(configs);
+ 		configs = NULL;
++		zfs_boot_open_only(NULL);
+ 
+ 		/* Retake pool list lock */
+ 		mutex_enter(&pools->lock);
+@@ -2039,6 +2268,7 @@ out_locked:
+ 
+ out_unlocked:
+ 	nvlist_free(configs);
++	zfs_boot_open_only(NULL);
+ 
+ 	/* Cleanup new_set */
+ 	if (new_set) {
+@@ -2156,6 +2386,36 @@ zfs_boot_check_mountroot(char **pool_name, uint64_t *pool_guid)
+ 	return (result);
+ }
+ 
++/*
++ * The disk that the boot loader was started from, unless the boot-args name
++ * the root's device.
++ */
++DSTATIC void
++zfs_boot_get_start_disk(pool_list_t *pools)
++{
++	IORegistryEntry *chosen;
++	OSData *data;
++
++	if (!pie_start_disk_applies(PE_boot_args()) ||
++	    (chosen = IORegistryEntry::fromPath("/chosen",
++	    gIODTPlane)) == NULL)
++		return;
++	data = OSDynamicCast(OSData, chosen->getProperty("pieboot,start-disk"));
++	if (data != NULL && pie_start_disk_parse(data->getBytesNoCopy(),
++	    data->getLength(), &pools->start) &&
++	    (zfs_boot_open_lock = IOLockAlloc()) != NULL) {
++		pools->start_known = B_TRUE;
++		pie_start_pool_init(&pools->start_pool, ddi_get_lbolt() / hz);
++		printf("ZFS: looking for the root on the disk at PCI "
++		    "%u:%u:%u.%u, namespace %u, for at most %d minutes\n",
++		    pools->start.segment, pools->start.location >> 16,
++		    pools->start.location >> 8 & 0xff,
++		    pools->start.location & 0xff, pools->start.nsid,
++		    PIE_POOL_LIMIT / 60);
++	}
++	chosen->release();
++}
++
+ bool
+ zfs_boot_init(IOService *zfs_hl)
+ {
+@@ -2193,7 +2453,8 @@ zfs_boot_init(IOService *zfs_hl)
+ 		/* Fail if memory couldn't be allocated */
+ 		goto error;
+ 	}
+-	if ((pools->deferred_disks = OSSet::withCapacity(1)) == NULL) {
++	if ((pools->deferred_disks = OSSet::withCapacity(1)) == NULL ||
++	    (pools->other_disks = OSSet::withCapacity(1)) == NULL) {
+ 		goto error;
+ 	}
+ 
+@@ -2215,6 +2476,7 @@ zfs_boot_init(IOService *zfs_hl)
+ 	pools->pool_guid = pool_guid;
+ 	pools->pool_name = pool_name;
+ 	pools->zfs_hl = zfs_hl;
++	zfs_boot_get_start_disk(pools);
+ 	/* and finally hit the _Atomic to spread the above */
+ 	pools->terminating = ZFS_BOOT_ACTIVE;
+ 
+@@ -2255,6 +2517,7 @@ error:
+ 			pools->deferred_disks->release();
+ 			pools->deferred_disks = 0;
+ 		}
++		OSSafeReleaseNULL(pools->other_disks);
+ 		kmem_free(pools, sizeof (pool_list_t));
+ 		pools = 0;
+ 	}

@@ -51,23 +51,6 @@ public:
 	virtual IOReturn getResources(void) APPLE_KEXT_OVERRIDE;
 };
 
-class RPiPCIe;
-class RPiPCIDevice : public IOService
-{
-	OSDeclareDefaultStructors(RPiPCIDevice);
-
-public:
-	RPiPCIe *pcie;
-	uint32_t location;
-
-	uint32_t configRead32(uint16_t offset);
-	void configWrite32(uint16_t offset, uint32_t value);
-	uint16_t configRead16(uint16_t offset);
-	void configWrite16(uint16_t offset, uint16_t value);
-	uint8_t findCapability(uint8_t capID);
-	int barIndex(unsigned bar);
-};
-
 class RPiMIP : public IOService
 {
 	OSDeclareDefaultStructors(RPiMIP);

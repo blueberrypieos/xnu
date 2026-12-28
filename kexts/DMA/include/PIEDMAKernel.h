@@ -115,4 +115,22 @@ PIEDMAReleaseChannel(IOService *controller, void *channel)
 	return PIEDMACall(controller, kPIEDMARelease, channel, NULL, NULL);
 }
 
+static inline IOReturn
+PIEDMAStartRing(IOService *controller, void *channel, PIEDMARing *ring)
+{
+	return PIEDMACall(controller, kPIEDMAStartRing, channel, ring, NULL);
+}
+
+static inline IOReturn
+PIEDMARingPosition(IOService *controller, void *channel, uint32_t *offset)
+{
+	return PIEDMACall(controller, kPIEDMARingPosition, channel, offset, NULL);
+}
+
+static inline IOReturn
+PIEDMAStopRing(IOService *controller, void *channel, uint64_t timeoutNs)
+{
+	return PIEDMACall(controller, kPIEDMAStopRing, channel, &timeoutNs, NULL);
+}
+
 #endif /* _PIEDMA_KERNEL_H_ */

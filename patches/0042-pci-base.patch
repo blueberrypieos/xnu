@@ -1,0 +1,62 @@
+Description: A PCI base for all hosts
+ The class of a PCI function is PIEPCIDevice. Every PIE kernel builds
+ Drivers/pci, which publishes the functions for the hosts' drivers and has
+ the interface <pie/pci.h> for extensions.
+Author: The Blueberry Pie OS Authors
+Forwarded: not-needed
+Last-Update: 2026-12-25
+
+--- a/xnu/iokit/KernelConfigTables.cpp
++++ b/xnu/iokit/KernelConfigTables.cpp
+@@ -41,6 +41,7 @@
+ /* Modified 2026-12-06: Manage RK3566 graphics domains and clocks (APSL 2.0 section 2.2(b)). */
+ /* Modified 2026-12-06: RK3566 normal boot after a restart (APSL 2.0 section 2.2(b)). */
+ /* Modified 2026-12-07: Manage H700 graphics power and clocks (APSL 2.0 section 2.2(b)). */
++/* Modified 2026-12-25: neutral names for PCI functions (APSL 2.0 section 2.2(b)). */
+ /*
+  * NOTICE: This file was modified by SPARTA, Inc. in 2005 to introduce
+  * support for mandatory and extensible security protections.  This notice
+@@ -210,14 +211,14 @@ const char * gIOKernelConfigTables =
+ #if !CONFIG_H700
+     "   {"
+     "     'IOClass'         = XHCIController;"
+-    "     'IOProviderClass' = RPiPCIDevice;"
++    "     'IOProviderClass' = PIEPCIDevice;"
+     "     'IOPropertyMatch' = { 'class-code' = 0x0c0330:32; };"
+     "   },"
+ #endif
+ #if !CONFIG_H700
+     "   {"
+     "     'IOClass'         = PIENVMeController;"
+-    "     'IOProviderClass' = RPiPCIDevice;"
++    "     'IOProviderClass' = PIEPCIDevice;"
+     "     'IOPropertyMatch' = { 'class-code' = 0x010802:32; };"
+     "   },"
+ #endif
+@@ -238,7 +239,7 @@ const char * gIOKernelConfigTables =
+ #if !CONFIG_H700
+     "   {"
+     "     'IOClass'         = RP1;"
+-    "     'IOProviderClass' = RPiPCIDevice;"
++    "     'IOProviderClass' = PIEPCIDevice;"
+     "     'IOPropertyMatch' = { 'vendor-id' = 0x1de4:32; 'device-id' = 0x0001:32; };"
+     "   },"
+ #endif
+--- a/xnu/iokit/conf/files.arm64
++++ b/xnu/iokit/conf/files.arm64
+@@ -30,6 +30,7 @@
+ # Modified 2026-12-05: RK3566 unused blocks off at boot (APSL 2.0 section 2.2(b)).
+ # Modified 2026-12-06: RK3566 normal boot after a restart (APSL 2.0 section 2.2(b)).
+ # Modified 2026-12-07: Manage H700 graphics power and clocks (APSL 2.0 section 2.2(b)).
++# Modified 2026-12-25: PCI base for all hosts (APSL 2.0 section 2.2(b)).
+ iokit/Families/IONVRAM/IONVRAMController.cpp				optional iokitcpp
+ 
+ # Power Domains
+@@ -42,6 +43,7 @@ iokit/Kernel/arm/AppleARMSMP.cpp    					optional iokitcpp
+ iokit/Drivers/rpi/RPiPlatformExpert.cpp				optional config_rpi
+ iokit/Drivers/rpi/RPiGICInterruptController.cpp		optional config_rpi
+ iokit/Drivers/rpi/RPiL2InterruptController.cpp		optional config_pie_hardware
++iokit/Drivers/pci/PIEPCI.cpp					optional config_rpi
+ iokit/Drivers/rpi/PIEServices.cpp				optional config_rpi
+ iokit/Drivers/rpi/RPiPSCIPMGR.cpp					optional config_rpi
+ iokit/Drivers/rpi/RPiWatchdogEarly.cpp				optional config_rpi

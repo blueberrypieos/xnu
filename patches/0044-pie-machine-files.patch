@@ -1,0 +1,187 @@
+Description: Each PIE machine in files of its own
+ makedefs/pie/MACHINE.mk names a machine and its compiler flags.
+ PIE_BOARD_HEADER, set there, is its board header. A board header may set
+ PIE_CONFIG_TABLE, a file with the machine's entries for the driver table.
+ iokit/conf/files.arm64.MACHINE lists its drivers.
+Author: The Blueberry Pie OS Authors
+Forwarded: not-needed
+Last-Update: 2026-12-25
+
+--- a/xnu/SETUP/config/doconf
++++ b/xnu/SETUP/config/doconf
+@@ -1,4 +1,5 @@
+ #!/bin/csh -f
++# Modified 2026-12-25: PIE machines in files of their own (APSL 2.0 section 2.2(b)).
+ set path = ($path .)
+ ######################################################################
+ # HISTORY
+@@ -108,6 +109,7 @@ while ($#argv >= 1)
+ 		exit 1
+ 	    endif
+ 	    set SOC_CONFIG="$argv[2]"
++	    setenv PIE_MACHINE "$SOC_CONFIG"
+ 	    if (`echo $SOC_CONFIG | awk '{print substr($0,0,2)}'` == "vm") then
+ 	        set DEF_AVP="-DSOC_IS_VIRTUALIZED"
+ 	    else
+--- a/xnu/SETUP/config/mkmakefile.c
++++ b/xnu/SETUP/config/mkmakefile.c
+@@ -21,6 +21,7 @@
+  *
+  * @APPLE_LICENSE_HEADER_END@
+  */
++/* Modified 2026-12-25: PIE machines in files of their own (APSL 2.0 section 2.2(b)). */
+ /*
+  * Mach Operating System
+  * Copyright (c) 1990 Carnegie-Mellon University
+@@ -318,6 +319,13 @@ next:
+ 			first++;
+ 			goto openit;
+ 		}
++		if (first == 2 && getenv("PIE_MACHINE") != NULL) {
++			(void) sprintf(fname, "%s/files.%s.%s", config_directory, machinename, getenv("PIE_MACHINE"));
++			first++;
++			if ((fp = fopenp(VPATH, fname, pname, "r")) != 0) {
++				goto next;
++			}
++		}
+ 		return;
+ 	}
+ 	if (wd == 0) {
+--- a/xnu/iokit/KernelConfigTables.cpp
++++ b/xnu/iokit/KernelConfigTables.cpp
+@@ -42,6 +42,7 @@
+ /* Modified 2026-12-06: RK3566 normal boot after a restart (APSL 2.0 section 2.2(b)). */
+ /* Modified 2026-12-07: Manage H700 graphics power and clocks (APSL 2.0 section 2.2(b)). */
+ /* Modified 2026-12-25: neutral names for PCI functions (APSL 2.0 section 2.2(b)). */
++/* Modified 2026-12-25: PIE machines in files of their own (APSL 2.0 section 2.2(b)). */
+ /*
+  * NOTICE: This file was modified by SPARTA, Inc. in 2005 to introduce
+  * support for mandatory and extensible security protections.  This notice
+@@ -51,10 +52,14 @@
+ 
+ #include "config_rpi.h"
+ #include "config_h700.h"
++#include <pexpert/arm64/board_config.h>
+ 
+ const char * gIOKernelConfigTables =
+     "("
+ #if CONFIG_RPI
++#ifdef PIE_CONFIG_TABLE
++#include PIE_CONFIG_TABLE
++#endif
+     "   {"
+     "     'IOClass'         = RPiPlatformExpert;"
+     "     'IOProviderClass' = IOPlatformExpertDevice;"
+--- a/xnu/makedefs/MakeInc.def
++++ b/xnu/makedefs/MakeInc.def
+@@ -9,6 +9,7 @@
+ # Modified 2026-11-14: OpenZFS built into the kernel (APSL 2.0 section 2.2(b)).
+ # Modified 2026-11-18: Rockchip RK3566 support (APSL 2.0 section 2.2(b)).
+ # Modified 2026-12-03: H700 platform support (APSL 2.0 section 2.2(b)).
++# Modified 2026-12-25: PIE machines in files of their own (APSL 2.0 section 2.2(b)).
+ # This file contains Original Code and/or Modifications of Original Code
+ # as defined in and that are subject to the Apple Public Source License
+ # Version 2.0 (the 'License'). You may not use this file except in
+@@ -42,12 +43,14 @@ SUPPORTED_KERNEL_CONFIGS = RELEASE DEVELOPMENT DEBUG PROFILE KASAN SPTM
+ SUPPORTED_X86_64_MACHINE_CONFIGS = NONE
+ SUPPORTED_X86_64H_MACHINE_CONFIGS = NONE
+ 
++include $(sort $(wildcard $(SRCROOT)/makedefs/pie/*.mk))
++
+ ifneq ($(findstring _Sim,$(RC_ProjectName)),)
+ SUPPORTED_ARM64_MACHINE_CONFIGS = NONE
+ else ifneq ($(findstring _host,$(RC_ProjectName)),)
+ SUPPORTED_ARM64_MACHINE_CONFIGS = NONE
+ else
+-SUPPORTED_ARM64_MACHINE_CONFIGS = T6000 T6020 T6030 T6031 T6041 T6050 T8101 T8103 T8112 T8122 T8132 T8142 VMAPPLE BCM2711 BCM2712 RK3566 H700
++SUPPORTED_ARM64_MACHINE_CONFIGS = T6000 T6020 T6030 T6031 T6041 T6050 T8101 T8103 T8112 T8122 T8132 T8142 VMAPPLE $(PIE_MACHINE_CONFIGS)
+ 
+ SPTM_ENABLED_SOCS_MacOSX = t6000 t8112 t6020 t8122 t6030 t6031 t6041 t6050 t8132 t8142
+ EXCLAVES_ENABLED_SOCS_MacOSX = t8142 t6050
+@@ -111,10 +114,6 @@ MACHINE_FLAGS_ARM64_T8132 = -DARM64_BOARD_CONFIG_T8132			-mcpu=apple-m4
+ MACHINE_FLAGS_ARM64_T8142 = -DARM64_BOARD_CONFIG_T8142 			-mcpu=apple-m4+memtag+predres2
+ 
+ MACHINE_FLAGS_ARM64_VMAPPLE = -DARM64_BOARD_CONFIG_VMAPPLE              -march=armv8.5a+sme2
+-MACHINE_FLAGS_ARM64_BCM2711 = -DARM64_BOARD_CONFIG_BCM2711              -mcpu=cortex-a72+nocrypto
+-MACHINE_FLAGS_ARM64_BCM2712 = -DARM64_BOARD_CONFIG_BCM2712              -mcpu=cortex-a76
+-MACHINE_FLAGS_ARM64_RK3566 = -DARM64_BOARD_CONFIG_RK3566                -mcpu=cortex-a55
+-MACHINE_FLAGS_ARM64_H700 = -DARM64_BOARD_CONFIG_H700 -mcpu=cortex-a53 -mfix-cortex-a53-835769
+ 
+ 
+ #
+@@ -382,7 +381,7 @@ else
+ 
+ ARCH_STRING_FOR_CURRENT_MACHINE_CONFIG ?=
+ 
+-ifneq ($(filter BCM2711 BCM2712 RK3566 H700,$(CURRENT_MACHINE_CONFIG)),)
++ifneq ($(filter $(PIE_MACHINE_CONFIGS),$(CURRENT_MACHINE_CONFIG)),)
+ ARCH_STRING_FOR_CURRENT_MACHINE_CONFIG := arm64
+ endif
+ 
+@@ -1188,7 +1187,7 @@ LDFLAGS_KERNEL_ONLY  +=   \
+ 
+ LDFILES_KERNEL_ONLY = $(TARGET)/all-kpi.exp $(TARGET)/all-alias.exp $(TARGET)/symbolsets.plist
+ 
+-ifneq ($(filter BCM2711 BCM2712 RK3566 H700,$(CURRENT_MACHINE_CONFIG)),)
++ifneq ($(filter $(PIE_MACHINE_CONFIGS),$(CURRENT_MACHINE_CONFIG)),)
+ KERNEL_SOURCE_NOTICE = $(SRCROOT)/config/kernel-source-notice.txt
+ LDFLAGS_KERNEL_ONLY += -Wl,-sectcreate,__TEXT,__source,$(KERNEL_SOURCE_NOTICE)
+ LDFILES_KERNEL_ONLY += $(KERNEL_SOURCE_NOTICE)
+@@ -1217,12 +1216,12 @@ endif
+ ifneq ($(wildcard $(SDKROOT)/usr/local/lib/kernel/libpiecrypto_kernel.a),)
+ LD_KERNEL_ARCHIVES += -lpiecrypto_kernel
+ endif
+-ifneq ($(filter BCM2711 BCM2712 RK3566 H700,$(CURRENT_MACHINE_CONFIG)),)
++ifneq ($(filter $(PIE_MACHINE_CONFIGS),$(CURRENT_MACHINE_CONFIG)),)
+ ifneq ($(wildcard $(SDKROOT)/usr/local/lib/kernel/libIOStorageFamily_kext.a),)
+ LD_KERNEL_ARCHIVES += -Wl,-force_load,$(SDKROOT)/usr/local/lib/kernel/libIOStorageFamily_kext.a
+ endif
+ endif
+-ifneq ($(filter BCM2711 BCM2712 RK3566 H700,$(CURRENT_MACHINE_CONFIG)),)
++ifneq ($(filter $(PIE_MACHINE_CONFIGS),$(CURRENT_MACHINE_CONFIG)),)
+ ifneq ($(wildcard $(SDKROOT)/usr/local/lib/kernel/libzfs_kext.a),)
+ LD_KERNEL_ARCHIVES += -Wl,-force_load,$(SDKROOT)/usr/local/lib/kernel/libzfs_kext.a
+ endif
+--- a/xnu/pexpert/pexpert/arm64/Makefile
++++ b/xnu/pexpert/pexpert/arm64/Makefile
+@@ -1,6 +1,7 @@
+ # Modified 2026-11-01: Raspberry Pi 4 and 5 support (APSL 2.0 section 2.2(b)).
+ # Modified 2026-11-18: Rockchip RK3566 support (APSL 2.0 section 2.2(b)).
+ # Modified 2026-12-03: H700 platform support (APSL 2.0 section 2.2(b)).
++# Modified 2026-12-25: PIE machines in files of their own (APSL 2.0 section 2.2(b)).
+ # Portions Copyright (c) Apple Inc. All rights reserved.
+ #
+ # This file contains Original Code and/or Modifications of Original Code
+@@ -54,10 +55,7 @@ PRIVATE_KERNELFILES = \
+ 	H17.h \
+ 	VMAPPLE.h \
+ 	cortex_arm64_common.h \
+-	BCM2711.h \
+-	BCM2712.h \
+-	RK3566.h \
+-	H700.h \
++	$(addsuffix .h,$(PIE_MACHINE_CONFIGS)) \
+ 	pie_gic.h
+ 
+ 
+--- a/xnu/pexpert/pexpert/arm64/board_config.h
++++ b/xnu/pexpert/pexpert/arm64/board_config.h
+@@ -5,6 +5,7 @@
+ /* Modified 2026-11-01: Raspberry Pi 4 and 5 support (APSL 2.0 section 2.2(b)). */
+ /* Modified 2026-11-18: Rockchip RK3566 support (APSL 2.0 section 2.2(b)). */
+ /* Modified 2026-12-03: H700 platform support (APSL 2.0 section 2.2(b)). */
++/* Modified 2026-12-25: PIE machines in files of their own (APSL 2.0 section 2.2(b)). */
+ /*
+  * This file contains Original Code and/or Modifications of Original Code
+  * as defined in and that are subject to the Apple Public Source License
+@@ -383,6 +384,10 @@
+ #define NO_XNU_PLATFORM_ERROR_HANDLER  1
+ #endif
+ 
++#ifdef PIE_BOARD_HEADER
++#include PIE_BOARD_HEADER
++#endif
++
+ 
+ 
+ #ifndef HAS_UNCORE_CTRS

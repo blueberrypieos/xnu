@@ -10,6 +10,7 @@
 #include <libkern/OSByteOrder.h>
 #include <pexpert/pexpert.h>
 
+#include "../pci/PIEPCI.h"
 #include "RPiPlatform.h"
 
 enum {
@@ -87,50 +88,27 @@ enum {
 	UBUS_REMAP_ACCESS_EN         = 1U << 0,
 };
 
-enum {
-	PCI_VENDOR_ID = 0x00, PCI_COMMAND = 0x04, PCI_CLASS_REVISION = 0x08,
-	PCI_HEADER_TYPE = 0x0e, PCI_BAR0 = 0x10, PCI_PRIMARY_BUS = 0x18,
-	PCI_MEMORY_BASE = 0x20, PCI_PREF_MEMORY_BASE = 0x24, PCI_PREF_BASE_UPPER = 0x28,
-	PCI_PREF_LIMIT_UPPER = 0x2c, PCI_SUBSYSTEM_VENDOR_ID = 0x2c, PCI_INTERRUPT_PIN = 0x3d,
-	PCI_BRIDGE_CONTROL = 0x3e,
-
-	PCI_COMMAND_MEMORY = 0x2, PCI_COMMAND_MASTER = 0x4, PCI_COMMAND_INTX_DISABLE = 0x400,
-	PCI_BAR_IO = 0x1, PCI_BAR_TYPE_64 = 0x4,
-};
-#define PCI_BAR_MEM_MASK 0xfffffff0U
-
 #define WIN_PCI_DEFAULT   0xc0000000ULL
 #define WIN_CPU_DEFAULT   0x600000000ULL
 #define WIN_SIZE_DEFAULT  0x40000000ULL
 #define DMA_SIZE_DEFAULT  0xc0000000ULL
-#define MAX_BARS          6
 
-class RPiPCIe : public IOService
+class RPiPCIe : public PIEPCIHost
 {
 	OSDeclareDefaultStructors(RPiPCIe);
 
 	IOMemoryMap *regsMap;
 	uintptr_t regs;
 	IOLock *cfgLock;
-	uint64_t winPCI, winCPU, winSize;
-	uint64_t memNext;
 	bool adopt;
-	struct {
-		uint64_t pci, cpu, size;
-	} windows[4];
-	unsigned nwindows;
-	uint8_t lastBus;
 	uint64_t barLo, barHi;
 	struct Pending {
 		uint8_t bus, dev, fn, pin;
-		IODeviceMemory *bars[MAX_BARS];
-		uint8_t barNumbers[MAX_BARS];
+		IODeviceMemory *bars[PIE_PCI_BARS];
+		uint8_t barNumbers[PIE_PCI_BARS];
 		int nbars;
 	} pending[8];
 	unsigned functions;
-	OSArray *intControllers;
-	OSData *dmaRanges;
-	uint32_t intxSPI[4];
 
 	uint32_t rd(uint32_t off) { return *(volatile uint32_t *)(regs + off); }
 	void wr(uint32_t off, uint32_t v) { *(volatile uint32_t *)(regs + off) = v; }
@@ -140,27 +118,21 @@ class RPiPCIe : public IOService
 	bool bringUp2712(IOService *provider);
 	void bridgeReset2712(IOService *provider, bool assert);
 	bool mdioWrite(uint8_t reg, uint16_t value);
-	void parseRanges(IOService *provider);
-	void parseInterruptMap(IOService *provider);
-	void scanBus(uint8_t bus, uint8_t swizzle);
 	void scanAdopted(uint8_t bus, uint8_t swizzle);
 	void adoptWindows(IOService *provider);
-	void publish(uint8_t bus, uint8_t dev, uint8_t fn, uint8_t pin, IODeviceMemory **bars, int nbars,
-	    const uint8_t *barNumbers);
+
+protected:
+	virtual bool prepare(PIEPCIDevice *nub) APPLE_KEXT_OVERRIDE;
 
 public:
 	virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
 
-	uint32_t configRead32(uint8_t bus, uint8_t dev, uint8_t fn, uint16_t off);
-	void configWrite32(uint8_t bus, uint8_t dev, uint8_t fn, uint16_t off, uint32_t val);
-	uint16_t configRead16(uint8_t bus, uint8_t dev, uint8_t fn, uint16_t off);
-	void configWrite16(uint8_t bus, uint8_t dev, uint8_t fn, uint16_t off, uint16_t val);
-	uint8_t configRead8(uint8_t bus, uint8_t dev, uint8_t fn, uint16_t off);
+	virtual uint32_t configRead32(uint8_t bus, uint8_t dev, uint8_t fn, uint16_t off) APPLE_KEXT_OVERRIDE;
+	virtual void configWrite32(uint8_t bus, uint8_t dev, uint8_t fn, uint16_t off, uint32_t val) APPLE_KEXT_OVERRIDE;
 };
 
-#define super IOService
-OSDefineMetaClassAndStructors(RPiPCIe, IOService);
-OSDefineMetaClassAndStructors(RPiPCIDevice, IOService);
+#define super PIEPCIHost
+OSDefineMetaClassAndStructors(RPiPCIe, PIEPCIHost);
 
 #pragma mark Config space
 
@@ -195,86 +167,12 @@ RPiPCIe::configWrite32(uint8_t bus, uint8_t dev, uint8_t fn, uint16_t off, uint3
 	IOLockUnlock(cfgLock);
 }
 
-uint16_t
-RPiPCIe::configRead16(uint8_t bus, uint8_t dev, uint8_t fn, uint16_t off)
-{
-	return (uint16_t)(configRead32(bus, dev, fn, off) >> ((off & 2) * 8));
-}
-
-void
-RPiPCIe::configWrite16(uint8_t bus, uint8_t dev, uint8_t fn, uint16_t off, uint16_t val)
-{
-	uint32_t v = configRead32(bus, dev, fn, off);
-	uint32_t shift = (off & 2) * 8;
-	v = (v & ~(0xffffU << shift)) | (uint32_t)val << shift;
-	configWrite32(bus, dev, fn, off, v);
-}
-
-uint8_t
-RPiPCIe::configRead8(uint8_t bus, uint8_t dev, uint8_t fn, uint16_t off)
-{
-	return (uint8_t)(configRead32(bus, dev, fn, off) >> ((off & 3) * 8));
-}
-
 #pragma mark Device tree
 
 static uint32_t
 cell(const uint8_t *p)
 {
 	return OSReadBigInt32(p, 0);
-}
-
-void
-RPiPCIe::parseRanges(IOService *provider)
-{
-	winPCI = WIN_PCI_DEFAULT;
-	winCPU = WIN_CPU_DEFAULT;
-	winSize = WIN_SIZE_DEFAULT;
-	OSData *r = OSDynamicCast(OSData, provider->getProperty("fdt,ranges"));
-	if (r == NULL) {
-		r = OSDynamicCast(OSData, provider->getProperty("ranges"));
-	}
-	nwindows = 0;
-	for (unsigned off = 0; r != NULL && off + 28 <= r->getLength(); off += 28) {
-		const uint8_t *p = (const uint8_t *)r->getBytesNoCopy() + off;
-		uint64_t pci = (uint64_t)cell(p + 4) << 32 | cell(p + 8);
-		uint64_t cpu = (uint64_t)cell(p + 12) << 32 | cell(p + 16);
-		uint64_t size = (uint64_t)cell(p + 20) << 32 | cell(p + 24);
-		if ((cell(p) & 0x02000000) && nwindows < sizeof(windows) / sizeof(windows[0])) {
-			windows[nwindows].pci = pci;
-			windows[nwindows].cpu = cpu;
-			windows[nwindows].size = size;
-			nwindows++;
-		}
-		if (off == 0 && (cell(p) & 0x03000000) == 0x02000000) {
-			winPCI = pci;
-			winCPU = cpu;
-			winSize = size;
-		}
-	}
-}
-
-void
-RPiPCIe::parseInterruptMap(IOService *provider)
-{
-	for (int i = 0; i < 4; i++) {
-		intxSPI[i] = 32 + 143 + i;
-	}
-	OSData *m = OSDynamicCast(OSData, provider->getProperty("interrupt-map"));
-	if (m != NULL && m->getLength() % 32 == 0) {
-		const uint32_t *c = (const uint32_t *)m->getBytesNoCopy();
-		for (unsigned e = 0; e < m->getLength() / 32; e++, c += 8) {
-			uint32_t pin = c[3];
-			if (pin >= 1 && pin <= 4 && c[5] == 0) {
-				intxSPI[pin - 1] = 32 + c[6];
-			}
-		}
-	}
-	OSArray *ctl = OSDynamicCast(OSArray, provider->getProperty(gIOInterruptControllersKey));
-	if (ctl != NULL && ctl->getCount() > 0) {
-		const OSObject *gic = ctl->getObject(0);
-		intControllers = OSArray::withObjects(&gic, 1);
-	}
 }
 
 #pragma mark Bring-up
@@ -619,190 +517,30 @@ RPiPCIe::bringUp2712(IOService *provider)
 
 #pragma mark Enumeration
 
-void
-RPiPCIe::publish(uint8_t bus, uint8_t dev, uint8_t fn, uint8_t pin, IODeviceMemory **bars, int nbars,
-    const uint8_t *barNumbers)
+bool
+RPiPCIe::prepare(PIEPCIDevice *nub)
 {
-	RPiPCIDevice *nub = OSTypeAlloc(RPiPCIDevice);
-	if (nub == NULL || !nub->init()) {
-		OSSafeReleaseNULL(nub);
-		return;
+	if (nub->configRead32(PCI_VENDOR_ID) != 0x34831106) {
+		return true;
 	}
-	uint32_t id = configRead32(bus, dev, fn, PCI_VENDOR_ID);
-	uint32_t cls = configRead32(bus, dev, fn, PCI_CLASS_REVISION);
-	uint32_t sub = configRead32(bus, dev, fn, PCI_SUBSYSTEM_VENDOR_ID);
-	nub->setProperty("vendor-id", id & 0xffff, 32);
-	nub->setProperty("device-id", id >> 16, 32);
-	nub->setProperty("class-code", cls >> 8, 32);
-	nub->setProperty("revision-id", cls & 0xff, 32);
-	nub->setProperty("subsystem-vendor-id", sub & 0xffff, 32);
-	nub->setProperty("subsystem-id", sub >> 16, 32);
-	uint32_t loc = (uint32_t)bus << 16 | (uint32_t)dev << 8 | fn;
-	nub->setProperty("pci-location", loc, 32);
-	char name[32];
-	snprintf(name, sizeof(name), "pci%x,%x", id & 0xffff, id >> 16);
-	nub->setName(name);
-	char where[16];
-	snprintf(where, sizeof(where), "%x,%x,%x", bus, dev, fn);
-	nub->setLocation(where);
-
-	OSArray *mem = OSArray::withCapacity((unsigned)nbars);
-	for (int i = 0; i < nbars && mem != NULL; i++) {
-		mem->setObject(bars[i]);
-	}
-	if (mem != NULL) {
-		nub->setDeviceMemory(mem);
-		mem->release();
-	}
-	OSData *numbers = OSData::withBytes(barNumbers, (unsigned)nbars);
-	if (numbers != NULL) {
-		nub->setProperty("bar-numbers", numbers);
-		numbers->release();
-	}
-
-	if (pin >= 1 && pin <= 4 && intControllers != NULL) {
-		uint32_t intid = intxSPI[pin - 1];
-		OSData *spec = OSData::withBytes(&intid, sizeof(intid));
-		OSArray *specs = spec ? OSArray::withObjects((const OSObject **)&spec, 1) : NULL;
-		if (specs != NULL) {
-			nub->setProperty(gIOInterruptControllersKey, intControllers);
-			nub->setProperty(gIOInterruptSpecifiersKey, specs);
+	uint32_t version = nub->configRead32(0x50);
+	if (version == 0) {
+		uint32_t addr = (nub->location >> 16) << 20 | (nub->location >> 8 & 0xff) << 15 | (nub->location & 0xff) << 12;
+		IOReturn fw = RPiFirmwarePropertySized(0x00030058, &addr, sizeof(addr), 0);
+		for (int ms = 0; ms < 100 && version == 0; ms++) {
+			IODelay(1000);
+			version = nub->configRead32(0x50);
 		}
-		OSSafeReleaseNULL(specs);
-		OSSafeReleaseNULL(spec);
-	}
-	nub->pcie = this;
-	nub->location = loc;
-	if (dmaRanges != NULL) {
-		nub->setProperty("pieboot,dma-ranges", dmaRanges);
-	}
-
-	if (id == 0x34831106) {
-		uint32_t version = configRead32(bus, dev, fn, 0x50);
-		if (version == 0) {
-			uint32_t addr = (uint32_t)bus << 20 | (uint32_t)dev << 15 | (uint32_t)fn << 12;
-			IOReturn fw = RPiFirmwarePropertySized(0x00030058, &addr, sizeof(addr), 0);
-			for (int ms = 0; ms < 100 && version == 0; ms++) {
-				IODelay(1000);
-				version = configRead32(bus, dev, fn, 0x50);
-			}
-			if (fw != kIOReturnSuccess) {
-				IOLog("RPiPCIe: VL805 firmware load failed (0x%x)\n", fw);
-			}
-		}
-		IOLog("RPiPCIe: VL805 firmware version %08x\n", version);
-		if (version == 0) {
-			IOLog("RPiPCIe: VL805 has no firmware; USB is off\n");
-			nub->release();
-			return;
+		if (fw != kIOReturnSuccess) {
+			IOLog("RPiPCIe: VL805 firmware load failed (0x%x)\n", fw);
 		}
 	}
-	IOLog("RPiPCIe: %02x:%02x.%x %04x:%04x class %06x, %d BAR(s), INT%c\n", bus, dev, fn,
-	    id & 0xffff, id >> 16, cls >> 8, nbars, pin ? 'A' + pin - 1 : '-');
-	if (nub->attach(this)) {
-		nub->registerService();
+	IOLog("RPiPCIe: VL805 firmware version %08x\n", version);
+	if (version == 0) {
+		IOLog("RPiPCIe: VL805 has no firmware; USB is off\n");
+		return false;
 	}
-	nub->release();
-}
-
-void
-RPiPCIe::scanBus(uint8_t bus, uint8_t swizzle)
-{
-	for (uint8_t dev = 0; dev < 32; dev++) {
-		if (bus <= 1 && dev > 0) {
-			break;
-		}
-		for (uint8_t fn = 0; fn < 8; fn++) {
-			uint32_t id = configRead32(bus, dev, fn, PCI_VENDOR_ID);
-			if ((id & 0xffff) == 0xffff || (id & 0xffff) == 0) {
-				if (fn == 0) {
-					break;
-				}
-				continue;
-			}
-			uint8_t header = configRead8(bus, dev, fn, PCI_HEADER_TYPE);
-			uint8_t pin = configRead8(bus, dev, fn, PCI_INTERRUPT_PIN);
-			uint8_t rootPin = pin ? (uint8_t)((pin - 1 + swizzle + dev) % 4 + 1) : 0;
-
-			if ((header & 0x7f) == 1) {
-				uint8_t secondary = ++lastBus;
-				configWrite32(bus, dev, fn, PCI_PRIMARY_BUS,
-				    (configRead32(bus, dev, fn, PCI_PRIMARY_BUS) & 0xff000000U) |
-				    0xffU << 16 | (uint32_t)secondary << 8 | bus);
-				memNext = (memNext + 0xfffff) & ~0xfffffULL;
-				uint64_t start = memNext;
-				scanBus(secondary, bus == 0 ? 0 : (uint8_t)((swizzle + dev) % 4));
-				configWrite32(bus, dev, fn, PCI_PRIMARY_BUS,
-				    (configRead32(bus, dev, fn, PCI_PRIMARY_BUS) & 0xff00ffffU) | (uint32_t)lastBus << 16);
-				uint64_t end = (memNext + 0xfffff) & ~0xfffffULL;
-				memNext = end;
-				if (end > start) {
-					configWrite32(bus, dev, fn, PCI_MEMORY_BASE,
-					    (uint32_t)((end - 1) >> 16 & 0xfff0) << 16 | (uint32_t)(start >> 16 & 0xfff0));
-				} else {
-					configWrite32(bus, dev, fn, PCI_MEMORY_BASE, 0x0000fff0);
-				}
-				configWrite32(bus, dev, fn, PCI_PREF_MEMORY_BASE, 0x0000fff0);
-				configWrite32(bus, dev, fn, PCI_PREF_BASE_UPPER, 0);
-				configWrite32(bus, dev, fn, PCI_PREF_LIMIT_UPPER, 0);
-				configWrite16(bus, dev, fn, PCI_COMMAND,
-				    (uint16_t)(configRead16(bus, dev, fn, PCI_COMMAND) | PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER));
-			} else if ((header & 0x7f) == 0) {
-				IODeviceMemory *bars[MAX_BARS];
-				uint8_t barNumbers[MAX_BARS];
-				int nbars = 0;
-				configWrite16(bus, dev, fn, PCI_COMMAND,
-				    (uint16_t)(configRead16(bus, dev, fn, PCI_COMMAND) & ~(PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER)));
-				for (int b = 0; b < MAX_BARS; b++) {
-					uint16_t off = (uint16_t)(PCI_BAR0 + 4 * b);
-					uint32_t orig = configRead32(bus, dev, fn, off);
-					configWrite32(bus, dev, fn, off, 0xffffffff);
-					uint32_t mask = configRead32(bus, dev, fn, off);
-					bool is64 = !(orig & PCI_BAR_IO) && (orig & 0x6) == PCI_BAR_TYPE_64;
-					if (is64) {
-						configWrite32(bus, dev, fn, off + 4, 0);
-					}
-					if (mask == 0 || mask == 0xffffffff || (orig & PCI_BAR_IO)) {
-						configWrite32(bus, dev, fn, off, 0);
-						if (is64) {
-							b++;
-						}
-						continue;
-					}
-					uint32_t sizeMask = mask & PCI_BAR_MEM_MASK;
-					uint64_t size = (uint64_t)(uint32_t)~sizeMask + 1;
-					uint64_t addr = (memNext + size - 1) & ~(size - 1);
-					if (size == 0 || addr + size > winPCI + winSize) {
-						IOLog("RPiPCIe: %02x:%02x.%x BAR%d does not fit\n", bus, dev, fn, b);
-						configWrite32(bus, dev, fn, off, 0);
-						if (is64) {
-							b++;
-						}
-						continue;
-					}
-					memNext = addr + size;
-					configWrite32(bus, dev, fn, off, (uint32_t)addr | (orig & 0xf));
-					bars[nbars] = IODeviceMemory::withRange(winCPU + (addr - winPCI), size);
-					if (bars[nbars] != NULL) {
-						barNumbers[nbars++] = (uint8_t)b;
-					}
-					if (is64) {
-						b++;
-					}
-				}
-				configWrite16(bus, dev, fn, PCI_COMMAND,
-				    (uint16_t)((configRead16(bus, dev, fn, PCI_COMMAND) & ~PCI_COMMAND_INTX_DISABLE) |
-				    PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER));
-				publish(bus, dev, fn, rootPin, bars, nbars, barNumbers);
-				for (int i = 0; i < nbars; i++) {
-					bars[i]->release();
-				}
-			}
-			if (fn == 0 && !(header & 0x80)) {
-				break;
-			}
-		}
-	}
+	return true;
 }
 
 void
@@ -939,12 +677,12 @@ RPiPCIe::scanAdopted(uint8_t bus, uint8_t swizzle)
 					bool is64;
 					uint32_t flags;
 					uint64_t pci, size;
-				} found[MAX_BARS];
+				} found[PIE_PCI_BARS];
 				int nfound = 0;
 				uint16_t cmd = configRead16(bus, dev, fn, PCI_COMMAND);
 				configWrite16(bus, dev, fn, PCI_COMMAND, (uint16_t)(cmd & ~(PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER)));
 				bool assigned = false;
-				for (int b = 0; b < MAX_BARS; b++) {
+				for (int b = 0; b < PIE_PCI_BARS; b++) {
 					uint16_t off = (uint16_t)(PCI_BAR0 + 4 * b);
 					uint32_t orig = configRead32(bus, dev, fn, off);
 					bool is64 = !(orig & PCI_BAR_IO) && (orig & 0x6) == PCI_BAR_TYPE_64;
@@ -1005,8 +743,8 @@ RPiPCIe::scanAdopted(uint8_t bus, uint8_t swizzle)
 					IOLog("RPiPCIe: %02x:%02x.%x BARs placed from PCI 0x%llx (BAR%u was at 0x%llx%s)\n", bus, dev, fn,
 					    windows[0].pci, wasNumber, was, assigned ? "" : ", none set");
 				}
-				IODeviceMemory *bars[MAX_BARS];
-				uint8_t barNumbers[MAX_BARS];
+				IODeviceMemory *bars[PIE_PCI_BARS];
+				uint8_t barNumbers[PIE_PCI_BARS];
 				int nbars = 0;
 				for (int i = 0; i < nfound; i++) {
 					uint64_t pci = found[i].pci, size = found[i].size;
@@ -1072,6 +810,12 @@ RPiPCIe::start(IOService *provider)
 	if (cfgLock == NULL) {
 		return false;
 	}
+	winPCI = WIN_PCI_DEFAULT;
+	winCPU = WIN_CPU_DEFAULT;
+	winSize = WIN_SIZE_DEFAULT;
+	for (int i = 0; i < 4; i++) {
+		intxSPI[i] = 32 + 143 + i;
+	}
 	parseRanges(provider);
 	parseInterruptMap(provider);
 	uint32_t rev = rd(PCIE_MISC_REVISION);
@@ -1129,60 +873,4 @@ RPiPCIe::start(IOService *provider)
 	scanBus(0, 0);
 	registerService();
 	return true;
-}
-
-#pragma mark RPiPCIDevice
-
-uint32_t
-RPiPCIDevice::configRead32(uint16_t offset)
-{
-	return pcie->configRead32((uint8_t)(location >> 16), (uint8_t)(location >> 8), (uint8_t)location, offset);
-}
-
-void
-RPiPCIDevice::configWrite32(uint16_t offset, uint32_t value)
-{
-	pcie->configWrite32((uint8_t)(location >> 16), (uint8_t)(location >> 8), (uint8_t)location, offset, value);
-}
-
-uint8_t
-RPiPCIDevice::findCapability(uint8_t capID)
-{
-	if (!(configRead16(0x06) & 0x10)) {
-		return 0;
-	}
-	uint8_t off = (uint8_t)(configRead32(0x34) & 0xfc);
-	for (int i = 0; off >= 0x40 && i < 48; i++) {
-		uint32_t cap = configRead32(off);
-		if ((cap & 0xff) == capID) {
-			return off;
-		}
-		off = (uint8_t)((cap >> 8) & 0xfc);
-	}
-	return 0;
-}
-
-int
-RPiPCIDevice::barIndex(unsigned bar)
-{
-	OSData *numbers = OSDynamicCast(OSData, getProperty("bar-numbers"));
-	const uint8_t *n = numbers ? (const uint8_t *)numbers->getBytesNoCopy() : NULL;
-	for (unsigned i = 0; n != NULL && i < numbers->getLength(); i++) {
-		if (n[i] == bar) {
-			return (int)i;
-		}
-	}
-	return -1;
-}
-
-uint16_t
-RPiPCIDevice::configRead16(uint16_t offset)
-{
-	return pcie->configRead16((uint8_t)(location >> 16), (uint8_t)(location >> 8), (uint8_t)location, offset);
-}
-
-void
-RPiPCIDevice::configWrite16(uint16_t offset, uint16_t value)
-{
-	pcie->configWrite16((uint8_t)(location >> 16), (uint8_t)(location >> 8), (uint8_t)location, offset, value);
 }

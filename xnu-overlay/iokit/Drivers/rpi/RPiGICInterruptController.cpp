@@ -47,15 +47,17 @@ RPiGICInterruptController::start(IOService *provider)
 		return false;
 	}
 	setProperty("InterruptControllerName", (OSObject *)name);
-	getPlatform()->registerInterruptController((OSSymbol *)name, this);
-	name->release();
 
 	getPlatform()->setCPUInterruptProperties(this);
 	if (IOService::registerInterrupt(0, this, getInterruptHandlerAddress(), NULL) != kIOReturnSuccess) {
 		IOLog("RPiGIC: cannot register with the CPU interrupt controller\n");
+		name->release();
 		return false;
 	}
 	IOService::enableInterrupt(0);
+
+	getPlatform()->registerInterruptController((OSSymbol *)name, this);
+	name->release();
 
 	IOLog("RPiGIC: %u interrupts\n", numVectors);
 	registerService();

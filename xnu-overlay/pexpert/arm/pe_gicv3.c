@@ -12,6 +12,7 @@
 #include <pexpert/device_tree.h>
 #include <pexpert/arm64/board_config.h>
 #include <machine/atomic.h>
+#include <libkern/OSByteOrder.h>
 
 #if HAS_PIE_GIC_V3
 #include <pexpert/arm64/pie_gic.h>
@@ -33,6 +34,7 @@
 #define GICD_CTLR_ENABLE_G1A    (1u << 1)
 #define GICD_CTLR_ENABLE_G1     (1u << 0)
 #define GICD_TYPER_ITLINES(t)   ((t) & 0x1f)
+#define GICD_TYPER_LPIS(t)      (((t) >> 11) & 0x1f)
 
 #define GICR_CTLR               0x0000
 #define GICR_TYPER              0x0008
@@ -64,11 +66,18 @@
 #define GIC_SGI_IPI             0
 #define GIC_PPI_VTIMER          27
 #define GIC_SPIN_LIMIT          10000000
+#define GIC_LPIS                512
 
 static vm_offset_t gicd_base;
-static vm_offset_t gicr_base;
-static vm_size_t gicr_size;
+#define GICR_REGIONS_MAX        8
+static struct {
+	vm_offset_t base;
+	uint32_t aff;
+} gicr_frames[MAX_CPUS];
+static unsigned int gicr_nframes;
 static uint32_t gic_nirqs;
+static uint32_t gic_nlpis;
+static void (*gic_lpi_enable)(uint32_t lpi, bool enable);
 static vm_offset_t gicr_cpu[MAX_CPUS];
 static uint32_t gic_pending_irq[MAX_CPUS];
 
@@ -116,7 +125,7 @@ compatible_with(DTEntry entry, const char *compat)
 }
 
 static bool
-find_gic_below(DTEntry parent, DTEntry *out)
+find_below(DTEntry parent, const char *compat, DTEntry *out)
 {
 	OpaqueDTEntryIterator iter;
 	DTEntry entry;
@@ -125,11 +134,11 @@ find_gic_below(DTEntry parent, DTEntry *out)
 		return false;
 	}
 	while (SecureDTIterateEntries(&iter, &entry) == kSuccess) {
-		if (compatible_with(entry, "arm,gic-v3")) {
+		if (compatible_with(entry, compat)) {
 			*out = entry;
 			return true;
 		}
-		if (find_gic_below(entry, out)) {
+		if (find_below(entry, compat, out)) {
 			return true;
 		}
 	}
@@ -150,6 +159,45 @@ gicr_wait(vm_offset_t rd)
 	}
 }
 
+static bool
+gic_known_cpu(uint32_t aff)
+{
+	const ml_topology_info_t *topology = ml_get_topology_info();
+
+	for (unsigned int i = 0; i < topology->num_cpus; i++) {
+		if ((topology->cpus[i].phys_id & CPU_PHYS_ID_MASK) == (aff & CPU_PHYS_ID_MASK)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static void
+gic_map_redistributors(uint64_t phys, uint64_t size)
+{
+	unsigned int wanted = ml_get_topology_info()->num_cpus;
+
+	if (wanted > MAX_CPUS) {
+		wanted = MAX_CPUS;
+	}
+
+	for (uint64_t off = 0; gicr_nframes < wanted && off + GICR_FRAME_SIZE <= size;) {
+		vm_offset_t base = ml_io_map(phys + off, GICR_FRAME_SIZE);
+		if (!base) {
+			panic("%s: cannot map the redistributors", __func__);
+		}
+		uint64_t typer = read64(base + GICR_TYPER);
+		if (gic_known_cpu((uint32_t)(typer >> 32))) {
+			gicr_frames[gicr_nframes].base = base;
+			gicr_frames[gicr_nframes++].aff = (uint32_t)(typer >> 32);
+		}
+		if (typer & GICR_TYPER_LAST) {
+			break;
+		}
+		off += (typer & GICR_TYPER_VLPIS) ? GICR_FRAME_SIZE_VLPI : GICR_FRAME_SIZE;
+	}
+}
+
 static void
 gic_dist_init(void)
 {
@@ -160,7 +208,7 @@ gic_dist_init(void)
 	if (SecureDTLookupEntry(NULL, "/arm-io", &armio) != kSuccess) {
 		panic("%s: no /arm-io in the device tree", __func__);
 	}
-	if (!find_gic_below(armio, &gic)) {
+	if (!find_below(armio, "arm,gic-v3", &gic)) {
 		panic("%s: no GICv3 node under /arm-io", __func__);
 	}
 	if (SecureDTGetProperty(gic, "reg", &prop, &size) != kSuccess ||
@@ -171,11 +219,28 @@ gic_dist_init(void)
 	vm_offset_t soc_base_phys = pe_arm_get_soc_base_phys();
 
 	gicd_base = ml_io_map(soc_base_phys + reg[0], reg[1]);
-	gicr_size = (vm_size_t)reg[3];
-	gicr_base = ml_io_map(soc_base_phys + reg[2], gicr_size);
-	if (!gicd_base || !gicr_base) {
+	if (!gicd_base) {
 		panic("%s: cannot map the GIC", __func__);
 	}
+	void const *count;
+	unsigned int count_size;
+	unsigned int gicr_nregions = 1;
+	if (SecureDTGetProperty(gic, "#redistributor-regions", &count, &count_size) == kSuccess && count_size == 4) {
+		gicr_nregions = OSSwapBigToHostInt32(*(uint32_t const *)count);
+	}
+	if (gicr_nregions < 1 || gicr_nregions > GICR_REGIONS_MAX || size < (1 + gicr_nregions) * 2 * sizeof(uint64_t)) {
+		panic("%s: %u redistributor regions", __func__, gicr_nregions);
+	}
+	for (unsigned int i = 0; i < gicr_nregions; i++) {
+		gic_map_redistributors(soc_base_phys + reg[2 * i + 2], reg[2 * i + 3]);
+	}
+#if HAS_PIE_GIC_ITS
+	DTEntry its;
+	if (find_below(armio, "arm,gic-v3-its", &its)) {
+		uint32_t limit = GICD_TYPER_LPIS(read32(gicd_base + GICD_TYPER));
+		gic_nlpis = limit != 0 && limit < 31 && (2u << limit) < GIC_LPIS ? 2u << limit : GIC_LPIS;
+	}
+#endif
 
 	gic_nirqs = 32 * (GICD_TYPER_ITLINES(read32(gicd_base + GICD_TYPER)) + 1);
 	if (gic_nirqs > 1020) {
@@ -217,15 +282,10 @@ gic_find_redistributor(uint64_t mpidr)
 {
 	uint32_t aff = (uint32_t)(((mpidr >> 32) & 0xff) << 24) | (uint32_t)(mpidr & 0xffffff);
 
-	for (vm_offset_t off = 0; off + GICR_FRAME_SIZE <= gicr_size;) {
-		uint64_t typer = read64(gicr_base + off + GICR_TYPER);
-		if ((uint32_t)(typer >> 32) == aff) {
-			return gicr_base + off;
+	for (unsigned int i = 0; i < gicr_nframes; i++) {
+		if (gicr_frames[i].aff == aff) {
+			return gicr_frames[i].base;
 		}
-		if (typer & GICR_TYPER_LAST) {
-			break;
-		}
-		off += (typer & GICR_TYPER_VLPIS) ? GICR_FRAME_SIZE_VLPI : GICR_FRAME_SIZE;
 	}
 	return 0;
 }
@@ -307,7 +367,7 @@ pe_gic_is_timer(uint32_t irq)
 void
 pe_gic_set_pending_irq(uint32_t irq)
 {
-	gic_pending_irq[cpu_number()] = irq;
+	gic_pending_irq[cpu_number()] = irq >= PIE_GIC_LPI_MIN ? irq - PIE_GIC_LPI_MIN + PIE_GIC_LPI_IRQ : irq;
 }
 
 uint32_t
@@ -333,12 +393,36 @@ pe_gic_send_ipi(unsigned int cpu_mpidr)
 uint32_t
 pe_gic_num_irqs(void)
 {
-	return gic_nirqs;
+	return gic_nlpis ? PIE_GIC_LPI_IRQ + gic_nlpis : gic_nirqs;
+}
+
+uint32_t
+pe_gic_num_lpis(void)
+{
+	return gic_nlpis;
+}
+
+vm_offset_t
+pe_gic_boot_redistributor(void)
+{
+	return gicr_cpu[ml_get_boot_cpu_number()];
+}
+
+void
+pe_gic_set_lpi_enable(void (*fn)(uint32_t lpi, bool enable))
+{
+	gic_lpi_enable = fn;
 }
 
 void
 pe_gic_enable_irq(uint32_t irq, bool enable)
 {
+	if (irq >= PIE_GIC_LPI_IRQ && irq - PIE_GIC_LPI_IRQ < gic_nlpis) {
+		if (gic_lpi_enable) {
+			gic_lpi_enable(irq - PIE_GIC_LPI_IRQ, enable);
+		}
+		return;
+	}
 	if (irq >= gic_nirqs) {
 		return;
 	}
@@ -370,7 +454,7 @@ pe_gic_set_edge(uint32_t irq, bool edge)
 bool
 pe_gic_is_edge(uint32_t irq)
 {
-	if (irq < 16) {
+	if (irq < 16 || irq >= PIE_GIC_LPI_IRQ) {
 		return true;
 	}
 	if (irq < 32 || irq >= gic_nirqs) {

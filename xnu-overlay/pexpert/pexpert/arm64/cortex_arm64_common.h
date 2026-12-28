@@ -15,7 +15,7 @@
 #define ARM_ARCH_TIMER
 #define ARM_WFI_KEEPS_CACHES                 1
 
-#define CPU_PHYS_ID_AFF1_AFF0                1
+#define CPU_PHYS_ID_MASK                     0xffffff
 
 #define CPU_VERSION_A0                       0x00
 #define CPU_VERSION_A1                       0x01

@@ -1,0 +1,52 @@
+Description: Processor numbers of three levels
+ The number that a processor reads from MPIDR_EL1 has a third level on large
+ servers. The code at the start of a processor and ml_get_cpu_number()
+ compared two levels with the number in the device tree, so such a processor
+ waited for ever. A board gives the levels that count as CPU_PHYS_ID_MASK.
+Author: The Blueberry Pie OS Authors
+Forwarded: not-needed
+Last-Update: 2026-12-27
+
+--- a/xnu/osfmk/arm64/machine_routines.c
++++ b/xnu/osfmk/arm64/machine_routines.c
+@@ -28,6 +28,7 @@
+ /* Modified 2026-11-01: Raspberry Pi 4 and 5 support (APSL 2.0 section 2.2(b)). */
+ /* Modified 2026-11-18: Rockchip RK3566 support (APSL 2.0 section 2.2(b)). */
+ /* Modified 2026-12-25: time limits for fast counters (APSL 2.0 section 2.2(b)). */
++/* Modified 2026-12-27: processor numbers of three levels (APSL 2.0 section 2.2(b)). */
+ 
+ #include <arm64/machine_machdep.h>
+ #include <arm64/proc_reg.h>
+@@ -1430,7 +1431,11 @@ ml_get_boot_cluster_type(void)
+ int
+ ml_get_cpu_number(uint32_t phys_id)
+ {
++#if CPU_PHYS_ID_MASK
++	phys_id &= CPU_PHYS_ID_MASK;
++#else
+ 	phys_id &= MPIDR_AFF1_MASK | MPIDR_AFF0_MASK;
++#endif
+ 
+ 	for (unsigned i = 0; i < topology_info.num_cpus; i++) {
+ 		if (topology_info.cpus[i].phys_id == phys_id) {
+--- a/xnu/osfmk/arm64/start.s
++++ b/xnu/osfmk/arm64/start.s
+@@ -26,6 +26,7 @@
+  * @APPLE_OSREFERENCE_LICENSE_HEADER_END@
+  */
+ /* Modified 2026-11-01: Raspberry Pi 4 and 5 support (APSL 2.0 section 2.2(b)). */
++/* Modified 2026-12-27: processor numbers of three levels (APSL 2.0 section 2.2(b)). */
+ #include "assym.s"
+ #include <arm64/asm.h>
+ #include <arm64/proc_reg.h>
+@@ -144,7 +145,9 @@ LEXT(reset_vector)
+ 	adrp	x19, EXT(ResetHandlerData)@page			// Get address of the reset handler data
+ 	add		x19, x19, EXT(ResetHandlerData)@pageoff
+ 	mrs		x15, MPIDR_EL1						// Load MPIDR to get CPU number
+-#if HAS_CLUSTER || CPU_PHYS_ID_AFF1_AFF0
++#if CPU_PHYS_ID_MASK
++	and		x0, x15, #CPU_PHYS_ID_MASK			// Affinity0 to Affinity2
++#elif HAS_CLUSTER
+ 	and		x0, x15, #0xFFFF					// CPU number in Affinity0, cluster ID in Affinity1
+ #else
+ 	and		x0, x15, #0xFF						// CPU number is in MPIDR Affinity Level 0
