@@ -114,7 +114,7 @@ evdev_console_set_leds(thread_call_param_t p0, thread_call_param_t p1)
 		struct evdev_dev *evdev = evdev_console_leds[i];
 		if (evdev != NULL) {
 			evdev_inject_event(evdev, EV_LED, LED_CAPSL, caps);
-			evdev_inject_event(evdev, EV_SYN, SYN_REPORT, 1);
+			evdev_inject_event(evdev, EV_SYN, SYN_REPORT, 0);
 		}
 	}
 	lck_mtx_unlock(&evdev_console_mtx);

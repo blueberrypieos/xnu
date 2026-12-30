@@ -25,6 +25,7 @@
  * SUCH DAMAGE.
  */
 /* Modified 2026-11-01: the xnu kernel's interfaces are used. */
+/* Modified 2026-12-28: EVIOCSFF gives the new effect's number back. */
 
 #ifndef	_EVDEV_INPUT_H
 #define	_EVDEV_INPUT_H
@@ -105,7 +106,7 @@ struct input_keymap_entry {
 #define	EVIOCGABS(abs)		_IOR(EVDEV_IOC_MAGIC, 0x40 + (abs), struct input_absinfo)	/* get abs value/limits */
 #define	EVIOCSABS(abs)		_IOW(EVDEV_IOC_MAGIC, 0xc0 + (abs), struct input_absinfo)	/* set abs value/limits */
 
-#define	EVIOCSFF		_IOW(EVDEV_IOC_MAGIC, 0x80, struct ff_effect)	/* send a force effect to a force feedback device */
+#define	EVIOCSFF		_IOWR(EVDEV_IOC_MAGIC, 0x80, struct ff_effect)	/* send a force effect to a force feedback device */
 #define	EVIOCRMFF		_IOWINT(EVDEV_IOC_MAGIC, 0x81)			/* Erase a force effect */
 #define	EVIOCGEFFECTS		_IOR(EVDEV_IOC_MAGIC, 0x84, int)		/* Report number of effects playable at the same time */
 

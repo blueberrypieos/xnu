@@ -29,6 +29,7 @@
  * Publish read-only device information under kern.evdev.input. */
 /* Modified 2026-12-16: Share the default event node permissions with uinput. */
 /* Modified 2026-12-16: Publish device information for the lifetime of each event node. */
+/* Modified 2026-12-28: Release rumble effects with their reader. */
 
 #include <sys/param.h>
 #include <sys/stat.h>
@@ -1051,6 +1052,7 @@ evdev_dispose_client(struct evdev_dev *evdev, struct evdev_client *client)
 
 	EVDEV_LIST_LOCK_ASSERT(evdev);
 
+	evdev_ff_release(client);
 	if (evdev->ev_lock_type != EV_LOCK_MTX)
 		EVDEV_LOCK(evdev);
 	CK_SLIST_REMOVE(&evdev->ev_clients, client, evdev_client, ec_link);

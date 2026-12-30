@@ -12,6 +12,7 @@
 #include <kern/clock.h>
 #include <kern/thread.h>
 #include <libkern/OSByteOrder.h>
+#include <pexpert/arm64/board_config.h>
 
 #include "../rpi/RPiPlatform.h"
 #include "PIEUSB.h"
@@ -78,6 +79,9 @@ struct TRB {
 #define WAIT_RING_STOPPED 1
 #define BULK_TIMEOUT_MS 10000
 #define DMA_FREE_MAX    128
+#define PORT_RESETS     4
+#define PORT_RESET_PAUSE_MS 250
+#define PORT_RETRY_MS   5000
 
 struct Ring {
 	volatile struct TRB *trbs;
@@ -285,6 +289,7 @@ class XHCIController : public PIEUSBHost
 	bool queuesStand;                       /* restartQueues has work */
 	bool stopping;
 	uint32_t portSlot[256];
+	uint64_t portRetry[256];
 
 	uint32_t r32(uintptr_t base, uint32_t off) { return *(volatile uint32_t *)(base + off); }
 	void w32(uintptr_t base, uint32_t off, uint32_t v) { *(volatile uint32_t *)(base + off) = v; }
@@ -381,6 +386,9 @@ class XHCIController : public PIEUSBHost
 	IOReturn controlReadExact(uint32_t slot, uint8_t bmRequestType, uint8_t bRequest, uint16_t wValue,
 	    uint16_t wIndex, uint16_t wLength, void *data);
 	void setupHub(uint32_t slot, const uint8_t *cfg, uint32_t cfgLength);
+	void sleepAndMindQueues(uint32_t ms);
+	bool readHubPort(uint32_t slot, uint8_t port, uint16_t *status, uint16_t *change);
+	bool resetHubPort(uint32_t slot, uint8_t port, bool super, uint16_t *status, uint16_t *change);
 	void scanHub(uint32_t slot);
 
 public:
@@ -1372,7 +1380,7 @@ XHCIController::openQueue(uint32_t slot, struct BulkQueue *s, uint32_t bytes, ui
 	bytes = s->requestAction != NULL ? (uint32_t)round_page_32(bytes) : bytes;
 	s->mem = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task, kIODirectionInOut |
 	    kIOMemoryPhysicallyContiguous | kIOMapWriteCombineCache |
-	    (s->requestAction != NULL ? kIOMemoryKernelUserShared : 0), bytes, 0x7fff0000ULL);
+	    (s->requestAction != NULL ? kIOMemoryKernelUserShared : 0), bytes, PIE_DMA_MASK & ~0xffffULL);
 	if (s->mem != NULL) {
 		s->mem->performOperation(kIOMemoryIncoherentIOFlush, 0, bytes);
 		s->map = s->mem->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapWriteCombineCache);
@@ -2093,7 +2101,7 @@ XHCIController::openRequests(uint32_t slot, const struct PIEUSBEndpoint *ep, uin
 		c->action = action;
 		c->mem = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task, kIODirectionInOut |
 		    kIOMemoryPhysicallyContiguous | kIOMapWriteCombineCache | kIOMemoryKernelUserShared,
-		    round_page_32(size), 0x7fff0000ULL);
+		    round_page_32(size), PIE_DMA_MASK & ~0xffffULL);
 		uint64_t phys = 0;
 		if (c->mem != NULL) {
 			c->mem->performOperation(kIOMemoryIncoherentIOFlush, 0, round_page_32(size));
@@ -2578,18 +2586,36 @@ XHCIController::attachPort(uint32_t port, bool reset)
 {
 	uintptr_t sc = op + OP_PORTSC + 0x10 * (port - 1);
 	uint32_t portsc = r32(sc, 0);
-	if (reset || !(portsc & PORTSC_PED)) {
+	bool again = portRetry[port] != 0;
+	portRetry[port] = 0;
+	for (int i = 1; reset || !(portsc & PORTSC_PED); i++) {
+		reset = false;
 		w32(sc, 0, (portsc & ~(PORTSC_PED | PORTSC_CHANGES)) | PORTSC_PR);
-		for (int i = 0; i < 100 && !(r32(sc, 0) & PORTSC_PRC); i++) {
-			IOSleep(5);
+		for (int j = 0; j < 100 && !(r32(sc, 0) & PORTSC_PRC); j++) {
+			sleepAndMindQueues(5);
 		}
 		portsc = r32(sc, 0);
 		w32(sc, 0, (portsc & ~(PORTSC_PED | PORTSC_CHANGES)) | PORTSC_PRC);
-		IOSleep(10);
+		sleepAndMindQueues(10);
 		portsc = r32(sc, 0);
-		if (!(portsc & PORTSC_PED)) {
-			IOLog("XHCI: port %u: not enabled after reset (0x%08x)\n", port, portsc);
+		if (portsc & PORTSC_CSC) {
 			return;
+		}
+		if (!(portsc & PORTSC_PED)) {
+			if (!again) {
+				IOLog("XHCI: port %u: not enabled after reset %d of %d (0x%08x)%s\n", port, i, PORT_RESETS, portsc,
+				    i == PORT_RESETS ? ", now one every 5 s" : "");
+			}
+			if (again || i == PORT_RESETS) {
+				portSlot[port] = 0xffffffff;
+				clock_interval_to_deadline(PORT_RETRY_MS, kMillisecondScale, &portRetry[port]);
+				return;
+			}
+			sleepAndMindQueues(PORT_RESET_PAUSE_MS);
+			portsc = r32(sc, 0);
+			if (!(portsc & PORTSC_CCS) || (portsc & PORTSC_CSC)) {
+				return;
+			}
 		}
 	}
 	uint8_t speed = (uint8_t)((portsc >> PORTSC_SPEED_SHIFT) & 0xf);
@@ -2963,6 +2989,60 @@ XHCIController::setupHub(uint32_t slot, const uint8_t *cfg, uint32_t cfgLength)
 	}
 }
 
+/* On the enumeration thread, so that a port that needs time does not keep the standing queues of other devices waiting. */
+void
+XHCIController::sleepAndMindQueues(uint32_t ms)
+{
+	uint64_t deadline;
+	clock_interval_to_deadline(ms, kMillisecondScale, &deadline);
+	IOLockLock(portLock);
+	for (;;) {
+		if (queuesStand && !stopping) {
+			queuesStand = false;
+			IOLockUnlock(portLock);
+			restartQueues();
+			IOLockLock(portLock);
+		} else if (IOLockSleepDeadline(portLock, &portsChanged, deadline, THREAD_UNINT) == THREAD_TIMED_OUT) {
+			break;
+		}
+	}
+	IOLockUnlock(portLock);
+}
+
+bool
+XHCIController::readHubPort(uint32_t slot, uint8_t port, uint16_t *status, uint16_t *change)
+{
+	uint8_t st[4];
+	*status = *change = 0;
+	if (controlReadExact(slot, 0xa3, 0, 0, port, 4, st) != kIOReturnSuccess) {
+		return false;
+	}
+	*status = OSReadLittleInt16(st, 0);
+	*change = OSReadLittleInt16(st, 2);
+	return true;
+}
+
+bool
+XHCIController::resetHubPort(uint32_t slot, uint8_t port, bool super, uint16_t *status, uint16_t *change)
+{
+	controlTransfer(slot, 0x23, 3, FEAT_PORT_RESET, port, 0, NULL, NULL);
+	for (int i = 0; i < 50; i++) {
+		sleepAndMindQueues(10);
+		if (readHubPort(slot, port, status, change) && (*change & HUB_C_PORT_RESET)) {
+			break;
+		}
+	}
+	controlTransfer(slot, 0x23, 1, FEAT_C_PORT_RESET, port, 0, NULL, NULL);
+	if (super) {
+		controlTransfer(slot, 0x23, 1, FEAT_C_BH_PORT_RESET, port, 0, NULL, NULL);
+		controlTransfer(slot, 0x23, 1, FEAT_C_PORT_LINK_STATE, port, 0, NULL, NULL);
+	} else {
+		controlTransfer(slot, 0x23, 1, FEAT_C_PORT_ENABLE, port, 0, NULL, NULL);
+	}
+	sleepAndMindQueues(10);
+	return readHubPort(slot, port, status, change);
+}
+
 void
 XHCIController::scanHub(uint32_t slot)
 {
@@ -3016,29 +3096,33 @@ XHCIController::scanHub(uint32_t slot)
 		if (d->hubChild[p] != 0 || d->depth >= 5) {
 			continue;
 		}
-		controlTransfer(slot, 0x23, 3, FEAT_PORT_RESET, p, 0, NULL, NULL);
-		for (int i = 0; i < 50; i++) {
-			IOSleep(10);
-			if (controlReadExact(slot, 0xa3, 0, 0, p, 4, st) == kIOReturnSuccess &&
-			    (OSReadLittleInt16(st, 2) & HUB_C_PORT_RESET)) {
+		bool enabled = false;
+		for (int i = 1;; i++) {
+			bool answer = resetHubPort(slot, p, super, &status, &change);
+			if (answer && (!(status & HUB_PORT_CONNECTION) || (change & HUB_C_PORT_CONNECTION))) {
+				break;
+			}
+			if (answer && (status & HUB_PORT_ENABLE)) {
+				enabled = true;
+				break;
+			}
+			IOLog("XHCI: slot %u port %u: not enabled after reset %d of %d (0x%04x)\n", slot, p, i, PORT_RESETS, status);
+			if (!answer || i == PORT_RESETS) {
+				d->hubChild[p] = 0xff;
+				break;
+			}
+			sleepAndMindQueues(PORT_RESET_PAUSE_MS);
+			if (!readHubPort(slot, p, &status, &change)) {
+				d->hubChild[p] = 0xff;
+				break;
+			}
+			if (!(status & HUB_PORT_CONNECTION) || (change & HUB_C_PORT_CONNECTION)) {
 				break;
 			}
 		}
-		controlTransfer(slot, 0x23, 1, FEAT_C_PORT_RESET, p, 0, NULL, NULL);
-		if (super) {
-			controlTransfer(slot, 0x23, 1, FEAT_C_BH_PORT_RESET, p, 0, NULL, NULL);
-			controlTransfer(slot, 0x23, 1, FEAT_C_PORT_LINK_STATE, p, 0, NULL, NULL);
-		} else {
-			controlTransfer(slot, 0x23, 1, FEAT_C_PORT_ENABLE, p, 0, NULL, NULL);
-		}
-		IOSleep(10);
-		if (controlReadExact(slot, 0xa3, 0, 0, p, 4, st) != kIOReturnSuccess ||
-		    !(OSReadLittleInt16(st, 0) & HUB_PORT_ENABLE)) {
-			IOLog("XHCI: slot %u port %u: not enabled after reset\n", slot, p);
-			d->hubChild[p] = 0xff;
+		if (!enabled) {
 			continue;
 		}
-		status = OSReadLittleInt16(st, 0);
 		uint8_t speed = super ? SPEED_SUPER : (status & HUB_PORT_LOW_SPEED) ? SPEED_LOW :
 		    (status & HUB_PORT_HIGH_SPEED) ? SPEED_HIGH : SPEED_FULL;
 		uint32_t route = d->route | (uint32_t)(p < 15 ? p : 15) << (4 * d->depth);
@@ -3068,8 +3152,10 @@ XHCIController::scanPorts(void)
 				detachDevice(portSlot[port]);
 			}
 			portSlot[port] = 0;
+			portRetry[port] = 0;
 		}
-		if ((portsc & PORTSC_CCS) && portSlot[port] == 0) {
+		bool retry = portRetry[port] != 0 && mach_absolute_time() >= portRetry[port];
+		if ((portsc & PORTSC_CCS) && (portSlot[port] == 0 || retry)) {
 			attachPort(port, renew);
 		}
 	}
@@ -3096,7 +3182,17 @@ XHCIController::enumerationThread(void *arg, wait_result_t wr)
 				self->restartQueues();
 				IOLockLock(self->portLock);
 			} else {
-				IOLockSleep(self->portLock, &self->portsChanged, THREAD_UNINT);
+				uint64_t retry = 0;
+				for (uint32_t port = 1; port < 256; port++) {
+					if (self->portRetry[port] != 0 && (retry == 0 || self->portRetry[port] < retry)) {
+						retry = self->portRetry[port];
+					}
+				}
+				if (retry == 0) {
+					IOLockSleep(self->portLock, &self->portsChanged, THREAD_UNINT);
+				} else if (IOLockSleepDeadline(self->portLock, &self->portsChanged, retry, THREAD_UNINT) == THREAD_TIMED_OUT) {
+					self->portsChanged = true;
+				}
 			}
 		}
 		self->portsChanged = false;
@@ -3184,7 +3280,7 @@ XHCIController::start(IOService *provider)
 
 	poolMem = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
 	    kIODirectionInOut | kIOMemoryPhysicallyContiguous | kIOMapWriteCombineCache, POOL_SIZE,
-	    0x7ffff000ULL);
+	    PIE_DMA_MASK & ~0xfffULL);
 	if (poolMem == NULL) {
 		IOLog("XHCI: no DMA memory\n");
 		return false;

@@ -21,9 +21,9 @@ enum {
 };
 
 enum {
-	CMD_RS = 1U << 0, CMD_HCRESET = 1U << 1, CMD_ASE = 1U << 5, CMD_ITC_SHIFT = 16,
+	CMD_RS = 1U << 0, CMD_HCRESET = 1U << 1, CMD_ASE = 1U << 5, CMD_IAAD = 1U << 6, CMD_ITC_SHIFT = 16,
 	STS_INT = 1U << 0, STS_ERR = 1U << 1, STS_PCD = 1U << 2, STS_HSE = 1U << 4,
-	STS_HCH = 1U << 12, STS_ASS = 1U << 15,
+	STS_IAA = 1U << 5, STS_HCH = 1U << 12, STS_ASS = 1U << 15,
 	HCS_PPC = 1U << 4, HCC_64BIT = 1U << 0,
 
 	PORT_CCS = 1U << 0, PORT_CSC = 1U << 1, PORT_PE = 1U << 2, PORT_PEC = 1U << 3, PORT_OCC = 1U << 5,
@@ -48,6 +48,7 @@ enum {
 };
 
 #define TD_BYTES(tok)   (((tok) >> TD_BYTES_SHIFT) & 0x7fff)
+#define TD_CERR(tok)    (((tok) >> 10) & 3)
 
 struct QTD {
 	uint32_t next, alt, token, buffer[5], bufferHigh[5];
@@ -76,6 +77,17 @@ struct QHW {
 #define CTL_TIMEOUT_MS  2000
 #define BULK_TIMEOUT_MS 10000
 #define SPEED_HIGH      3
+#define PORT_RESETS     4
+#define PORT_RESET_PAUSE_MS 250
+#define REQUEST_BUFFERS_MAX    8
+#define REQUEST_BYTES_MAX      (1024 * 1024)
+#define REQUEST_SIZE_MAX       (256 * 1024)
+#define REQUEST_CONTROL_MAX    65536
+/* Every request's parts and empty packet, and one descriptor that is never active. */
+#define REQUEST_TDS     (REQUEST_BYTES_MAX / CHUNK + REQUEST_BUFFERS_MAX + 1)
+#define CONTROL_TDS     (REQUEST_CONTROL_MAX / CHUNK + 2)
+/* The descriptors, and the setup packet. */
+#define CONTROL_BYTES   ((CONTROL_TDS + 1) * sizeof(struct QTD))
 
 struct EHCIQH {
 	volatile struct QHW *hw;
@@ -102,10 +114,29 @@ struct EHCIPipe {
 	OSObject *target;
 	PIEUSBQueueAction action;
 	struct EHCIPipe *nextActive;
+	/* A pipe of requests has requestAction. Its descriptors from head to tail are the requests in their order. */
+	PIEUSBRequestAction requestAction;
+	uint32_t done[REQUEST_BUFFERS_MAX];     /* bytes that were transferred before its descriptors were written */
+	uint32_t parts[REQUEST_BUFFERS_MAX];    /* descriptors, with the one of an empty packet at the end */
+	uint32_t zero;                          /* these end with an empty packet */
+	uint32_t cancelling;                    /* these, as long as they have not ended by themselves */
+};
+
+/* The requests on endpoint 0, one at a time. controlTransfer waits for it, or cancels it. */
+struct EHCIControl {
+	IOBufferMemoryDescriptor *mem;
+	uint32_t bufferPhys, size, length, moved;
+	volatile struct QTD *tds;
+	uint32_t tdsPhys, parts;                /* parts: of the data stage */
+	OSObject *target;
+	PIEUSBRequestAction action;
+	bool busy;                              /* changes in the gate and under waitLock */
+	bool halted;                            /* endpoint 0 is started anew before its next use */
 };
 
 struct EHCIDevice {
 	bool used, gone;
+	bool renew;                             /* a reset was asked for */
 	uint32_t generation;
 	uint8_t address, port, depth;
 	uint32_t route;
@@ -118,6 +149,7 @@ struct EHCIDevice {
 	uint8_t *setup, *buf;
 	uint32_t setupPhys, bufPhys;
 	struct EHCIPipe *pipes[32];
+	struct EHCIControl *control;
 };
 
 static inline uint32_t
@@ -202,22 +234,31 @@ EHCIController::allocDMA(size_t size, size_t align, uint32_t *phys)
 {
 	void *virt = NULL;
 	IOLockLock(dmaLock);
-	for (uint32_t i = 0; i < dmaFreeCount; i++) {
-		if (dmaFree[i].size == size && (dmaFree[i].phys & (align - 1)) == 0) {
-			virt = dmaFree[i].virt;
-			*phys = dmaFree[i].phys;
+	for (uint32_t i = 0; i <= dmaFreeCount; i++) {
+		bool top = i == dmaFreeCount;
+		uint32_t base = top ? poolPhys + (uint32_t)poolUsed : dmaFree[i].phys;
+		size_t space = top ? POOL_SIZE - poolUsed : dmaFree[i].size;
+		size_t pad = -base & (uint32_t)(align - 1);
+		if (pad + size > space) {
+			continue;
+		}
+		if (pad && (top || pad + size < space) && dmaFreeCount == sizeof(dmaFree) / sizeof(dmaFree[0])) {
+			continue;
+		}
+		*phys = base + (uint32_t)pad;
+		virt = pool + (*phys - poolPhys);
+		if (top) {
+			poolUsed += pad + size;
+		} else if (pad + size < space) {
+			dmaFree[i].phys = *phys + (uint32_t)size;
+			dmaFree[i].size -= (uint32_t)(pad + size);
+		} else {
 			dmaFree[i] = dmaFree[--dmaFreeCount];
-			break;
 		}
-	}
-	if (virt == NULL) {
-		uint64_t at = ((uint64_t)poolPhys + poolUsed + align - 1) & ~(uint64_t)(align - 1);
-		size_t start = (size_t)(at - poolPhys);
-		if (start + size <= POOL_SIZE) {
-			poolUsed = start + size;
-			virt = pool + start;
-			*phys = (uint32_t)at;
+		if (pad) {
+			dmaFree[dmaFreeCount++] = { base, (uint32_t)pad };
 		}
+		break;
 	}
 	IOLockUnlock(dmaLock);
 	if (virt != NULL) {
@@ -233,11 +274,23 @@ EHCIController::freeDMA(void *virt, uint32_t phys, size_t size)
 		return;
 	}
 	IOLockLock(dmaLock);
-	if (dmaFreeCount < sizeof(dmaFree) / sizeof(dmaFree[0])) {
-		dmaFree[dmaFreeCount].virt = virt;
-		dmaFree[dmaFreeCount].phys = phys;
-		dmaFree[dmaFreeCount].size = size;
-		dmaFreeCount++;
+	for (uint32_t i = 0; i < dmaFreeCount;) {
+		if (dmaFree[i].phys + dmaFree[i].size == phys) {
+			phys = dmaFree[i].phys;
+		} else if (phys + size != dmaFree[i].phys) {
+			i++;
+			continue;
+		}
+		size += dmaFree[i].size;
+		dmaFree[i] = dmaFree[--dmaFreeCount];
+	}
+	if (phys - poolPhys + size == poolUsed) {
+		poolUsed -= size;
+	} else if (dmaFreeCount < sizeof(dmaFree) / sizeof(dmaFree[0])) {
+		dmaFree[dmaFreeCount++] = { phys, (uint32_t)size };
+	} else if (!dmaLost) {
+		dmaLost = true;
+		IOLog("EHCI: DMA free list full, block lost\n");
 	}
 	IOLockUnlock(dmaLock);
 }
@@ -345,7 +398,7 @@ EHCIController::pauseAsync(void)
 	if (dead || !waitAsync(true)) {
 		return false;
 	}
-	w32(op, OP_USBCMD, r32(op, OP_USBCMD) & ~CMD_ASE);
+	w32(op, OP_USBCMD, r32(op, OP_USBCMD) & ~(CMD_ASE | CMD_IAAD));
 	return waitAsync(false);
 }
 
@@ -359,7 +412,7 @@ bool
 EHCIController::resumeAsync(void)
 {
 	w32(op, OP_ASYNCLISTADDR, asyncHead->phys);
-	w32(op, OP_USBCMD, r32(op, OP_USBCMD) | CMD_ASE);
+	w32(op, OP_USBCMD, (r32(op, OP_USBCMD) & ~CMD_IAAD) | CMD_ASE);
 	return waitAsync(true);
 }
 
@@ -384,6 +437,65 @@ EHCIController::unlinkQH(struct EHCIQH *qh)
 	}
 	unlinkEntry(qh);
 	return resumeAsync();
+}
+
+/*
+ * The advance doorbell, rung twice: after its answer the controller holds
+ * nothing of a queue head that left the list before (EHCI 1.0 section
+ * 4.8.2), some only after the second one. The schedule goes on meanwhile.
+ * False without an answer within 5 ms, in which the schedule goes on too, or
+ * once the controller has stopped working. With lock held.
+ */
+bool
+EHCIController::advanceAsync(void)
+{
+	for (int ring = 0; ring < 2; ring++) {
+		bool rung = false;
+		for (int i = 0;; i++) {
+			uint32_t sts = r32(op, OP_USBSTS), cmd = r32(op, OP_USBCMD);
+			__builtin_arm_dmb(0xf);
+			if (dead) {
+				return false;
+			}
+			if (sts & (STS_HCH | STS_HSE)) {
+				haltDied(sts);
+				return false;
+			}
+			if (!(cmd & CMD_IAAD) && !rung) {
+				w32(op, OP_USBSTS, STS_IAA);
+				w32(op, OP_USBCMD, cmd | CMD_IAAD);
+				rung = true;
+			} else if (!(cmd & CMD_IAAD) && (sts & STS_IAA)) {
+				break;
+			}
+			if (i == 500) {
+				return false;
+			}
+			IODelay(10);
+		}
+	}
+	w32(op, OP_USBSTS, STS_IAA);
+	return true;
+}
+
+/*
+ * As unlinkQH, while the transfers of others go on. Only if the controller
+ * does not answer the doorbell is the schedule stopped.
+ */
+bool
+EHCIController::withdrawQH(struct EHCIQH *qh)
+{
+	if (qh == NULL) {
+		return true;
+	}
+	if (!qh->linked) {
+		return !dead;
+	}
+	if (dead || !waitAsync(true)) {
+		return false;
+	}
+	unlinkEntry(qh);
+	return advanceAsync() || (pauseAsync() && resumeAsync());
 }
 
 /*
@@ -467,6 +579,27 @@ EHCIController::working(void)
 		return false;
 	}
 	return true;
+}
+
+/*
+ * A program can make its calls again and again. If one of the kernel's
+ * drivers waits for the lock, it is its turn before the program's next call.
+ */
+void
+EHCIController::lockForDriver(void)
+{
+	OSIncrementAtomic(&driversWaiting);
+	IOLockLock(lock);
+	OSDecrementAtomic(&driversWaiting);
+}
+
+void
+EHCIController::unlockProgram(void)
+{
+	IOLockUnlock(lock);
+	if (driversWaiting != 0) {
+		IOSleep(1);
+	}
 }
 
 bool
@@ -593,8 +726,8 @@ IOReturn
 EHCIController::controlTransfer(uint32_t slot, uint8_t bmRequestType, uint8_t bRequest, uint16_t wValue,
     uint16_t wIndex, uint16_t wLength, void *data, uint32_t *actual, uint32_t generation)
 {
-	IOLockLock(lock);
-	IOReturn ret = current(slot, generation) ?
+	lockForDriver();
+	IOReturn ret = current(slot, generation) && takeControlLocked(slot) ?
 	    controlLocked(slot, bmRequestType, bRequest, wValue, wIndex, wLength, data, actual) : kIOReturnNoDevice;
 	IOLockUnlock(lock);
 	return ret;
@@ -622,7 +755,7 @@ EHCIController::bulkTransfer(uint32_t slot, const struct PIEUSBEndpoint *ep, voi
 	}
 	bool in = (ep->address & 0x80) != 0;
 	uint32_t index = pipe_index(ep->address);
-	IOLockLock(lock);
+	lockForDriver();
 	if (!current(slot, generation)) {
 		IOLockUnlock(lock);
 		return kIOReturnNoDevice;
@@ -720,7 +853,7 @@ EHCIController::bulkTransfer(uint32_t slot, const struct PIEUSBEndpoint *ep, voi
 IOReturn
 EHCIController::resetPipe(uint32_t slot, uint8_t endpointAddress, uint32_t generation)
 {
-	IOLockLock(lock);
+	lockForDriver();
 	if (!current(slot, generation)) {
 		IOLockUnlock(lock);
 		return kIOReturnNoDevice;
@@ -904,7 +1037,7 @@ EHCIController::startQueue(uint32_t slot, const struct PIEUSBEndpoint *ep, uint3
 		return kIOReturnBadArgument;
 	}
 	uint32_t index = pipe_index(ep->address);
-	IOLockLock(lock);
+	lockForDriver();
 	if (!current(slot, generation)) {
 		IOLockUnlock(lock);
 		return kIOReturnNoDevice;
@@ -995,7 +1128,7 @@ EHCIController::gatedQueueOut(OSObject *owner, void *args, void *arg1, void *arg
 		return kIOReturnNoDevice;
 	}
 	struct EHCIPipe *p = self->devices[a->slot].pipes[a->index];
-	if (p == NULL || !p->queue || p->in) {
+	if (p == NULL || !p->queue || p->in || p->requestAction != NULL) {
 		return kIOReturnNotFound;
 	}
 	if (p->halted) {
@@ -1071,12 +1204,17 @@ EHCIController::stopQueue(uint32_t slot, uint8_t endpointAddress, uint32_t gener
 		return current(slot, generation) ? kIOReturnBadArgument : kIOReturnNoDevice;
 	}
 	struct EHCIPipe *p = NULL;
-	IOLockLock(lock);
+	lockForDriver();
 	IOReturn ret = workLoop->runAction(&EHCIController::gatedQueueTake, this, (void *)(uintptr_t)slot,
 	    (void *)(uintptr_t)pipe_index(endpointAddress), (void *)(uintptr_t)generation, &p);
-	bool unlinked = ret == kIOReturnSuccess && p != NULL && !stopRequested() && unlinkQH(p->qh);
+	bool unlinked = ret == kIOReturnSuccess && p != NULL && !stopRequested() &&
+	    (p->requestAction != NULL ? withdrawQH(p->qh) : unlinkQH(p->qh));
 	bool live = current(slot, generation);
-	IOLockUnlock(lock);
+	if (p != NULL && p->requestAction != NULL) {
+		unlockProgram();
+	} else {
+		IOLockUnlock(lock);
+	}
 	if (ret != kIOReturnSuccess) {
 		return ret;
 	}
@@ -1087,6 +1225,739 @@ EHCIController::stopQueue(uint32_t slot, uint8_t endpointAddress, uint32_t gener
 		freePipe(p);
 	}
 	return !live ? kIOReturnNoDevice : unlinked ? kIOReturnSuccess : kIOReturnTimeout;
+}
+
+#pragma mark Requests
+
+/* Babble and a stall halt the queue head at once. Other errors halt it when their count reaches 0 (EHCI 1.0 table 3-16). */
+static IOReturn
+request_status(uint32_t token)
+{
+	return (token & TD_BABBLE) ? kIOReturnOverrun : TD_CERR(token) != 0 ? kIOReturnNotResponding : kIOReturnIOError;
+}
+
+/* What a descriptor for bytes bytes has transferred. */
+static inline uint32_t
+td_moved(uint32_t token, uint32_t bytes)
+{
+	return TD_BYTES(token) <= bytes ? bytes - TD_BYTES(token) : 0;
+}
+
+/* The bytes of a request's descriptor n. */
+static inline uint32_t
+part_bytes(uint32_t length, uint32_t n)
+{
+	uint32_t before = n * CHUNK;
+	return length <= before ? 0 : length - before < CHUNK ? length - before : CHUNK;
+}
+
+/*
+ * No requests, and the queue head before the first descriptor, but for the
+ * token bits in keep. The queue head is not in the schedule.
+ */
+void
+EHCIController::emptyRing(struct EHCIPipe *p, uint32_t keep)
+{
+	for (uint32_t i = 0; i < p->ntds; i++) {
+		p->tds[i].token = 0;
+	}
+	p->head = p->tail = 0;
+	p->qh->hw->next = p->tdsPhys;
+	p->qh->hw->alt = LINK_T;
+	p->qh->hw->token &= keep;
+	__builtin_arm_dmb(0xf);
+}
+
+/*
+ * What remains of a buffer's request, behind the others. The controller waits
+ * at the first of its descriptors, so that one becomes active last. The one
+ * behind them stays inactive.
+ */
+void
+EHCIController::putRequest(struct EHCIPipe *p, uint32_t b)
+{
+	uint32_t left = p->lengths[b] - p->done[b], buffer = p->buffersPhys + b * p->size + p->done[b];
+	uint32_t zero = (p->zero >> b) & 1;
+	uint32_t n = (left + CHUNK - 1) / CHUNK + zero;
+	n = n == 0 ? 1 : n;
+	uint32_t after = p->tdsPhys + (p->tail + n) % p->ntds * (uint32_t)sizeof(struct QTD);
+	for (uint32_t i = n; i-- > 0;) {
+		uint32_t at = (p->tail + i) % p->ntds, bytes = part_bytes(left, i);
+		volatile struct QTD *td = &p->tds[at];
+		td->alt = p->in ? after : LINK_T;
+		td_buffers(td, bytes != 0 ? buffer + i * CHUNK : p->buffersPhys);
+		p->owner[at] = (uint8_t)b;
+		__builtin_arm_dmb(0xf);
+		uint32_t token = td_token(p->in ? TD_PID_IN : TD_PID_OUT, bytes, 0);
+		td->token = p->in || i + 1 == n ? token : token & ~TD_IOC;
+	}
+	__builtin_arm_dmb(0xf);
+	p->parts[b] = n;
+	p->tail = (p->tail + n) % p->ntds;
+}
+
+void
+EHCIController::requestEnd(struct EHCIPipe *p, uint32_t b, uint32_t moved, IOReturn status)
+{
+	p->busy &= ~(1U << b);
+	p->cancelling &= ~(1U << b);
+	p->requestAction(p->target, p->ep.address, b, moved, status);
+}
+
+/*
+ * The requests that have ended, in their order. One that an action starts
+ * gets an interrupt of its own, so that none keeps the others waiting. In
+ * the gate.
+ */
+void
+EHCIController::processRequests(struct EHCIPipe *p)
+{
+	uint32_t end = p->tail;
+	while (!p->halted && p->head != end) {
+		uint32_t b = p->owner[p->head], n = p->parts[b], left = p->lengths[b] - p->done[b], moved = p->done[b];
+		uint32_t tok = 0, i = 0;
+		for (; i < n; i++) {
+			tok = p->tds[(p->head + i) % p->ntds].token;
+			if (!(tok & TD_HALTED) && (tok & TD_ACTIVE)) {
+				return;
+			}
+			moved += td_moved(tok, part_bytes(left, i));
+			if ((tok & TD_HALTED) || TD_BYTES(tok) != 0) {
+				break;
+			}
+		}
+		__builtin_arm_dmb(0xf);
+		if (tok & TD_HALTED) {
+			p->halted = true;
+			IOReturn status = request_status(tok);
+			if (status != kIOReturnNotResponding) {
+				IOLog("EHCI: address %u endpoint 0x%x: a request failed, status 0x%02x\n", p->slot, p->ep.address,
+				    tok & 0xff);
+			}
+			requestEnd(p, b, moved, status);
+			for (uint32_t other = 0; other < p->count; other++) {
+				if (p->busy & (1U << other)) {
+					requestEnd(p, other, 0, kIOReturnAborted);
+				}
+			}
+			return;
+		}
+		/* After a short packet the controller has gone past the rest. */
+		for (i++; i < n; i++) {
+			p->tds[(p->head + i) % p->ntds].token = 0;
+		}
+		p->head = (p->head + n) % p->ntds;
+		requestEnd(p, b, moved, kIOReturnSuccess);
+	}
+}
+
+/*
+ * The requests written anew without those in cancelling. The oldest one goes
+ * on where it stands, which the queue head's token says for the descriptor
+ * that is active in it. The queue head is not in the schedule, and no request
+ * is there that has ended.
+ */
+void
+EHCIController::repackRequests(struct EHCIPipe *p)
+{
+	uint32_t first = p->owner[p->head], left = p->lengths[first] - p->done[first];
+	for (uint32_t i = 0; i < p->parts[first]; i++) {
+		uint32_t at = (p->head + i) % p->ntds, tok = p->tds[at].token;
+		if (tok & TD_ACTIVE) {
+			tok = p->qh->hw->token;
+			if (!(tok & TD_ACTIVE) || (p->qh->hw->current & ~0x1fU) != p->tdsPhys + at * sizeof(struct QTD)) {
+				break;
+			}
+			p->done[first] += td_moved(tok, part_bytes(left, i));
+			break;
+		}
+		p->done[first] += part_bytes(left, i);
+	}
+	uint8_t order[REQUEST_BUFFERS_MAX];
+	uint32_t n = 0;
+	for (uint32_t at = p->head; at != p->tail;) {
+		uint32_t b = p->owner[at];
+		if (!(p->cancelling & (1U << b))) {
+			order[n++] = (uint8_t)b;
+		}
+		at = (at + p->parts[b]) % p->ntds;
+	}
+	emptyRing(p, TD_TOGGLE);
+	for (uint32_t i = 0; i < n; i++) {
+		putRequest(p, order[i]);
+	}
+}
+
+struct EHCIRequestArgs {
+	uint32_t slot, generation, index, buffer, length;
+	const uint8_t *setup;
+	bool zeroPacket;
+};
+
+IOReturn
+EHCIController::gatedRequest(OSObject *owner, void *args, void *arg1, void *arg2, void *arg3)
+{
+	(void)arg1;
+	(void)arg2;
+	(void)arg3;
+	EHCIController *self = (EHCIController *)owner;
+	struct EHCIRequestArgs *a = (struct EHCIRequestArgs *)args;
+	if (!self->current(a->slot, a->generation)) {
+		return kIOReturnNoDevice;
+	}
+	struct EHCIPipe *p = self->devices[a->slot].pipes[a->index];
+	if (p == NULL || p->requestAction == NULL) {
+		return kIOReturnNotFound;
+	}
+	if (a->buffer >= p->count || a->length > p->size) {
+		return kIOReturnBadArgument;
+	}
+	if (p->halted) {
+		return kIOReturnNotResponding;
+	}
+	uint32_t bit = 1U << a->buffer;
+	if (p->busy & bit) {
+		return kIOReturnBusy;
+	}
+	bool zero = a->zeroPacket && !p->in && a->length > 0 && a->length % (p->ep.maxPacket & 0x7ffU) == 0;
+	p->busy |= bit;
+	p->zero = zero ? p->zero | bit : p->zero & ~bit;
+	p->lengths[a->buffer] = a->length;
+	p->done[a->buffer] = 0;
+	self->putRequest(p, a->buffer);
+	return kIOReturnSuccess;
+}
+
+IOReturn
+EHCIController::gatedCancel(OSObject *owner, void *pipe, void *buffers, void *arg2, void *arg3)
+{
+	(void)arg2;
+	(void)arg3;
+	struct EHCIPipe *p = (struct EHCIPipe *)pipe;
+	p->cancelling = p->busy & (uint32_t)(uintptr_t)buffers;
+	((EHCIController *)owner)->processRequests(p);
+	return p->cancelling != 0 ? kIOReturnSuccess : kIOReturnNotFound;
+}
+
+/*
+ * The queue head has left the schedule, and goes back without the requests in
+ * cancelling. A buffer whose request ended by itself may have a new one,
+ * which stays.
+ */
+IOReturn
+EHCIController::gatedCancelled(OSObject *owner, void *pipe, void *arg1, void *arg2, void *arg3)
+{
+	(void)arg1;
+	(void)arg2;
+	(void)arg3;
+	EHCIController *self = (EHCIController *)owner;
+	struct EHCIPipe *p = (struct EHCIPipe *)pipe;
+	self->processRequests(p);
+	uint32_t which = p->cancelling;
+	if (which != 0) {
+		self->repackRequests(p);
+	}
+	self->linkQH(p->qh);
+	for (uint32_t b = 0; b < p->count; b++) {
+		if (which & (1U << b)) {
+			self->requestEnd(p, b, p->done[b], kIOReturnAborted);
+		}
+	}
+	return kIOReturnSuccess;
+}
+
+IOReturn
+EHCIController::gatedHalt(OSObject *owner, void *pipe, void *arg1, void *arg2, void *arg3)
+{
+	(void)owner;
+	(void)arg1;
+	(void)arg2;
+	(void)arg3;
+	struct EHCIPipe *p = (struct EHCIPipe *)pipe;
+	if (p->busy != 0) {
+		return kIOReturnBusy;
+	}
+	p->halted = true;
+	return kIOReturnSuccess;
+}
+
+/* The queue head has left the schedule, and goes back with a data toggle of zero. */
+IOReturn
+EHCIController::gatedReset(OSObject *owner, void *pipe, void *arg1, void *arg2, void *arg3)
+{
+	(void)arg1;
+	(void)arg2;
+	(void)arg3;
+	EHCIController *self = (EHCIController *)owner;
+	struct EHCIPipe *p = (struct EHCIPipe *)pipe;
+	self->emptyRing(p, 0);
+	self->linkQH(p->qh);
+	p->halted = false;
+	return kIOReturnSuccess;
+}
+
+#pragma mark Requests on endpoint 0
+
+void
+EHCIController::freeControl(struct EHCIControl *c)
+{
+	if (c == NULL) {
+		return;
+	}
+	freeDMA((void *)(uintptr_t)c->tds, c->tdsPhys, CONTROL_BYTES);
+	OSSafeReleaseNULL(c->mem);
+	IOFreeType(c, struct EHCIControl);
+}
+
+/* In the gate. */
+void
+EHCIController::setControlBusy(struct EHCIControl *c, bool busy)
+{
+	IOLockLock(waitLock);
+	c->busy = busy;
+	IOLockWakeup(waitLock, &waitEvents, false);
+	IOLockUnlock(waitLock);
+}
+
+void
+EHCIController::controlEnd(struct EHCIControl *c, IOReturn status)
+{
+	setControlBusy(c, false);
+	c->action(c->target, 0, 0, c->moved, status);
+}
+
+/* A device's request on endpoint 0, if it has ended. moved is what is known until then. In the gate. */
+void
+EHCIController::processControl(uint32_t slot)
+{
+	struct EHCIControl *c = devices[slot].control;
+	if (c == NULL || !c->busy) {
+		return;
+	}
+	uint32_t moved = 0, tok = c->tds[0].token;
+	for (uint32_t i = 0; i < c->parts && !(tok & (TD_HALTED | TD_ACTIVE)); i++) {
+		tok = c->tds[1 + i].token;
+		if ((tok & TD_HALTED) || !(tok & TD_ACTIVE)) {
+			moved += td_moved(tok, part_bytes(c->length, i));
+		}
+		if (TD_BYTES(tok) != 0) {
+			break;
+		}
+	}
+	c->moved = moved;
+	if (!(tok & (TD_HALTED | TD_ACTIVE))) {
+		tok = c->tds[1 + c->parts].token;
+	}
+	__builtin_arm_dmb(0xf);
+	if (tok & TD_HALTED) {
+		c->halted = true;
+		controlEnd(c, request_status(tok));
+	} else if (!(tok & TD_ACTIVE)) {
+		controlEnd(c, kIOReturnSuccess);
+	}
+}
+
+/* A queue head of an endpoint 0 back into the schedule, with nothing to do and no halt. */
+void
+EHCIController::emptyControl(struct EHCIQH *qh)
+{
+	qh->hw->next = LINK_T;
+	qh->hw->alt = LINK_T;
+	qh->hw->token = 0;
+	__builtin_arm_dmb(0xf);
+	linkQH(qh);
+}
+
+/* Endpoint 0 without its halt, before its next use. No request is on it. False once the controller has stopped working. */
+bool
+EHCIController::restartControlLocked(uint32_t slot)
+{
+	struct EHCIDevice *d = &devices[slot];
+	if (d->control == NULL || !d->control->halted) {
+		return true;
+	}
+	if (!withdrawQH(d->ep0)) {
+		return false;
+	}
+	emptyControl(d->ep0);
+	d->control->halted = false;
+	return true;
+}
+
+IOReturn
+EHCIController::gatedControl(OSObject *owner, void *args, void *arg1, void *arg2, void *arg3)
+{
+	(void)arg1;
+	(void)arg2;
+	(void)arg3;
+	EHCIController *self = (EHCIController *)owner;
+	struct EHCIRequestArgs *a = (struct EHCIRequestArgs *)args;
+	struct EHCIDevice *d = &self->devices[a->slot];
+	struct EHCIControl *c = d->control;
+	bool in = (a->setup[0] & 0x80) != 0;
+	volatile uint8_t *setup = (volatile uint8_t *)&c->tds[CONTROL_TDS];
+	for (int i = 0; i < 8; i++) {
+		setup[i] = a->setup[i];
+	}
+	c->length = a->length;
+	c->moved = 0;
+	c->parts = (a->length + CHUNK - 1) / CHUNK;
+	uint32_t last = 1 + c->parts, status = c->tdsPhys + last * (uint32_t)sizeof(struct QTD);
+	for (uint32_t i = last + 1; i-- > 0;) {
+		volatile struct QTD *td = &c->tds[i];
+		bool data = i > 0 && i < last;
+		td->token = 0;
+		td->next = i == last ? LINK_T : c->tdsPhys + (i + 1) * (uint32_t)sizeof(struct QTD);
+		td->alt = data ? status : LINK_T;
+		td_buffers(td, i == 0 ? c->tdsPhys + CONTROL_TDS * (uint32_t)sizeof(struct QTD) :
+		    c->bufferPhys + (data ? (i - 1) * CHUNK : 0));
+		__builtin_arm_dmb(0xf);
+		td->token = i == 0 ? td_token(TD_PID_SETUP, 8, 0) :
+		    data ? td_token(in ? TD_PID_IN : TD_PID_OUT, part_bytes(a->length, i - 1), 1) :
+		    td_token(in && a->length > 0 ? TD_PID_OUT : TD_PID_IN, 0, 1);
+	}
+	self->setControlBusy(c, true);
+	qh_start(d->ep0->hw, c->tdsPhys);
+	return kIOReturnSuccess;
+}
+
+/*
+ * Whether a device's endpoint 0 has a request. In the gate no action is
+ * running, so one that has cleared busy has also returned.
+ */
+IOReturn
+EHCIController::gatedControlBusy(OSObject *owner, void *slotArg, void *arg1, void *arg2, void *arg3)
+{
+	(void)arg1;
+	(void)arg2;
+	(void)arg3;
+	EHCIController *self = (EHCIController *)owner;
+	uint32_t slot = (uint32_t)(uintptr_t)slotArg;
+	self->processControl(slot);
+	return self->devices[slot].control->busy ? kIOReturnBusy : kIOReturnSuccess;
+}
+
+/* As gatedCancelled. */
+IOReturn
+EHCIController::gatedControlCancelled(OSObject *owner, void *slotArg, void *arg1, void *arg2, void *arg3)
+{
+	(void)arg1;
+	(void)arg2;
+	(void)arg3;
+	EHCIController *self = (EHCIController *)owner;
+	uint32_t slot = (uint32_t)(uintptr_t)slotArg;
+	struct EHCIQH *qh = self->devices[slot].ep0;
+	struct EHCIControl *c = self->devices[slot].control;
+	self->processControl(slot);
+	uint32_t at = (qh->hw->current & ~0x1fU) - c->tdsPhys, tok = qh->hw->token;
+	if (c->busy && (tok & TD_ACTIVE) && at >= sizeof(struct QTD) && at <= c->parts * sizeof(struct QTD)) {
+		c->moved += td_moved(tok, part_bytes(c->length, at / (uint32_t)sizeof(struct QTD) - 1));
+	}
+	self->emptyControl(qh);
+	c->halted = false;
+	if (c->busy) {
+		self->controlEnd(c, kIOReturnAborted);
+	}
+	return kIOReturnSuccess;
+}
+
+/* The request on endpoint 0 ended, and its action called. */
+IOReturn
+EHCIController::cancelControlLocked(uint32_t slot)
+{
+	void *arg = (void *)(uintptr_t)slot;
+	if (workLoop->runAction(&EHCIController::gatedControlBusy, this, arg) == kIOReturnSuccess) {
+		return kIOReturnSuccess;
+	}
+	return withdrawQH(devices[slot].ep0) ? workLoop->runAction(&EHCIController::gatedControlCancelled, this, arg) :
+	           kIOReturnNoDevice;
+}
+
+IOReturn
+EHCIController::gatedControlSilence(OSObject *owner, void *control, void *arg1, void *arg2, void *arg3)
+{
+	(void)arg1;
+	(void)arg2;
+	(void)arg3;
+	((EHCIController *)owner)->setControlBusy((struct EHCIControl *)control, false);
+	return kIOReturnSuccess;
+}
+
+/* A device's control pipe, and in out the one before, which is silent from then on. */
+IOReturn
+EHCIController::gatedControlSet(OSObject *owner, void *slotArg, void *control, void *out, void *arg3)
+{
+	(void)arg3;
+	EHCIController *self = (EHCIController *)owner;
+	struct EHCIDevice *d = &self->devices[(uint32_t)(uintptr_t)slotArg];
+	IOLockLock(self->waitLock);
+	*(struct EHCIControl **)out = d->control;
+	d->control = (struct EHCIControl *)control;
+	IOLockWakeup(self->waitLock, &self->waitEvents, false);
+	IOLockUnlock(self->waitLock);
+	return kIOReturnSuccess;
+}
+
+/*
+ * Endpoint 0 for the kernel's own use: a program's request on it has up to
+ * 2 s to end, in which others get the lock, and is then cancelled. False if
+ * the device has gone or the controller has stopped working.
+ */
+bool
+EHCIController::takeControlLocked(uint32_t slot)
+{
+	struct EHCIDevice *d = &devices[slot];
+	if (d->control == NULL) {
+		return true;
+	}
+	uint32_t generation = d->generation;
+	uint64_t deadline;
+	clock_interval_to_deadline(CTL_TIMEOUT_MS, kMillisecondScale, &deadline);
+	bool late = false;
+	for (;;) {
+		bool waited = false;
+		IOLockLock(waitLock);
+		while (!late && d->generation == generation && !d->gone && !dead && !stopping && d->control != NULL &&
+		    d->control->busy) {
+			if (!waited) {
+				IOLockUnlock(lock);
+				waited = true;
+			}
+			late = IOLockSleepDeadline(waitLock, &waitEvents, deadline, THREAD_UNINT) == THREAD_TIMED_OUT;
+		}
+		IOLockUnlock(waitLock);
+		if (!waited) {
+			break;
+		}
+		lockForDriver();
+		if (!current(slot, generation)) {
+			return false;
+		}
+	}
+	return d->control == NULL || (cancelControlLocked(slot) == kIOReturnSuccess && restartControlLocked(slot));
+}
+
+#pragma mark Requests of PIEUSBDevice
+
+IOReturn
+EHCIController::openRequests(uint32_t slot, const struct PIEUSBEndpoint *ep, uint32_t size, uint32_t count,
+    OSObject *target, PIEUSBRequestAction action, IOBufferMemoryDescriptor **buffers, uint32_t generation)
+{
+	if (!current(slot, generation)) {
+		return kIOReturnNoDevice;
+	}
+	bool control = (ep->address & 0xf) == 0;
+	if (action == NULL || buffers == NULL || count < 1 || count > REQUEST_BUFFERS_MAX || size < 64 ||
+	    size > REQUEST_SIZE_MAX || (size & (size - 1)) != 0 || size * count > REQUEST_BYTES_MAX ||
+	    (control && (ep->address != 0 || count != 1 || size > REQUEST_CONTROL_MAX))) {
+		return kIOReturnBadArgument;
+	}
+	if (!control && (ep->attributes & 3) == 3) {
+		return kIOReturnUnsupported;
+	}
+	uint32_t mps = ep->maxPacket & 0x7ff;
+	if (!control && ((ep->attributes & 3) != 2 || mps == 0 || CHUNK % mps != 0)) {
+		return kIOReturnBadArgument;
+	}
+	/* Before the lock is taken: a disk of this controller may have to make room for it. */
+	uint32_t bytes = (uint32_t)round_page_32(size * count);
+	IOBufferMemoryDescriptor *mem = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task, kIODirectionInOut |
+	    kIOMemoryPhysicallyContiguous | kIOMapWriteCombineCache | kIOMemoryKernelUserShared, bytes, 0x7fff0000ULL);
+	if (mem == NULL) {
+		return kIOReturnNoMemory;
+	}
+	mem->performOperation(kIOMemoryIncoherentIOFlush, 0, bytes);
+	uint64_t bus = 0;
+	if (!RPiDMAAddress(nub, mem->getPhysicalSegment(0, NULL, kIOMemoryMapperNone), &bus) ||
+	    bus + bytes > (1ULL << 32)) {
+		mem->release();
+		return kIOReturnNoMemory;
+	}
+	struct EHCIDevice *d = &devices[slot];
+	if (control) {
+		struct EHCIControl *c = IOMallocType(struct EHCIControl), *before = NULL;
+		c->mem = mem;
+		c->bufferPhys = (uint32_t)bus;
+		c->size = size;
+		c->target = target;
+		c->action = action;
+		c->tds = (volatile struct QTD *)allocDMA(CONTROL_BYTES, sizeof(struct QTD), &c->tdsPhys);
+		IOLockLock(lock);
+		IOReturn ret = !current(slot, generation) ? kIOReturnNoDevice : c->tds == NULL ? kIOReturnNoMemory :
+		    d->control != NULL ? kIOReturnBusy : kIOReturnSuccess;
+		if (ret == kIOReturnSuccess) {
+			mem->retain();
+			*buffers = mem;
+			workLoop->runAction(&EHCIController::gatedControlSet, this, (void *)(uintptr_t)slot, c, &before);
+		}
+		unlockProgram();
+		if (ret != kIOReturnSuccess) {
+			freeControl(c);
+		}
+		return ret;
+	}
+	struct EHCIPipe *p = IOMallocType(struct EHCIPipe), *old = NULL;
+	p->ep = *ep;
+	p->slot = slot;
+	p->generation = generation;
+	p->index = pipe_index(ep->address);
+	p->in = (ep->address & 0x80) != 0;
+	p->queue = true;
+	p->size = size;
+	p->count = count;
+	p->target = target;
+	p->requestAction = action;
+	p->mem = mem;
+	p->buffersPhys = (uint32_t)bus;
+	p->ntds = REQUEST_TDS;
+	p->tds = (volatile struct QTD *)allocDMA(p->ntds * sizeof(struct QTD), 64, &p->tdsPhys);
+	p->qh = newQH((uint8_t)slot, ep->address & 0xf, (uint16_t)mps, false);
+	if (p->tds == NULL || p->qh == NULL) {
+		freePipe(p);
+		return kIOReturnNoMemory;
+	}
+	for (uint32_t i = 0; i < p->ntds; i++) {
+		p->tds[i].next = p->tdsPhys + (i + 1) % p->ntds * (uint32_t)sizeof(struct QTD);
+	}
+	emptyRing(p, 0);
+	IOLockLock(lock);
+	IOReturn ret = kIOReturnNoDevice;
+	if (current(slot, generation)) {
+		/* One without a queue was left by a driver that did not stay: whoever opens requests holds the interface. */
+		old = d->pipes[p->index];
+		ret = old != NULL && old->queue ? kIOReturnBusy : withdrawQH(old != NULL ? old->qh : NULL) ? kIOReturnSuccess :
+		    kIOReturnNoDevice;
+	}
+	if (ret == kIOReturnSuccess) {
+		mem->retain();
+		*buffers = mem;
+		workLoop->runAction(&EHCIController::gatedQueueAdd, this, p);
+		linkQH(p->qh);
+	}
+	unlockProgram();
+	freePipe(ret == kIOReturnSuccess ? old : p);
+	return ret;
+}
+
+IOReturn
+EHCIController::request(uint32_t slot, uint8_t endpointAddress, uint32_t buffer, uint32_t length,
+    const uint8_t *setup, bool zeroPacket, uint32_t generation)
+{
+	if (!current(slot, generation)) {
+		return kIOReturnNoDevice;
+	}
+	struct EHCIRequestArgs a = { slot, generation, pipe_index(endpointAddress), buffer, length, setup, zeroPacket };
+	if ((endpointAddress & 0xf) != 0) {
+		return setup != NULL ? kIOReturnBadArgument : workLoop->runAction(&EHCIController::gatedRequest, this, &a);
+	}
+	if (setup == NULL || buffer != 0 || OSReadLittleInt16(setup, 6) != length) {
+		return kIOReturnBadArgument;
+	}
+	IOLockLock(lock);
+	struct EHCIControl *c = devices[slot].control;
+	IOReturn ret = !current(slot, generation) ? kIOReturnNoDevice : c == NULL ? kIOReturnNotFound :
+	    length > c->size ? kIOReturnBadArgument :
+	    workLoop->runAction(&EHCIController::gatedControlBusy, this, (void *)(uintptr_t)slot);
+	if (ret == kIOReturnSuccess) {
+		ret = restartControlLocked(slot) ? workLoop->runAction(&EHCIController::gatedControl, this, &a) :
+		    kIOReturnNoDevice;
+	}
+	unlockProgram();
+	return ret;
+}
+
+IOReturn
+EHCIController::cancelRequests(uint32_t slot, uint8_t endpointAddress, uint32_t buffers, uint32_t generation)
+{
+	IOLockLock(lock);
+	IOReturn ret = kIOReturnNoDevice;
+	if (current(slot, generation)) {
+		struct EHCIPipe *p = devices[slot].pipes[pipe_index(endpointAddress)];
+		if ((endpointAddress & 0xf) == 0) {
+			ret = devices[slot].control == NULL ? kIOReturnNotFound : (buffers & 1) == 0 ? kIOReturnSuccess :
+			    cancelControlLocked(slot);
+		} else if (p == NULL || p->requestAction == NULL) {
+			ret = kIOReturnNotFound;
+		} else if (workLoop->runAction(&EHCIController::gatedCancel, this, p, (void *)(uintptr_t)buffers) !=
+		    kIOReturnSuccess) {
+			ret = kIOReturnSuccess;
+		} else if (withdrawQH(p->qh)) {
+			ret = workLoop->runAction(&EHCIController::gatedCancelled, this, p);
+		}
+	}
+	unlockProgram();
+	return ret;
+}
+
+IOReturn
+EHCIController::resetRequests(uint32_t slot, uint8_t endpointAddress, uint32_t generation)
+{
+	IOLockLock(lock);
+	IOReturn ret = kIOReturnNoDevice;
+	if (current(slot, generation)) {
+		struct EHCIPipe *p = devices[slot].pipes[pipe_index(endpointAddress)];
+		if ((endpointAddress & 0xf) == 0) {
+			ret = devices[slot].control == NULL ? kIOReturnNotFound :
+			    workLoop->runAction(&EHCIController::gatedControlBusy, this, (void *)(uintptr_t)slot);
+		} else {
+			ret = p == NULL || p->requestAction == NULL ? kIOReturnNotFound :
+			    workLoop->runAction(&EHCIController::gatedHalt, this, p);
+			if (ret == kIOReturnSuccess) {
+				ret = withdrawQH(p->qh) ? workLoop->runAction(&EHCIController::gatedReset, this, p) :
+				    kIOReturnNoDevice;
+			}
+		}
+	}
+	unlockProgram();
+	return ret;
+}
+
+IOReturn
+EHCIController::closeRequests(uint32_t slot, uint8_t endpointAddress, uint32_t generation)
+{
+	if ((endpointAddress & 0xf) != 0) {
+		return stopQueue(slot, endpointAddress, generation);
+	}
+	if (slot == 0 || slot >= MAX_DEVICES) {
+		return kIOReturnNoDevice;
+	}
+	IOLockLock(lock);
+	struct EHCIDevice *d = &devices[slot];
+	struct EHCIControl *c = d->used && d->generation == generation ? d->control : NULL;
+	IOReturn ret = !current(slot, generation) ? kIOReturnNoDevice : c == NULL ? kIOReturnNotFound :
+	    cancelControlLocked(slot);
+	if (ret == kIOReturnSuccess && !restartControlLocked(slot)) {
+		ret = kIOReturnNoDevice;
+	}
+	if (ret == kIOReturnSuccess) {
+		workLoop->runAction(&EHCIController::gatedControlSet, this, (void *)(uintptr_t)slot, NULL, &c);
+		freeControl(c);
+	} else if (c != NULL) {
+		/* The controller may still use the buffer, which is freed with the device. */
+		workLoop->runAction(&EHCIController::gatedControlSilence, this, c);
+	}
+	unlockProgram();
+	return ret;
+}
+
+IOReturn
+EHCIController::resetDevice(uint32_t slot, uint32_t generation)
+{
+	/* The port thread takes a device away under the lock, so this one stays until then. */
+	IOLockLock(lock);
+	IOReturn ret = !current(slot, generation) ? kIOReturnNoDevice : devices[slot].isHub ? kIOReturnUnsupported :
+	    holdHub != 0 || holdPort != 0 ? kIOReturnNotResponding : kIOReturnSuccess;
+	if (ret == kIOReturnSuccess) {
+		devices[slot].renew = true;
+	}
+	unlockProgram();
+	if (ret == kIOReturnSuccess) {
+		IOLockLock(portLock);
+		portsChanged = true;
+		IOLockWakeup(portLock, &portsChanged, true);
+		IOLockUnlock(portLock);
+	}
+	return ret;
 }
 
 #pragma mark Interrupts
@@ -1115,7 +1986,14 @@ EHCIController::interruptOccurred(IOInterruptEventSource *src, int count)
 	if (sts & (STS_INT | STS_ERR)) {
 		__builtin_arm_dmb(0xf);
 		for (struct EHCIPipe *p = activeQueues; p != NULL; p = p->nextActive) {
-			processQueue(p);
+			if (p->requestAction != NULL) {
+				processRequests(p);
+			} else {
+				processQueue(p);
+			}
+		}
+		for (uint32_t slot = 1; slot < MAX_DEVICES; slot++) {
+			processControl(slot);
 		}
 		IOLockLock(waitLock);
 		waitEvents++;
@@ -1186,7 +2064,7 @@ EHCIController::attachDevice(uint8_t rootPort, uint32_t route, uint8_t depth)
 	IOSleep(10);
 
 	struct EHCIDevice *d = &devices[slot];
-	IOLockLock(lock);
+	lockForDriver();
 	bzero(d, sizeof(*d));
 	if (++nextGeneration == 0) {
 		nextGeneration = 1;
@@ -1289,8 +2167,10 @@ EHCIController::detachDevice(uint32_t slot)
 	IOLockUnlock(waitLock);
 
 	struct EHCIPipe *pipes[32];
-	IOLockLock(lock);
+	struct EHCIControl *control = NULL;
+	lockForDriver();
 	workLoop->runAction(&EHCIController::gatedDeviceTake, this, (void *)(uintptr_t)slot, pipes);
+	workLoop->runAction(&EHCIController::gatedControlSet, this, (void *)(uintptr_t)slot, NULL, &control);
 	bool clean = pauseAsync();
 	if (clean) {
 		for (uint32_t i = 0; i < 32; i++) {
@@ -1307,12 +2187,13 @@ EHCIController::detachDevice(uint32_t slot)
 		freePipe(pipes[i]);
 	}
 	if (clean) {
+		freeControl(control);
 		freeQH(d->ep0);
 		freeDMA((void *)(uintptr_t)d->ctl, d->ctlPhys, 3 * sizeof(struct QTD));
 		freeDMA(d->setup, d->setupPhys, 64);
 		freeDMA(d->buf, d->bufPhys, 4096);
 	}
-	IOLockLock(lock);
+	lockForDriver();
 	bzero(d, sizeof(*d));
 	IOLockUnlock(lock);
 	if (holdHub == slot) {
@@ -1388,12 +2269,14 @@ EHCIController::scanHub(uint32_t slot)
 		if (change & HUB_C_PORT_CONNECTION) {
 			controlTransfer(slot, 0x23, 1, FEAT_C_PORT_CONNECTION, p, 0, NULL, NULL);
 		}
-		if (d->hubChild[p] != 0 && (!(status & HUB_PORT_CONNECTION) || (change & HUB_C_PORT_CONNECTION))) {
+		bool renew = holdHub == 0 && holdPort == 0 && d->hubChild[p] != 0 && d->hubChild[p] != 0xff &&
+		    devices[d->hubChild[p]].renew;
+		if (d->hubChild[p] != 0 && (!(status & HUB_PORT_CONNECTION) || (change & HUB_C_PORT_CONNECTION) || renew)) {
 			uint8_t child = d->hubChild[p];
 			d->hubChild[p] = 0;
 			if (child != 0xff) {
 #if !defined(ARM64_BOARD_CONFIG_H700)
-				IOLog("EHCI: address %u port %u: disconnected\n", slot, p);
+				IOLog("EHCI: address %u port %u: %s\n", slot, p, renew ? "reset" : "disconnected");
 #endif
 				detachDevice(child);
 			}
@@ -1403,18 +2286,28 @@ EHCIController::scanHub(uint32_t slot)
 			continue;
 		}
 		IOSleep(100);
-		controlTransfer(slot, 0x23, 3, FEAT_PORT_RESET, p, 0, NULL, NULL);
-		for (int i = 0; i < 50; i++) {
+		bool answer;
+		for (int tries = 1;; tries++) {
+			controlTransfer(slot, 0x23, 3, FEAT_PORT_RESET, p, 0, NULL, NULL);
+			for (int i = 0; i < 50; i++) {
+				IOSleep(10);
+				if (hubPortStatus(slot, p, &status, &change) && (change & HUB_C_PORT_RESET)) {
+					break;
+				}
+			}
+			controlTransfer(slot, 0x23, 1, FEAT_C_PORT_RESET, p, 0, NULL, NULL);
+			controlTransfer(slot, 0x23, 1, FEAT_C_PORT_ENABLE, p, 0, NULL, NULL);
 			IOSleep(10);
-			if (hubPortStatus(slot, p, &status, &change) && (change & HUB_C_PORT_RESET)) {
+			answer = hubPortStatus(slot, p, &status, &change);
+			/* A device that was there before does not stay away because of one reset. */
+			if (!renew || !answer || (status & HUB_PORT_ENABLE) || !(status & HUB_PORT_CONNECTION) ||
+			    tries == PORT_RESETS) {
 				break;
 			}
+			IOSleep(PORT_RESET_PAUSE_MS);
 		}
-		controlTransfer(slot, 0x23, 1, FEAT_C_PORT_RESET, p, 0, NULL, NULL);
-		controlTransfer(slot, 0x23, 1, FEAT_C_PORT_ENABLE, p, 0, NULL, NULL);
-		IOSleep(10);
 		uint32_t child = 0;
-		if (!hubPortStatus(slot, p, &status, &change) || !(status & HUB_PORT_ENABLE)) {
+		if (!answer || !(status & HUB_PORT_ENABLE)) {
 			IOLog("EHCI: address %u port %u: not enabled after reset\n", slot, p);
 		} else if (!(status & HUB_PORT_HIGH_SPEED)) {
 			IOLog("EHCI: address %u port %u: a full- or low-speed device; not supported\n", slot, p);
@@ -1434,10 +2327,11 @@ EHCIController::scanHub(uint32_t slot)
  * A root port's device, 100 ms after it connected, and after its reset: a
  * high-speed one stays, a full- or low-speed one goes to the companion
  * controller. The port's change bits are cleared before the reset, so a
- * later one is a new change.
+ * later one is a new change. With renew it is a high-speed device that was
+ * there before: its port is still enabled, and the reset has more tries.
  */
 void
-EHCIController::attachPort(uint32_t port)
+EHCIController::attachPort(uint32_t port, bool renew)
 {
 	uintptr_t sc = op + OP_PORTSC + 4 * (port - 1);
 	if (holdHub != 0 || holdPort != 0) {
@@ -1456,7 +2350,7 @@ EHCIController::attachPort(uint32_t port)
 	if (ps & (PORT_CSC | PORT_PEC)) {
 		w32(sc, 0, (ps & ~PORT_W1C) | (ps & (PORT_CSC | PORT_PEC)));
 	}
-	if (((ps >> PORT_LINE_SHIFT) & 3) == PORT_LINE_K) {
+	if (!renew && ((ps >> PORT_LINE_SHIFT) & 3) == PORT_LINE_K) {
 #if !defined(ARM64_BOARD_CONFIG_H700)
 		IOLog("EHCI: port %u: a low-speed device; left to the companion\n", port);
 #endif
@@ -1464,14 +2358,24 @@ EHCIController::attachPort(uint32_t port)
 		portDevice[port] = 0xffffffff;
 		return;
 	}
-	w32(sc, 0, (ps & ~(PORT_W1C | PORT_PE)) | PORT_RESET);
-	IOSleep(50);
-	w32(sc, 0, r32(sc, 0) & ~(PORT_W1C | PORT_RESET));
-	for (int i = 0; i < 20 && (r32(sc, 0) & PORT_RESET); i++) {
-		IOSleep(1);
+	for (int tries = 1;; tries++) {
+		w32(sc, 0, (ps & ~(PORT_W1C | PORT_PE)) | PORT_RESET);
+		IOSleep(50);
+		w32(sc, 0, r32(sc, 0) & ~(PORT_W1C | PORT_RESET));
+		for (int i = 0; i < 20 && (r32(sc, 0) & PORT_RESET); i++) {
+			IOSleep(1);
+		}
+		IOSleep(10);
+		ps = r32(sc, 0);
+		if (!renew || (ps & PORT_PE) || tries == PORT_RESETS) {
+			break;
+		}
+		IOSleep(PORT_RESET_PAUSE_MS);
+		ps = r32(sc, 0);
+		if (!(ps & PORT_CCS) || (ps & PORT_CSC)) {
+			return;
+		}
 	}
-	IOSleep(10);
-	ps = r32(sc, 0);
 #if defined(ARM64_BOARD_CONFIG_H700)
 	if (stopRequested() || !(ps & PORT_CCS) || (ps & PORT_OC)) {
 		return;
@@ -1534,12 +2438,15 @@ EHCIController::scanPorts(void)
 		}
 #endif
 		bool attached = portDevice[port] != 0 && portDevice[port] != 0xffffffff;
-		if (portDevice[port] != 0 && (!(ps & PORT_CCS) || (ps & PORT_CSC) || (attached && !(ps & PORT_PE)))) {
+		bool renew = holdHub == 0 && holdPort == 0 && attached && devices[portDevice[port]].renew &&
+		    (ps & (PORT_CCS | PORT_CSC | PORT_PE)) == (PORT_CCS | PORT_PE);
+		if (portDevice[port] != 0 && (!(ps & PORT_CCS) || (ps & PORT_CSC) || (attached && !(ps & PORT_PE)) || renew)) {
 			if (attached) {
 #if defined(ARM64_BOARD_CONFIG_H700)
-				if ((ps & (PORT_CCS | PORT_CSC)) == PORT_CCS) { IOLog("H700: EHCI port %u disabled\n", port); }
+				if (!renew && (ps & (PORT_CCS | PORT_CSC)) == PORT_CCS) { IOLog("H700: EHCI port %u disabled\n", port); }
 #else
-				IOLog("EHCI: port %u: %s\n", port, (ps & (PORT_CCS | PORT_CSC)) == PORT_CCS ? "disabled" : "disconnected");
+				IOLog("EHCI: port %u: %s\n", port, renew ? "reset" :
+				    (ps & (PORT_CCS | PORT_CSC)) == PORT_CCS ? "disabled" : "disconnected");
 #endif
 				detachDevice(portDevice[port]);
 			}
@@ -1557,7 +2464,7 @@ EHCIController::scanPorts(void)
 		}
 #endif
 		if ((ps & PORT_CCS) && !(ps & PORT_OWNER) && portDevice[port] == 0) {
-			attachPort(port);
+			attachPort(port, renew);
 		}
 	}
 	for (uint32_t slot = 1; slot < MAX_DEVICES; slot++) {
@@ -1594,7 +2501,7 @@ EHCIController::stopRequested(void)
 bool
 EHCIController::haltController(void)
 {
-	w32(op, OP_USBCMD, r32(op, OP_USBCMD) & ~CMD_RS);
+	w32(op, OP_USBCMD, r32(op, OP_USBCMD) & ~(CMD_RS | CMD_IAAD));
 	for (int i = 0; i < 200; i++) {
 		if (r32(op, OP_USBSTS) & STS_HCH) {
 			return true;
@@ -1848,7 +2755,7 @@ EHCIController::stop(IOService *provider)
 	}
 	IOLockUnlock(portLock);
 	if (op != 0) {
-		IOLockLock(lock);
+		lockForDriver();
 		bool wasDead = dead;
 		halted = haltController() && !wasDead;
 		IOLockUnlock(lock);
@@ -1902,7 +2809,7 @@ void
 EHCIController::sleepAction(void)
 {
 	IOLockLock(scanLock);
-	IOLockLock(lock);
+	lockForDriver();
 	sleepHeld = true;
 	suspendedPorts = 0;
 	if (op == 0 || dead || stopping || !pauseAsync()) {
@@ -1941,7 +2848,7 @@ EHCIController::wakeAction(void)
 		} else {
 			w32(op, OP_USBSTS, sts & (STS_INT | STS_ERR | STS_PCD));
 			w32(op, OP_ASYNCLISTADDR, asyncHead->phys);
-			w32(op, OP_USBCMD, (cmd & ~CMD_ASE) | CMD_RS);
+			w32(op, OP_USBCMD, (cmd & ~(CMD_ASE | CMD_IAAD)) | CMD_RS);
 			for (int i = 0; i < 100 && (r32(op, OP_USBSTS) & STS_HCH); i++) {
 				IODelay(100);
 			}

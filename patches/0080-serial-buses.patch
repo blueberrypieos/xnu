@@ -1,0 +1,25 @@
+Description: I2C and SPI buses for extensions
+ Every PIE kernel builds Drivers/serialbus, which has the classes of the
+ controllers' drivers and the interfaces <pie/i2c.h> and <pie/spi.h>.
+Author: The Blueberry Pie OS Authors
+Forwarded: not-needed
+Last-Update: 2026-12-28
+
+--- a/xnu/iokit/conf/files.arm64
++++ b/xnu/iokit/conf/files.arm64
+@@ -31,6 +31,7 @@
+ # Modified 2026-12-06: RK3566 normal boot after a restart (APSL 2.0 section 2.2(b)).
+ # Modified 2026-12-07: Manage H700 graphics power and clocks (APSL 2.0 section 2.2(b)).
+ # Modified 2026-12-25: PCI base for all hosts (APSL 2.0 section 2.2(b)).
++# Modified 2026-12-28: I2C and SPI buses for extensions (APSL 2.0 section 2.2(b)).
+ iokit/Families/IONVRAM/IONVRAMController.cpp				optional iokitcpp
+ 
+ # Power Domains
+@@ -44,6 +45,7 @@
+ iokit/Drivers/rpi/RPiGICInterruptController.cpp		optional config_rpi
+ iokit/Drivers/rpi/RPiL2InterruptController.cpp		optional config_pie_hardware
+ iokit/Drivers/pci/PIEPCI.cpp					optional config_rpi
++iokit/Drivers/serialbus/PIESerialBus.cpp			optional config_rpi
+ iokit/Drivers/rpi/PIEServices.cpp				optional config_rpi
+ iokit/Drivers/rpi/RPiPSCIPMGR.cpp					optional config_rpi
+ iokit/Drivers/rpi/RPiWatchdogEarly.cpp				optional config_rpi

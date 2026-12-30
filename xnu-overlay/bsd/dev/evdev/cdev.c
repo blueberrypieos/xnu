@@ -28,6 +28,8 @@
 /* Modified 2026-12-15: Reject force feedback changes and report zero effects. */
 /* Modified 2026-12-16: Publish device information for the lifetime of each event node. */
 /* Modified 2026-12-21: Stamp monotonic events with the calendar time since boot. */
+/* Modified 2026-12-28: Add rumble effects for the device that has the board's motor. */
+/* Modified 2026-12-30: Require write access for every effect upload. */
 
 #include <sys/param.h>
 #include <sys/systm.h>
@@ -428,7 +430,10 @@ evdev_write(dev_t dev, struct uio *uio, int ioflag)
 
 	while (uio_resid(uio) > 0 && ret == 0) {
 		ret = uiomove((char *)&event, (int)evsize, uio);
-		if (ret == 0) {
+		if (ret == 0 && event.t.type == EV_FF &&
+		    evdev_ff_present(evdev)) {
+			evdev_ff_play(client, event.t.code, event.t.value);
+		} else if (ret == 0) {
 			ret = evdev_inject_event(evdev, event.t.type,
 			    event.t.code, event.t.value);
 		}
@@ -446,7 +451,6 @@ evdev_ioctl(dev_t dev, u_long cmd, caddr_t data, int fflag, proc_t p)
 	struct evdev_client *client;
 	int ret;
 
-	(void)fflag;
 	(void)p;
 	client = evdev_client_get(dev);
 	if (client == NULL)
@@ -456,7 +460,12 @@ evdev_ioctl(dev_t dev, u_long cmd, caddr_t data, int fflag, proc_t p)
 		evdev_cdev_release_client(client);
 		return (ENODEV);
 	}
-	ret = evdev_ioctl_client(evdev, client, cmd, data);
+	if (cmd == EVIOCSFF && !(fflag & FWRITE))
+		ret = EBADF;
+	else if (cmd == EVIOCRMFF && !(fflag & FWRITE))
+		ret = evdev_ff_present(evdev) ? EBADF : ENOTTY;
+	else
+		ret = evdev_ioctl_client(evdev, client, cmd, data);
 	evdev_dev_release(evdev);
 	evdev_cdev_release_client(client);
 	return (ret);
@@ -595,11 +604,16 @@ evdev_ioctl_client(struct evdev_dev *evdev, struct evdev_client *client,
 		return (0);
 
 	case EVIOCSFF:
+		return (evdev_ff_upload(evdev, client,
+		    (struct ff_effect *)data));
+
 	case EVIOCRMFF:
-		return (ENOTTY);
+		if (!evdev_ff_present(evdev))
+			return (ENOTTY);
+		return (evdev_ff_erase(client, *(int *)data));
 
 	case EVIOCGEFFECTS:
-		*(int *)data = 0;
+		*(int *)data = evdev_ff_effects(evdev);
 		return (0);
 
 	case EVIOCGRAB:
@@ -769,11 +783,9 @@ evdev_ioctl_eviocgbit(struct evdev_dev *evdev, int type, int len, caddr_t data)
 		limit = SW_CNT;
 		break;
 	case EV_FF:
-		/*
-		 * We don't support EV_FF now, so let's
-		 * just fake it returning only zeros.
-		 */
 		bzero(data, len);
+		if (evdev_ff_present(evdev) && len > FF_RUMBLE / 8)
+			((uint8_t *)data)[FF_RUMBLE / 8] |= 1 << FF_RUMBLE % 8;
 		return (0);
 	default:
 		return (ENOTTY);
@@ -788,6 +800,8 @@ evdev_ioctl_eviocgbit(struct evdev_dev *evdev, int type, int len, caddr_t data)
 	limit = (int)bitstr_size(limit);
 	len = MIN(limit, len);
 	memcpy(data, bitmap, len);
+	if (type == 0 && evdev_ff_present(evdev) && len > EV_FF / 8)
+		((uint8_t *)data)[EV_FF / 8] |= 1 << EV_FF % 8;
 	return (0);
 }
 

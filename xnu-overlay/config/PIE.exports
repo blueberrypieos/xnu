@@ -93,6 +93,10 @@ _pie_pci_map_memory
 _pie_pci_unmap_memory
 _pie_pci_enable_messages
 _pie_pci_disable_messages
+_pie_i2c_transfer
+_pie_i2c_max_bytes
+_pie_spi_transfer
+_pie_spi_max_bytes
 _evdev_alloc
 _evdev_free
 _evdev_set_name

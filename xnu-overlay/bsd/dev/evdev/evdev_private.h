@@ -30,6 +30,7 @@
 /* Modified 2026-12-16: Share the default event node permissions with uinput. */
 /* Modified 2026-12-16: Publish device information for the lifetime of each event node. */
 /* Modified 2026-12-21: Keep the last monotonic event time of each reader. */
+/* Modified 2026-12-28: Add the rumble effects. */
 
 #ifndef	_DEV_EVDEV_EVDEV_PRIVATE_H
 #define	_DEV_EVDEV_EVDEV_PRIVATE_H
@@ -229,6 +230,7 @@ struct evdev_client
 	LIST_ENTRY(evdev_client) ec_dev_link;
 	bool			ec_async;		/* (q) */
 	bool			ec_revoked;		/* (l) */
+	bool			ec_ff_ended;		/* evdev_ff.c's lock */
 	bool			ec_blocked;		/* (q) */
 	bool			ec_selected;		/* (q) */
 
@@ -290,6 +292,16 @@ int32_t evdev_mt_get_value(struct evdev_dev *, int, int16_t);
 void evdev_mt_set_value(struct evdev_dev *, int, int16_t, int32_t);
 int32_t evdev_mt_reassign_id(struct evdev_dev *, int, int32_t);
 bool evdev_mt_record_event(struct evdev_dev *, uint16_t, uint16_t, int32_t);
+
+/* Force feedback: */
+struct ff_effect;
+bool evdev_ff_present(struct evdev_dev *);
+int evdev_ff_effects(struct evdev_dev *);
+int evdev_ff_upload(struct evdev_dev *, struct evdev_client *,
+    struct ff_effect *);
+int evdev_ff_erase(struct evdev_client *, int);
+void evdev_ff_play(struct evdev_client *, uint16_t, int32_t);
+void evdev_ff_release(struct evdev_client *);
 
 /* Utility functions: */
 void evdev_client_dumpqueue(struct evdev_client *);

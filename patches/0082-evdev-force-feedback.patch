@@ -1,0 +1,24 @@
+Description: Force feedback in evdev
+ The kernel builds the rumble effects of input devices.
+Author: The Blueberry Pie OS Authors
+Forwarded: not-needed
+Last-Update: 2026-12-28
+
+--- a/xnu/bsd/conf/files
++++ b/xnu/bsd/conf/files
+@@ -7,6 +7,7 @@
+ # Modified 2026-11-01: Raspberry Pi 4 and 5 support.
+ # Modified 2026-11-14: OpenZFS built into the kernel.
+ # Modified 2026-11-14: builds the trust cache.
++# Modified 2026-12-28: builds the rumble effects of input devices.
+ 
+ OPTIONS/config_macf			optional config_macf
+ OPTIONS/config_builtin_hfs		optional config_builtin_hfs
+@@ -418,6 +419,7 @@
+ bsd/dev/evdev/cdev.c			optional config_rpi
+ bsd/dev/evdev/evdev_utils.c		optional config_rpi
+ bsd/dev/evdev/evdev_mt.c		optional config_rpi
++bsd/dev/evdev/evdev_ff.c		optional config_rpi
+ bsd/dev/evdev/uinput.c			optional config_rpi
+ bsd/dev/evdev/evdev_console.c		optional config_rpi
+ bsd/kern/kern_guarded.c			standard

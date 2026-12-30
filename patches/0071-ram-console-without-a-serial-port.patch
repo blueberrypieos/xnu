@@ -1,0 +1,30 @@
+Description: The RAM console works without a serial port
+ serial_init() ended before it set up the RAM console when the device tree
+ names no serial port. Now the RAM console alone counts as one, and the kernel
+ writes to it as it does beside a port.
+Author: The Blueberry Pie OS Authors
+Forwarded: not-needed
+Last-Update: 2026-12-28
+
+--- a/xnu/pexpert/arm/pe_serial.c
++++ b/xnu/pexpert/arm/pe_serial.c
+@@ -16,6 +16,7 @@
+ /* Modified 2026-11-01: Raspberry Pi 4 and 5 support (APSL 2.0 section 2.2(b)). */
+ /* Modified 2026-11-18: Rockchip RK3566 support (APSL 2.0 section 2.2(b)). */
+ /* Modified 2026-12-25: serial ports with registers of one byte (APSL 2.0 section 2.2(b)). */
++/* Modified 2026-12-28: the RAM console works without a serial port (APSL 2.0 section 2.2(b)). */
+ /*
+  * This file contains Original Code and/or Modifications of Original Code
+  * as defined in and that are subject to the Apple Public Source License
+@@ -1134,8 +1135,9 @@ serial_init(void)
+ 	// Get the phandle of the serial device XNU has been configured to use.
+ 	uint32_t phandle;
+ 	if (!get_serial_device_phandle(&phandle)) {
+-		// XNU has not been configured to use a serial device; return early.
+-		return 0;
++		ramcons_setup();
++		uart_initted = gPESF != NULL;
++		return gPESF != NULL;
+ 	}
+ 
+ 	// Look at the "compatible" string in the devicetree node referenced by the

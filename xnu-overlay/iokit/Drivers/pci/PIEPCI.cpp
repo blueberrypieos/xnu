@@ -8,6 +8,7 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <libkern/OSByteOrder.h>
+#include <pexpert/arm64/board_config.h>
 #include <sys/errno.h>
 #include <vm/memory_types.h>
 #include <vm/vm_kern_xnu.h>
@@ -362,7 +363,7 @@ PIEPCIDevice::barIndex(unsigned bar)
 uint64_t
 PIEPCIDevice::dmaMask(void)
 {
-	return host->dmaMask != 0 ? host->dmaMask : 0x7fffffffULL;
+	return host->dmaMask != 0 ? host->dmaMask : PIE_DMA_MASK;
 }
 
 uint16_t

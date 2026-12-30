@@ -17,8 +17,7 @@
 #include <sys/sysctl.h>
 
 #include "RPiPlatform.h"
-#include "../sdmmc/PIESDCard.h"
-#include "RPiSDHCIRegs.h"
+#include "RPiSDHCI.h"
 
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wzero-as-null-pointer-constant"
@@ -37,71 +36,7 @@
 /* The same after a multi-block transfer, less out of range, which a transfer to the card's end sets. */
 #define STOP_ERRORS     0x64380000U
 
-class RPiSDHCI;
 static RPiSDHCI *gSDHCI;
-
-class RPiSDHCI : public PIESDCard
-{
-	OSDeclareDefaultStructors(RPiSDHCI);
-
-	IOMemoryMap *regsMap;
-	volatile uint32_t *regs;
-	IOBufferMemoryDescriptor *bounceMem;
-	IOBufferMemoryDescriptor *descMem;
-	uint32_t bounceBus, descBus;
-	enum { DMA_NONE, DMA_SDMA, DMA_ADMA2 } dma;
-	IOWorkLoop *workLoop;
-	IOFilterInterruptEventSource *intSource;
-	IOLock *waitLock;
-	bool irqFired;
-	bool useIRQ;
-	uint32_t caps;
-	uint32_t baseClock;
-	bool slowWrites;
-	uint32_t cardErrors;
-
-	uint32_t rd(uint32_t off) { return regs[off / 4]; }
-	void
-	wr(uint32_t off, uint32_t v)
-	{
-		regs[off / 4] = v;
-		if (slowWrites && sdClockHz <= kSDClockInitHz) {
-			IODelay(10);
-		}
-	}
-
-	bool waitFor(uint32_t off, uint32_t mask, uint32_t want, uint32_t usec);
-	uint32_t waitStatus(uint32_t mask, uint32_t usec);
-	void failed(uint32_t status, uint32_t lines);
-	void resetLines(uint32_t which);
-	IOReturn command(uint32_t index, uint32_t arg, uint32_t flags, uint32_t xfer, uint32_t resp[4]);
-	IOReturn transferPIO(uint32_t index, uint32_t arg, uint32_t count, bool write);
-	IOReturn transferDMA(uint32_t index, uint32_t arg, uint32_t count, bool write);
-	uint32_t cardState(void);
-	uint32_t pollProgramming(void);
-	bool recover(void);
-	bool dmaSameAs(const uint8_t *reference, const char *what);
-	void setUpDMA(IOService *provider, const uint8_t *reference, uint32_t mode);
-	void setUpInterrupt(IOService *provider);
-	bool interruptFilter(IOFilterInterruptEventSource *src);
-	void interruptOccurred(IOInterruptEventSource *src, int count);
-
-protected:
-	virtual bool sdPowerUp(void) APPLE_KEXT_OVERRIDE;
-	virtual bool sdSetClock(uint32_t hz) APPLE_KEXT_OVERRIDE;
-	virtual void sdSetBusWidth4(void) APPLE_KEXT_OVERRIDE;
-	virtual bool sdHighSpeedTiming(bool on) APPLE_KEXT_OVERRIDE;
-	virtual IOReturn sdCommand(uint32_t index, uint32_t arg, SDResponse type, uint32_t resp[4]) APPLE_KEXT_OVERRIDE;
-	virtual IOReturn sdReadSmall(uint32_t index, uint32_t arg, uint8_t *data, uint32_t bytes) APPLE_KEXT_OVERRIDE;
-	virtual IOReturn sdTransfer(uint32_t index, uint32_t arg, uint32_t count, bool write) APPLE_KEXT_OVERRIDE;
-
-public:
-	int setDMAMode(uint32_t mode);
-	uint32_t dmaMode(void) const { return dma == DMA_ADMA2 ? 1 : dma == DMA_SDMA ? 2 : 0; }
-
-	virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
-	virtual void free(void) APPLE_KEXT_OVERRIDE;
-};
 
 #define super PIESDCard
 OSDefineMetaClassAndStructors(RPiSDHCI, PIESDCard);
@@ -632,12 +567,13 @@ RPiSDHCI::setUpDMA(IOService *provider, const uint8_t *reference, uint32_t on)
 	IOLog("RPiSDHCI: %s: bounce buffer at 0x%llx, bus 0x%llx%s\n", provider->getName(), pa,
 	    RPiDMAAddress(provider, pa, &ba) ? ba : 0ULL, RPiDMAAddress(provider, pa, &ba) ? "" : " (outside the DMA window)");
 	dma = DMA_NONE;
-	if (on == 0 || !(caps & (CAP_ADMA2 | CAP_SDMA))) {
+	uint64_t mask = dmaMask();
+	if (on == 0 || mask == 0 || !(caps & (CAP_ADMA2 | CAP_SDMA))) {
 		return;
 	}
 	if (descMem == NULL) {
 		descMem = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
-		    kIODirectionInOut | kIOMemoryPhysicallyContiguous, 4096, 0x3FFFF000ULL);
+		    kIODirectionInOut | kIOMemoryPhysicallyContiguous, 4096, mask & ~0xFFFULL);
 	}
 	uint64_t b, d;
 	if (descMem == NULL ||
@@ -667,6 +603,27 @@ RPiSDHCI::setUpDMA(IOService *provider, const uint8_t *reference, uint32_t on)
 	dma = DMA_NONE;
 }
 
+#pragma mark For subclasses
+
+bool
+RPiSDHCI::hostSetUp(IOService *provider)
+{
+	(void)provider;
+	return true;
+}
+
+bool
+RPiSDHCI::hostPowerCycle(void)
+{
+	return false;
+}
+
+uint64_t
+RPiSDHCI::dmaMask(void)
+{
+	return 0x3FFFFFFFULL;
+}
+
 #pragma mark IOService
 
 bool
@@ -681,9 +638,14 @@ RPiSDHCI::start(IOService *provider)
 		return false;
 	}
 	regs = (volatile uint32_t *)regsMap->getVirtualAddress();
+	if (!hostSetUp(provider)) {
+		return false;
+	}
 	slowWrites = IODTMatchNubWithKeys(provider, "'brcm,bcm2835-sdhci'");
+	uint64_t mask = dmaMask();
 	bounceMem = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
-	    kIODirectionInOut | kIOMemoryPhysicallyContiguous, kSDBounceBytes, 0x3FFF0000ULL);
+	    kIODirectionInOut | kIOMemoryPhysicallyContiguous, kSDBounceBytes,
+	    (mask != 0 ? mask : ~0ULL) & ~0xFFFFULL);
 	sdBounce = bounceMem != NULL ? (uint32_t *)bounceMem->getBytesNoCopy() : NULL;
 
 	caps = rd(SDHCI_CAPABILITIES);
@@ -702,7 +664,7 @@ RPiSDHCI::start(IOService *provider)
 	IOLog("RPiSDHCI: %s, SDHCI version %u, base clock %u MHz\n", provider->getName(),
 	    (rd(SDHCI_VERSION) >> 16) & 0xFF, baseClock / 1000000);
 
-	if (!sdStart()) {
+	if (!sdStart() && (sdStopping() || !hostPowerCycle() || !sdStart())) {
 		(void)sdSetupStopped();
 		return false;
 	}

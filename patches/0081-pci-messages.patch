@@ -1,0 +1,25 @@
+Description: PCI hosts that take messages themselves
+ Every PIE kernel builds the class of a PCI host with 32 messages behind one
+ interrupt.
+Author: The Blueberry Pie OS Authors
+Forwarded: not-needed
+Last-Update: 2026-12-28
+
+--- a/xnu/iokit/conf/files.arm64
++++ b/xnu/iokit/conf/files.arm64
+@@ -32,6 +32,7 @@
+ # Modified 2026-12-07: Manage H700 graphics power and clocks (APSL 2.0 section 2.2(b)).
+ # Modified 2026-12-25: PCI base for all hosts (APSL 2.0 section 2.2(b)).
+ # Modified 2026-12-28: I2C and SPI buses for extensions (APSL 2.0 section 2.2(b)).
++# Modified 2026-12-28: PCI hosts that take messages themselves (APSL 2.0 section 2.2(b)).
+ iokit/Families/IONVRAM/IONVRAMController.cpp				optional iokitcpp
+ 
+ # Power Domains
+@@ -45,6 +46,7 @@
+ iokit/Drivers/rpi/RPiGICInterruptController.cpp		optional config_rpi
+ iokit/Drivers/rpi/RPiL2InterruptController.cpp		optional config_pie_hardware
+ iokit/Drivers/pci/PIEPCI.cpp					optional config_rpi
++iokit/Drivers/pci/PIEPCIMessages.cpp				optional config_rpi
+ iokit/Drivers/serialbus/PIESerialBus.cpp			optional config_rpi
+ iokit/Drivers/rpi/PIEServices.cpp				optional config_rpi
+ iokit/Drivers/rpi/RPiPSCIPMGR.cpp					optional config_rpi

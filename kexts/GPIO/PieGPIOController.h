@@ -51,6 +51,7 @@ public:
 		bool immutable;                         /* unavailable to claims, reconfiguration and release */
 		bool peripheral;                        /* given a peripheral's function by kPieGPIOSetPinctrl */
 		bool stable;                            /* a debounced line's last steady logical value */
+		bool kernelLine;                        /* in kPieGPIOKernelLinesKey: any kernel driver may have it, one at a time */
 		PieGPIOLineSettings settings;           /* while it is requested */
 		uint64_t lineSeqno;
 		uint64_t debounceDeadline;              /* mach time; 0: none */
@@ -160,11 +161,19 @@ protected:
 	 * number, label, and its lines' first index in the node's.
 	 */
 	virtual IORegistryEntry *dtNode(void) { return getProvider(); }
-	/* A bank cell relative to the DT controller; -1 for a two-cell controller. */
+	/* The bank of a DT controller that has several; -1 if its phandle is this chip's. */
 	virtual int dtBank(void) { return -1; }
 	virtual unsigned chipNumber(void);
 	virtual const char *chipLabel(void) = 0;
 	virtual unsigned lineNamesFirst(void) { return 0; }
+	/*
+	 * The DT controller's #gpio-cells. With 2 and several banks, a line's
+	 * number is the node's, and the DT controller's own service says how
+	 * many lines a bank has (kPieGPIOBankLinesKey).
+	 */
+	virtual unsigned dtCells(void) { return dtBank() >= 0 ? 3 : 2; }
+	/* Whether a pin configuration may name pins of the node's other banks, which are left to them. */
+	virtual bool sharesPinctrl(void) { return false; }
 
 	uint32_t fLineCount;
 	IOWorkLoop *fWorkLoop;
@@ -176,7 +185,11 @@ private:
 	unsigned fInterruptCount;
 	bool fStopping;
 	OSSet *fChipClients;
+
+protected:
 	Line fLines[kPieGPIOMaxChipLines];
+
+private:
 	bool fHwOpenDrain[kPieGPIOMaxChipLines];
 	char fNames[kPieGPIOMaxChipLines][kPieGPIONameSize];
 	uint32_t fGroupID;
@@ -208,8 +221,15 @@ private:
 	bool reserveRegulators(uint32_t handle);
 	uint64_t importReservations(void);
 	void refreshReservations(void);
+	void reserveKernelLines(void);
 	bool mayRequest(task_t task);
+	static bool mayTake(const Line &l, const char *consumer);
+	uint32_t take(unsigned line, const char *consumer);
+
+protected:
 	IOReturn setPinctrl(IORegistryEntry *config, const char *consumer);
+
+private:
 	virtual IOReturn releaseConsumer(const char *consumer);
 	IOReturn requestKernelEdges(const PieGPIOKernelEdges *e);
 	IOReturn getWriter(PieGPIOWriter *writer, const char *consumer);

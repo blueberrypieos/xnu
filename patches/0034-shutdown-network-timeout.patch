@@ -1,0 +1,143 @@
+Description: Halt or restart if the network interfaces do not go down
+ A halt, a restart and a power off take the interfaces down before
+ PEHaltRestart() starts its timer of 30 seconds. An interface that never went
+ down left the machine standing there. Now this step has a limit of 30 seconds
+ too. After it the halt or restart goes on without the network, on another
+ thread, so that the storage drivers finish as they do otherwise. The file
+ systems are unmounted by then unless a quick restart or halt -n was requested
+ or an unmount failed. If the machine is still on 29 seconds later, the kernel
+ panics, which restarts it. That is so when a driver hangs in its own work
+ loop, as it cannot take its notice of the shutdown. The messages say what
+ happens and have the return addresses of the thread that shuts down.
+Author: The Blueberry Pie OS Authors
+Forwarded: not-needed
+Last-Update: 2026-12-30
+
+--- a/xnu/bsd/kern/kern_shutdown.c
++++ b/xnu/bsd/kern/kern_shutdown.c
+@@ -25,6 +25,7 @@
+  *
+  * @APPLE_OSREFERENCE_LICENSE_HEADER_END@
+  */
++/* Modified 2026-12-28: halt or restart if the network interfaces do not go down (APSL 2.0 section 2.2(b)). */
+ /*
+  *	File:	bsd/kern/kern_shutdown.c
+  *
+@@ -65,6 +66,11 @@
+ #include <mach/task.h>                  /* for task_suspend() */
+ #include <sys/sysproto.h>               /* abused for sync() */
+ #include <kern/clock.h>                 /* for delay_for_interval() */
++#include <kern/cpu_data.h>
++#include <kern/cpu_number.h>
++#include <kern/thread.h>
++#include <kern/thread_call.h>
++#include <kern/timer_call.h>
+ #include <libkern/OSAtomic.h>
+ #include <IOKit/IOPlatformExpert.h>
+ #include <IOKit/IOMessage.h>
+@@ -92,6 +98,85 @@ extern void halt_log_enter(const char * what, const void * pc, uint64_t time);
+ extern boolean_t kdp_has_polled_corefile(void);
+ #endif /* DEVELOPMENT || DEBUG */
+ 
++#if NETWORKING
++#define NETWORK_DOWN_TIMEOUT    30      /* seconds */
++#define NETWORK_DOWN_GUARD      29      /* seconds */
++#define NETWORK_DOWN_FRAMES     12
++
++extern int machine_trace_thread64(thread_t, char *, char *, int, uint32_t *);
++extern kern_return_t sysctl_thread_bind_cpuid(int32_t);
++extern uint32_t processor_avail_count;
++
++static struct timer_call network_down_guard;
++static uint32_t network_down_ended;
++static int network_down_howto, network_down_option, network_down_cpu;
++static char network_down_text[NETWORK_DOWN_FRAMES * 20];
++
++__abortlike
++static void
++network_down_guard_fired(__unused timer_call_param_t p0, __unused timer_call_param_t p1)
++{
++	panic("Halt/Restart: the network interfaces did not go down, and the machine did not %s without them: restarting, "
++	    "stopped at%s", network_down_option == 0 ? "restart" : "power off", network_down_text);
++}
++
++static void
++network_down_reboot(__unused void *arg, __unused wait_result_t result)
++{
++	int cpu = cpu_number();
++
++	if (processor_avail_count > 1) {
++		if (cpu == network_down_cpu) {
++			cpu = (cpu + 1) % (int)processor_avail_count;
++		}
++		(void) sysctl_thread_bind_cpuid(cpu);
++	}
++	host_reboot(host_priv_self(), network_down_option);
++	thread_terminate(current_thread());
++}
++
++static void
++network_down_timed_out(thread_call_param_t stuck, __unused thread_call_param_t p1)
++{
++	uint64_t frames[NETWORK_DOWN_FRAMES] = { 0 };
++	uint64_t deadline;
++	thread_t thread;
++	bool panic_asked = (network_down_howto & RB_PANIC) != 0;
++
++	if (!OSCompareAndSwap(0, 1, &network_down_ended)) {
++		return;
++	}
++	if (!panic_asked && !OSCompareAndSwap(0, 1, &final_shutdown_stage)) {
++		return;
++	}
++	timer_call_setup(&network_down_guard, network_down_guard_fired, NULL);
++	clock_interval_to_deadline(NETWORK_DOWN_GUARD, NSEC_PER_SEC, &deadline);
++	disable_preemption();
++	network_down_cpu = cpu_number();
++	timer_call_enter(&network_down_guard, deadline, TIMER_CALL_SYS_CRITICAL);
++	enable_preemption();
++
++	int count = machine_trace_thread64((thread_t)stuck, (char *)frames, (char *)&frames[NETWORK_DOWN_FRAMES],
++	    NETWORK_DOWN_FRAMES, NULL) / (int)sizeof(frames[0]);
++	for (int i = 0, used = 0; i < count; i++) {
++		used += scnprintf(&network_down_text[used], sizeof(network_down_text) - (size_t)used, " 0x%llx", frames[i]);
++	}
++	if (panic_asked) {
++		panic("Halt/Restart: the network interfaces did not go down before a panic that was asked for, stopped at%s",
++		    network_down_text);
++	}
++	printf("Halt/Restart: the network interfaces did not go down, %s without them, %s, stopped at\n",
++	    network_down_option == 0 ? "restarting" : "powering off",
++	    TAILQ_EMPTY(&mountlist) ? "all file systems are unmounted" : "some file systems are still mounted");
++	for (int i = 0; i < count; i++) {
++		printf(" 0x%llx\n", frames[i]);
++	}
++	if (kernel_thread_start(network_down_reboot, NULL, &thread) == KERN_SUCCESS) {
++		thread_deallocate(thread);
++	}
++}
++#endif /* NETWORKING */
++
+ struct sd_filterargs {
+ 	int delayterm;
+ 	int shutdownstate;
+@@ -328,7 +413,19 @@ reboot_kernel(int howto, char *message)
+ 	 * drivers depend on to finish DMAs.
+ 	 */
+ 	startTime = mach_absolute_time();
++	thread_reference(current_thread());
++	thread_call_t network_timer = thread_call_allocate(&network_down_timed_out, current_thread());
++	uint64_t network_deadline;
++
++	clock_interval_to_deadline(NETWORK_DOWN_TIMEOUT, NSEC_PER_SEC, &network_deadline);
++	network_down_howto = howto;
++	network_down_option = (howto & RB_UPSDELAY) ? HOST_REBOOT_UPSDELAY : (howto & RB_HALT) ? HOST_REBOOT_HALT : 0;
++	thread_call_enter_delayed(network_timer, network_deadline);
+ 	if_down_all();
++	if (!OSCompareAndSwap(0, 1, &network_down_ended)) {
++		return EBUSY;
++	}
++	(void) thread_call_cancel(network_timer);
+ 	halt_log_enter("if_down_all", 0, mach_absolute_time() - startTime);
+ #endif /* NETWORKING */
+ 

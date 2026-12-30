@@ -1,0 +1,35 @@
+Description: Repeat a broadcast TLB flush on cores that need it
+ On some cores the barrier after a broadcast TLBI may be done before accesses
+ that another core began with the old translation. After one more broadcast
+ TLBI, of any address, and its barrier they are done. Arm's numbers for it are
+ 2441007 for the Cortex-A55, 4193800 for the Cortex-A76 and Neoverse N1,
+ 4193798 for the Cortex-A77, 4193791 for the Cortex-A78, 4193790 for the
+ Neoverse V1, 4193789 for the N2, 4193787 for the V2 and 4193784 for the V3.
+ A board header asks for it with CORTEX_REPEAT_TLBI. Then sync_tlb_flush(),
+ which ends every broadcast flush, does the second one.
+Author: The Blueberry Pie OS Authors
+Origin: vendor, Arm Software Developer Errata Notices
+Forwarded: not-needed
+Last-Update: 2026-12-28
+
+--- a/xnu/osfmk/arm64/tlb.h
++++ b/xnu/osfmk/arm64/tlb.h
+@@ -25,6 +25,7 @@
+  *
+  * @APPLE_OSREFERENCE_LICENSE_HEADER_END@
+  */
++/* Modified 2026-12-28: repeat a broadcast flush on Cortex and Neoverse cores that need it (APSL 2.0 section 2.2(b)). */
+ 
+ #pragma once
+ 
+@@ -55,6 +56,10 @@ sync_tlb_flush(void)
+ 	asm volatile ("dsb ishnxs":::"memory");
+ #else
+ 	__builtin_arm_dsb(DSB_ISH);
++#if CORTEX_REPEAT_TLBI
++	asm volatile ("tlbi vale1is, xzr");
++	__builtin_arm_dsb(DSB_ISH);
++#endif /* CORTEX_REPEAT_TLBI */
+ #endif /* HAS_FEAT_XS */
+ 	__builtin_arm_isb(ISB_SY);
+ }

@@ -1,0 +1,40 @@
+Description: An unregistered interrupt stays disabled
+ unregisterInterrupt() disabled an interrupt and then cleared that mark
+ before the one for registered. Another CPU that had taken the interrupt just
+ before could call its handler in between, while the driver freed what the
+ handler uses. The mark stays set now until the interrupt is registered and
+ enabled again.
+Author: The Blueberry Pie OS Authors
+Forwarded: not-needed
+Last-Update: 2026-12-28
+
+--- a/xnu/iokit/Kernel/IOInterruptController.cpp
++++ b/xnu/iokit/Kernel/IOInterruptController.cpp
+@@ -27,6 +27,7 @@
+  * @APPLE_OSREFERENCE_LICENSE_HEADER_END@
+  */
+ /* Modified 2026-11-01: Raspberry Pi 4 and 5 support (APSL 2.0 section 2.2(b)). */
++/* Modified 2026-12-28: an unregistered interrupt stays disabled (APSL 2.0 section 2.2(b)). */
+ 
+ #include <IOKit/IOLib.h>
+ #include <IOKit/IOService.h>
+@@ -256,8 +257,7 @@
+ 	disableVectorHard(vectorNumber, vector);
+ 
+ 	// Clear all the storage for the vector except for interruptLock.
+-	vector->interruptActive = 0;
+-	vector->interruptDisabledSoft = 0;
++	// It stays soft disabled, for an interrupt that another CPU has taken already.
+ 	vector->interruptDisabledHard = 0;
+ 	vector->interruptRegistered = 0;
+ 	vector->nub = NULL;
+@@ -697,8 +697,7 @@
+ 		OSSafeReleaseNULL(interruptSources[source].vectorData);
+ 
+ 		// Clear all the storage for the vector except for interruptLock.
+-		vector->interruptActive = 0;
+-		vector->interruptDisabledSoft = 0;
++		// It stays soft disabled, for an interrupt that another CPU has taken already.
+ 		vector->interruptDisabledHard = 0;
+ 		vector->interruptRegistered = 0;
+ 		vector->nub = NULL;

@@ -46,7 +46,8 @@ class PIEPCIDevice;
  * called in thread context.
  *
  * dmaMask has the bits of the physical addresses that the functions reach.
- * A host that leaves it 0 gets the addresses below 2 GB.
+ * A host that leaves it 0 gets PIE_DMA_MASK of the board header, which is
+ * the addresses below 2 GB unless the board sets another.
  *
  * prepare() may change a nub before drivers see it. If it returns false,
  * the function is left out.

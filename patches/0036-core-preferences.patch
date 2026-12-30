@@ -1,0 +1,95 @@
+Description: Core preferences without the edge scheduler
+ A driver can say which CPUs of a cluster threads should prefer, and which
+ they should leave at the end of their time slice when another one is idle.
+ It does so with sched_perfcontrol_edge_cpu_rotation_bitmasks_set(). Both
+ masks are empty until then, and an empty mask changes no decision.
+Author: The Blueberry Pie OS Authors
+Forwarded: not-needed
+Last-Update: 2026-12-28
+
+--- a/xnu/osfmk/kern/sched_clutch.c
++++ b/xnu/osfmk/kern/sched_clutch.c
+@@ -25,6 +25,7 @@
+  *
+  * @APPLE_OSREFERENCE_LICENSE_HEADER_END@
+  */
++/* Modified 2026-12-28: core preferences without the edge scheduler (APSL 2.0 section 2.2(b)). */
+ 
+ #if !SCHED_TEST_HARNESS
+ 
+@@ -3139,6 +3140,9 @@ sched_clutch_processor_queue_remove(processor_t processor, thread_t thread);
+ static ast_t
+ sched_clutch_processor_csw_check(processor_t processor);
+ 
++static bool
++sched_clutch_thread_avoid_processor(processor_t processor, thread_t thread, ast_t reason);
++
+ static boolean_t
+ sched_clutch_processor_queue_has_priority(processor_t processor, int priority, boolean_t gte);
+ 
+@@ -3219,8 +3223,8 @@ const struct sched_dispatch_table sched_clutch_dispatch = {
+ 	.processor_runq_count                           = sched_clutch_runq_count,
+ 	.processor_bound_count                          = sched_clutch_processor_bound_count,
+ 	.multiple_psets_enabled                         = TRUE,
+-	.avoid_processor_enabled                        = FALSE,
+-	.thread_avoid_processor                         = NULL,
++	.avoid_processor_enabled                        = TRUE,
++	.thread_avoid_processor                         = sched_clutch_thread_avoid_processor,
+ 	.update_thread_bucket                           = sched_clutch_update_thread_bucket,
+ 	.cpu_init_completed                             = NULL,
+ 	.thread_eligible_for_pset                       = NULL,
+@@ -3448,6 +3452,19 @@ sched_clutch_processor_queue_empty(processor_t processor)
+ 	       sched_clutch_bound_runq(processor)->count == 0;
+ }
+ 
++static bool
++sched_clutch_thread_avoid_processor(processor_t processor, thread_t thread, ast_t reason)
++{
++	processor_set_t pset = processor->processor_set;
++	uint64_t avoided = pset->perfcontrol_cpu_migration_bitmask;
++
++	if (!(reason & AST_QUANTUM) || !bit_test(avoided, processor->cpu_id) ||
++	    thread->bound_processor == processor || thread->sched_pri >= BASEPRI_RTQUEUES) {
++		return false;
++	}
++	return (pset->cpu_state_map[PROCESSOR_IDLE] & pset->recommended_bitmask & ~avoided) != 0;
++}
++
+ static ast_t
+ sched_clutch_processor_csw_check(processor_t processor)
+ {
+--- a/xnu/osfmk/kern/thread_group.c
++++ b/xnu/osfmk/kern/thread_group.c
+@@ -25,6 +25,7 @@
+  *
+  * @APPLE_OSREFERENCE_LICENSE_HEADER_END@
+  */
++/* Modified 2026-12-28: core preferences without the edge scheduler (APSL 2.0 section 2.2(b)). */
+ 
+ #include <mach/mach_types.h>
+ #include <kern/kern_types.h>
+@@ -1567,13 +1568,22 @@ sched_perfcontrol_thread_group_preferred_clusters_set(__unused void *machine_dat
+ }
+ 
+ void
+-sched_perfcontrol_edge_cpu_rotation_bitmasks_set(__unused uint32_t pset_id, __unused uint64_t preferred_bitmask, __unused uint64_t migration_bitmask)
++sched_perfcontrol_edge_cpu_rotation_bitmasks_set(uint32_t pset_id, uint64_t preferred_bitmask, uint64_t migration_bitmask)
+ {
++	assert(pset_id < MAX_PSETS);
++	assert((preferred_bitmask & migration_bitmask) == 0);
++	processor_set_t pset = pset_array[pset_id];
++	pset->perfcontrol_cpu_preferred_bitmask = preferred_bitmask;
++	pset->perfcontrol_cpu_migration_bitmask = migration_bitmask;
+ }
+ 
+ void
+-sched_perfcontrol_edge_cpu_rotation_bitmasks_get(__unused uint32_t pset_id, __unused uint64_t *preferred_bitmask, __unused uint64_t *migration_bitmask)
++sched_perfcontrol_edge_cpu_rotation_bitmasks_get(uint32_t pset_id, uint64_t *preferred_bitmask, uint64_t *migration_bitmask)
+ {
++	assert(pset_id < MAX_PSETS);
++	processor_set_t pset = pset_array[pset_id];
++	*preferred_bitmask = pset->perfcontrol_cpu_preferred_bitmask;
++	*migration_bitmask = pset->perfcontrol_cpu_migration_bitmask;
+ }
+ 
+ #endif /* CONFIG_SCHED_EDGE */

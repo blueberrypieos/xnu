@@ -227,6 +227,7 @@ PieGPIOController::readProperties(void)
 			return false;
 		}
 	}
+	reserveKernelLines();
 
 	importReservations();
 
@@ -270,15 +271,15 @@ PieGPIOController::reserveRegulators(uint32_t handle)
 			if (gpio == NULL) {
 				gpio = OSDynamicCast(OSData, e->getProperty("gpios"));
 			}
-			unsigned cells = dtBank() >= 0 ? 3 : 2;
+			unsigned cells = dtCells();
 			if (gpio == NULL || gpio->getLength() < cells * sizeof(uint32_t) ||
 			    e->getProperty("regulator-always-on") == NULL || !IODTCompareNubName(e, fixed, NULL) ||
 			    !nodeEnabled(e) || OSReadBigInt32(gpio->getBytesNoCopy(), 0) != handle ||
-			    (dtBank() >= 0 && OSReadBigInt32(gpio->getBytesNoCopy(), sizeof(uint32_t)) != (uint32_t)dtBank())) {
+			    (cells == 3 && OSReadBigInt32(gpio->getBytesNoCopy(), sizeof(uint32_t)) != (uint32_t)dtBank())) {
 				continue;
 			}
 			uint32_t line = OSReadBigInt32(gpio->getBytesNoCopy(), (cells - 1) * sizeof(uint32_t));
-			if (dtBank() < 0) {
+			if (cells == 2) {
 				if (line < lineNamesFirst()) {
 					continue;
 				}
@@ -308,6 +309,27 @@ PieGPIOController::reserveRegulators(uint32_t handle)
 }
 
 /*
+ * The lines of kPieGPIOKernelLinesKey on the device tree node: used from
+ * the start, and never a process's.
+ */
+void
+PieGPIOController::reserveKernelLines(void)
+{
+	OSData *lines = OSDynamicCast(OSData, dtNode()->getProperty(kPieGPIOKernelLinesKey));
+	for (unsigned i = 0; lines != NULL && i + 4 <= lines->getLength(); i += 4) {
+		uint32_t line = OSReadBigInt32(lines->getBytesNoCopy(), i);
+		if (line < lineNamesFirst() || line - lineNamesFirst() >= fLineCount) {
+			continue;
+		}
+		Line &l = fLines[line - lineNamesFirst()];
+		if (!l.immutable && !l.reserved) {
+			l.reserved = l.fixedReservation = l.kernelLine = true;
+			strlcpy(l.consumer, "kernel", sizeof(l.consumer));
+		}
+	}
+}
+
+/*
  * The lines the kernel keeps for itself, from IOGPIOReservedLines on the
  * device tree node. Read at start and again before each request and line
  * information, as a kernel driver can reserve a line after piegpio has
@@ -334,7 +356,11 @@ PieGPIOController::importReservations(void)
 			continue;
 		}
 		if (l.reserved) {
-			if (!l.fixedReservation) {
+			if (l.kernelLine) {
+				l.kernelLine = false;
+				strlcpy(l.keptHolder ? l.fixedConsumer : l.consumer,
+				    consumer != NULL ? consumer->getCStringNoCopy() : "kernel", sizeof(l.consumer));
+			} else if (!l.fixedReservation) {
 				l.fixedReservation = true;
 				l.keptHolder = true;
 				strlcpy(l.fixedConsumer, consumer != NULL ? consumer->getCStringNoCopy() : "kernel",
@@ -825,6 +851,33 @@ PieGPIOController::releaseLines(PieGPIORequestUserClient *client)
 
 #pragma mark the kernel's drivers
 
+/* Whether a kernel driver may have the line: it is free, the driver's, or the kernel's and nobody has it. */
+bool
+PieGPIOController::mayTake(const Line &l, const char *consumer)
+{
+	return !l.immutable && l.owner == NULL && (!l.reserved || (l.kernelLine && !l.keptHolder) ||
+	       strncmp(l.consumer, consumer, sizeof(l.consumer)) == 0);
+}
+
+/* Makes it the driver's. Returns what to tell the line's watchers, or 0 if it was the driver's already. */
+uint32_t
+PieGPIOController::take(unsigned line, const char *consumer)
+{
+	Line &l = fLines[line];
+	if (l.kernelLine && !l.keptHolder) {
+		strlcpy(l.fixedConsumer, l.consumer, sizeof(l.fixedConsumer));
+		strlcpy(l.consumer, consumer, sizeof(l.consumer));
+		l.keptHolder = true;
+		return kPieGPIOLineConfigChanged;
+	}
+	if (l.reserved) {
+		return 0;
+	}
+	l.reserved = true;
+	strlcpy(l.consumer, consumer, sizeof(l.consumer));
+	return kPieGPIOLineRequested;
+}
+
 /*
  * Platform functions, for drivers that drive a line themselves (RPiGEM,
  * the Pi 5's PHY reset): kPieGPIOSetOutput (line, pin level, consumer)
@@ -853,22 +906,17 @@ PieGPIOController::callPlatformFunction(const OSSymbol *functionName, bool waitF
 			}
 			refreshReservations();
 			Line &l = fLines[line];
-			if (!hwCanUseGPIO(line) || l.immutable || l.owner != NULL ||
-			    (l.reserved && strncmp(l.consumer, consumer, sizeof(l.consumer)) != 0)) {
+			if (!hwCanUseGPIO(line) || !mayTake(l, consumer)) {
 				return kIOReturnBusy;
 			}
-			bool first = !l.reserved;
-			if (first) {
-				l.reserved = true;
-				strlcpy(l.consumer, consumer, sizeof(l.consumer));
-			}
+			uint32_t event = take(line, consumer);
 			/* A pre-reserved line may still have the firmware's pin mux. */
 			l.peripheral = false;
 			hwClaim(line);
 			hwSetOpenDrain(line, false);
 			hwDriveOutput(line, high);
-			if (first) {
-				postInfo(line, kPieGPIOLineRequested);
+			if (event != 0) {
+				postInfo(line, event);
 			}
 			return kIOReturnSuccess;
 		});
@@ -964,6 +1012,7 @@ PieGPIOController::getWriter(PieGPIOWriter *writer, const char *consumer)
 				continue;
 			}
 			if (!l.reserved || l.immutable || l.owner != NULL || l.peripheral || l.kernelFn != NULL ||
+			    (l.kernelLine && !l.keptHolder) ||
 			    strncmp(l.consumer, consumer, sizeof(l.consumer)) != 0 || !hwIsOutput(line)) {
 				return kIOReturnNotPermitted;
 			}
@@ -1138,6 +1187,12 @@ PieGPIOController::setPinctrl(IORegistryEntry *config, const char *consumer)
 					break;
 				}
 				p += len + 1;
+				if (sharesPinctrl()) {
+					if (line < lineNamesFirst() || line - lineNamesFirst() >= fLineCount) {
+						continue;
+					}
+					line -= lineNamesFirst();
+				}
 			} else {
 				if (i >= nBrcm) {
 					break;
@@ -1190,8 +1245,7 @@ PieGPIOController::setPinctrl(IORegistryEntry *config, const char *consumer)
 	return gated(^IOReturn {
 		refreshReservations();
 		for (unsigned i = 0; i < count; i++) {
-			const Line &l = fLines[list[i].line];
-			if (l.immutable || l.owner != NULL || (l.reserved && strncmp(l.consumer, consumer, sizeof(l.consumer)) != 0)) {
+			if (!mayTake(fLines[list[i].line], consumer)) {
 				return kIOReturnBusy;
 			}
 		}
@@ -1199,11 +1253,7 @@ PieGPIOController::setPinctrl(IORegistryEntry *config, const char *consumer)
 			const PinSetting &s = list[i];
 			Line &l = fLines[s.line];
 			dropWriters(1ULL << s.line);
-			bool first = !l.reserved;
-			if (first) {
-				l.reserved = true;
-				strlcpy(l.consumer, consumer, sizeof(l.consumer));
-			}
+			uint32_t event = take(s.line, consumer);
 			if (s.fsel >= 0) {
 				hwSetFunction(s.line, (unsigned)s.fsel);
 				l.peripheral = true;
@@ -1214,8 +1264,8 @@ PieGPIOController::setPinctrl(IORegistryEntry *config, const char *consumer)
 			if (s.mA != 0) {
 				hwSetDrive(s.line, s.mA);
 			}
-			if (first) {
-				postInfo(s.line, kPieGPIOLineRequested);
+			if (event != 0) {
+				postInfo(s.line, event);
 			}
 		}
 		return kIOReturnSuccess;
@@ -1268,17 +1318,12 @@ PieGPIOController::requestKernelEdges(const PieGPIOKernelEdges *e)
 			return kIOReturnUnsupported;
 		}
 		Line &l = fLines[e->line];
-		if (!hwCanUseGPIO(e->line) || l.immutable || l.owner != NULL ||
-		    (l.reserved && strncmp(l.consumer, consumer, sizeof(l.consumer)) != 0)) {
+		if (!hwCanUseGPIO(e->line) || !mayTake(l, consumer)) {
 			return kIOReturnBusy;
 		}
 		dropWriters(1ULL << e->line);
-		bool first = !l.reserved;
-		if (first) {
-			l.reserved = true;
-			strlcpy(l.consumer, consumer, sizeof(l.consumer));
-		}
-		if (first || l.peripheral) {
+		uint32_t event = take(e->line, consumer);
+		if (event != 0 || l.peripheral) {
 			l.peripheral = false;
 			hwClaim(e->line);
 		}
@@ -1290,8 +1335,8 @@ PieGPIOController::requestKernelEdges(const PieGPIOKernelEdges *e)
 		l.kernelFalling = e->falling;
 		/* The pin's edges: an active-low line's logical rising edge is its pin's falling one. */
 		hwSetEdges(e->line, e->activeLow ? e->falling : e->rising, e->activeLow ? e->rising : e->falling);
-		if (first) {
-			postInfo(e->line, kPieGPIOLineRequested);
+		if (event != 0) {
+			postInfo(e->line, event);
 		}
 		return kIOReturnSuccess;
 	});

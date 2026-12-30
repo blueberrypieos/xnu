@@ -1,3 +1,45 @@
+xnu (12377.121.6+pie31) blueberry-pie-os; urgency=medium
+
+  * A broadcast TLB flush is repeated on the RK3566, the BCM2712 and on
+    servers. On their Cortex-A55, Cortex-A76 and Neoverse cores another core
+    could store into a page for a moment after it was unmapped. The kernels
+    of the BCM2711 and the H700 do not need it.
+  * Reports of input devices end with SYN_REPORT 0, so touchpads move the
+    pointer. Key repeat still sends 1. An extension with evdev_sync() has to
+    be built again for it.
+  * The xHCI driver resets a port up to four times, 250 ms apart, until it
+    enables. This helps devices that start slowly behind a hub. After that a
+    port of the controller is reset once every five seconds while something
+    is connected there, and a hub's port rests until something else is
+    connected.
+  * Programs can use high-speed USB devices on the EHCI controllers of the
+    RK3566 and the H700 too: control and bulk requests, and the reset of a
+    device. Interrupt endpoints are refused there.
+  * A halt, restart or power off waits at most 30 seconds for the network
+    interfaces to go down, and then goes on without them. The file systems
+    are unmounted by then unless a quick restart or halt -n was requested or
+    an unmount failed. The storage drivers finish as usual. If the machine
+    is still on 29 seconds later, the kernel panics and the machine restarts.
+    That is so when a network driver hangs in its own work loop.
+  * The RAM console works without a serial port, on every board that has one
+    set up with pieboot.ramcons. The kernel's messages went to it only beside
+    a serial port.
+  * The handler of an interrupt is no longer called once its driver has
+    unregistered it. Another CPU that had just taken the interrupt could still
+    call it.
+  * Extensions can talk to chips on I2C and SPI buses with <pie/i2c.h> and
+    <pie/spi.h>. No kernel here has a driver for such a bus yet.
+  * A program can play rumble effects on the input device that has the
+    board's vibration motor. No driver for a motor exists yet. The number of
+    EVIOCSFF is another one now, so programs that use it have to be built
+    again.
+  * The device tree of a pin controller can list lines that no program gets,
+    with pie,kernel-gpios.
+  * A CPU driver can say which CPUs of a cluster threads should prefer and
+    which they should leave. No driver does so yet.
+
+ -- Maxwell <maxwell@blueberrypieos.com>  Wed, 30 Dec 2026 01:52:02 +0000
+
 xnu (12377.121.6+pie30) blueberry-pie-os; urgency=medium
 
   * The RG353V usually restores the 1.5 A input limit at the next battery

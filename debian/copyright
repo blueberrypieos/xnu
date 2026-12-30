@@ -7372,6 +7372,7 @@ Files: debian/*
  xnu-overlay/iokit/Drivers/rpi/*
  xnu-overlay/iokit/Drivers/sbsa/*
  xnu-overlay/iokit/Drivers/sdmmc/*
+ xnu-overlay/iokit/Drivers/serialbus/*
  xnu-overlay/iokit/Drivers/usb/*
  xnu-overlay/iokit/conf/*
  xnu-overlay/iokit/pie/*
@@ -8020,6 +8021,8 @@ Files: patches/0014-rk3566-sdio.patch
  patches/0026-rk3566-boot-mode.patch
  patches/0027-h700-graphics-power.patch
  patches/0042-pci-base.patch
+ patches/0080-serial-buses.patch
+ patches/0081-pci-messages.patch
 Copyright: 1998-2012 Apple Inc.
  2026 The Blueberry Pie OS Authors
 License: LicenseRef-APSL-2.0-OS-reference AND APSL-2.0
@@ -8085,6 +8088,18 @@ License: LicenseRef-APSL-2.0-OS-reference
 
 Files: patches/0043-gicv3-message-interrupts.patch
 Copyright: 2012-2023 Apple Inc.
+ 2026 The Blueberry Pie OS Authors
+License: LicenseRef-APSL-2.0-OS-reference
+
+Files: patches/0082-evdev-force-feedback.patch
+Copyright: 1986, 1989 Carnegie-Mellon University
+ 1989-1991 Carnegie Mellon University
+ 2026 The Blueberry Pie OS Authors
+License: CMU-Mach
+
+Files: patches/0083-unregistered-interrupt-stays-disabled.patch
+Copyright: 2007-2012 Apple Inc.
+ 1998-2006 Apple Computer, Inc.
  2026 The Blueberry Pie OS Authors
 License: LicenseRef-APSL-2.0-OS-reference
 
@@ -8260,6 +8275,27 @@ Copyright: 1998, 2008, 2010 Oracle and/or its affiliates
  2013, 2020 Jorgen Lundman <lundman@lundman.net>
  2026 The Blueberry Pie OS Authors
 License: CDDL-1.0
+
+Files: patches/0039-cortex-flush-twice.patch
+Copyright: 2019-2022 Apple Inc.
+ 2026 The Blueberry Pie OS Authors
+License: LicenseRef-APSL-2.0-OS-reference
+
+Files: patches/0034-shutdown-network-timeout.patch
+Copyright: 2000-2006 Apple Computer, Inc.
+ 1989 NeXT, Inc.
+ 2026 The Blueberry Pie OS Authors
+License: LicenseRef-APSL-2.0-OS-reference
+
+Files: patches/0071-ram-console-without-a-serial-port.patch
+Copyright: 2000-2020 Apple Inc.
+ 2026 The Blueberry Pie OS Authors
+License: APSL-2.0
+
+Files: patches/0036-core-preferences.patch
+Copyright: 2016-2020 Apple Inc.
+ 2026 The Blueberry Pie OS Authors
+License: LicenseRef-APSL-2.0-OS-reference
 
 Files: patches/0032-protected-trial-root.patch
 Copyright: 2005, 2010 Oracle and/or its affiliates

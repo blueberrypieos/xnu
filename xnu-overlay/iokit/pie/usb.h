@@ -29,7 +29,8 @@
  * A kext may call claim, unclaim, copyInterface, isHeld, getEndpoints,
  * setAlternate, controlRequest, clearHalt, and the bulk and isochronous queue calls.
  * startInterruptIn and bulkTransfer are for the kernel's own drivers; on
- * the EHCI driver's devices startInterruptIn returns kIOReturnUnsupported.
+ * the EHCI driver's devices startInterruptIn returns kIOReturnUnsupported,
+ * and so does PIEUSBDevice::openRequests for an interrupt endpoint.
  * startIsochQueue does so too, and for a device faster than high speed. An
  * interface where it works has the property isochronous.
  * Every call but queueBulkOut waits for the device or the controller, so

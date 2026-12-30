@@ -48,6 +48,12 @@
  *   consumer's until it releases it: used, with that consumer, to
  *   everyone else. On Rockchip, a line the kernel reserves for itself
  *   while a consumer holds it stays reserved after the release.
+ *   The device tree node's kPieGPIOKernelLinesKey lists lines that are
+ *   the kernel's for good, by their number in the node, one cell each: a
+ *   process never gets one. A kernel driver takes one with the first and
+ *   fourth function, or with the third where the chip has no pin
+ *   configuration of its own (Rockchip and sunxi have), and it is the
+ *   kernel's again after the release, as the driver left it.
  *   <PieGPIOKernel.h> has helpers for drivers that find the controller
  *   from the device tree.
  *   Levels there are the pins'; values on a connection are logical (an
@@ -68,6 +74,8 @@
 #define kPieGPIOBankPHandleKey          "IOGPIOBankPHandle"
 #define kPieGPIOBankKey                 "IOGPIOBank"
 #define kPieGPIOCellsKey                "IOGPIOCells"
+#define kPieGPIOBankLinesKey            "IOGPIOBankLines"
+#define kPieGPIOKernelLinesKey          "pie,kernel-gpios"
 
 #define kPieGPIOSetOutput               "PieGPIOSetOutput"
 #define kPieGPIOGetValue                "PieGPIOGetValue"

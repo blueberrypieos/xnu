@@ -84,7 +84,7 @@ PieGPIOCopyNodeForPHandle(uint32_t phandle)
 	return found;
 }
 
-/* Three-cell controllers match both their shared phandle and their bank cell. */
+/* A bank of a controller that has several matches both their shared phandle and its number. */
 static inline IOService *
 PieGPIOCopyBankController(uint32_t phandle, uint32_t bank, uint64_t waitNs)
 {
@@ -106,7 +106,9 @@ PieGPIOCopyBankController(uint32_t phandle, uint32_t bank, uint64_t waitNs)
 /*
  * cells includes the phandle followed by the DT controller's #gpio-cells.
  * Two-cell controllers retain <phandle line flags>. Three-cell controllers
- * use <phandle bank line flags>. The caller supplies a complete specifier.
+ * use <phandle bank line flags>. A two-cell controller with several banks
+ * says how many lines each has (kPieGPIOBankLinesKey); *line is then the
+ * number in the bank. The caller supplies a complete specifier.
  */
 static inline IOService *
 PieGPIOCopyLineController(const uint8_t *cells, uint32_t *line, bool *activeLow, uint64_t waitNs)
@@ -121,11 +123,18 @@ PieGPIOCopyLineController(const uint8_t *cells, uint32_t *line, bool *activeLow,
 	if (n != 2 && n != 3) { controller->release(); return NULL; }
 	*line = OSReadBigInt32(cells, n == 3 ? 8 : 4);
 	*activeLow = (OSReadBigInt32(cells, n == 3 ? 12 : 8) & 1) != 0;
-	if (n == 2) { return controller; }
+	OSNumber *split = n == 2 ? OSDynamicCast(OSNumber, controller->getProperty(kPieGPIOBankLinesKey)) : NULL;
+	uint32_t bankLines = split != NULL ? split->unsigned32BitValue() : 0;
+	if (n == 2 && bankLines == 0) { return controller; }
 	controller->release();
+	uint32_t bank = OSReadBigInt32(cells, 4);
+	if (n == 2) {
+		bank = *line / bankLines;
+		*line %= bankLines;
+	}
 	uint64_t elapsed;
 	absolutetime_to_nanoseconds(mach_absolute_time() - started, &elapsed);
-	return PieGPIOCopyBankController(handle, OSReadBigInt32(cells, 4), waitNs > elapsed ? waitNs - elapsed : 0);
+	return PieGPIOCopyBankController(handle, bank, waitNs > elapsed ? waitNs - elapsed : 0);
 }
 
 /*

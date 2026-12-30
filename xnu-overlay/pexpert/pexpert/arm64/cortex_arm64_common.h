@@ -15,6 +15,15 @@
 #define ARM_ARCH_TIMER
 #define ARM_WFI_KEEPS_CACHES                 1
 
+/*
+ * The bits of the physical addresses of DMA memory for USB 3 controllers and
+ * PCI functions. A machine whose memory starts at 2 GB sets another mask in
+ * its board header, before it includes this file.
+ */
+#ifndef PIE_DMA_MASK
+#define PIE_DMA_MASK                         0x7fffffffULL
+#endif
+
 #define CPU_PHYS_ID_MASK                     0xffffff
 
 #define CPU_VERSION_A0                       0x00

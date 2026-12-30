@@ -18,6 +18,7 @@
 #define NO_CPU_OVRD               1
 
 #define CORTEX_A76                1
+#define CORTEX_REPEAT_TLBI        1
 
 #define __ARM_16K_PG__            1
 #define __ARM_PAN_AVAILABLE__     1

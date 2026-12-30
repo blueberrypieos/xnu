@@ -24,6 +24,8 @@
  * SUCH DAMAGE.
  */
 /* Modified 2026-11-01: the xnu kernel's interfaces are used. */
+/* Modified 2026-12-28: a report ends with SYN_REPORT 0. */
+/* Modified 2026-12-28: Add EVDEV_FLAG_MOTOR. */
 
 #ifndef	_DEV_EVDEV_EVDEV_H
 #define	_DEV_EVDEV_EVDEV_H
@@ -97,6 +99,8 @@ extern int evdev_sysmouse_t_axis;
 					 * input (global) epoch entered */
 #define	EVDEV_FLAG_MT_KEEPID	0x04	/* Do not reassign tracking ID */
 #define	EVDEV_FLAG_MT_TRACK	0x05	/* Assign touch to slot by evdev */
+#define	EVDEV_FLAG_MOTOR	0x1D	/* The board's vibration motor is this
+					 * device's; see evdev_motor.h */
 #define	EVDEV_FLAG_CONSOLE_LEDS	0x1E
 #define	EVDEV_FLAG_MAX		0x1F
 #define	EVDEV_FLAG_CNT		(EVDEV_FLAG_MAX + 1)
@@ -186,7 +190,7 @@ static __inline int
 evdev_sync(struct evdev_dev *evdev)
 {
 
-	return (evdev_push_event(evdev, EV_SYN, SYN_REPORT, 1));
+	return (evdev_push_event(evdev, EV_SYN, SYN_REPORT, 0));
 }
 
 static __inline int
