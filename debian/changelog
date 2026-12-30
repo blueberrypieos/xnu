@@ -1,3 +1,19 @@
+xnu (12377.121.6+pie30) blueberry-pie-os; urgency=medium
+
+  * The RG353V usually restores the 1.5 A input limit at the next battery
+    poll after a charger is reconnected. The polls run every five seconds.
+    After three writes the driver retries at most once a minute.
+  * Changes that fsync has confirmed come back after a sudden stop also when
+    the pool is full by then, or the file system is at its quota. They were
+    lost, with "ZFS replay transaction error" in the kernel's log. The
+    replay can use a quarter of the space that ZFS keeps free. A log that
+    needs more still loses its last changes, and quotas for a user or a group
+    still stop it. Files can be removed after any replay.
+  * The xHCI driver sets the interrupt moderation interval to 40 microseconds.
+    It was 1 ms. USB sticks can read and write faster.
+
+ -- Maxwell <maxwell@blueberrypieos.com>  Mon, 28 Dec 2026 10:49:28 +0000
+
 xnu (12377.121.6+pie29) blueberry-pie-os; urgency=medium
 
   * The RK817 turns the 5 V for the USB socket off within 200 ms after a

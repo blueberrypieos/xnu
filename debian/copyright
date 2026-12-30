@@ -8194,6 +8194,14 @@ Copyright: 2010 Sun Microsystems, Inc
  2026 The Blueberry Pie OS Authors
 License: CDDL-1.0 AND BSD-4-Clause-UC
 
+Files: patches/0069-openzfs-replay-on-a-full-pool.patch
+Copyright: 2005, 2010 Oracle and/or its affiliates
+ 2011 Nexenta Systems, Inc.
+ 2012, 2017-2018 Delphix
+ 2024-2025 Klara, Inc.
+ 2026 The Blueberry Pie OS Authors
+License: CDDL-1.0
+
 Files: patches/0067-openzfs-wake-the-largest-pieces.patch
 Copyright: 2010 Sun Microsystems, Inc
  2012 Delphix

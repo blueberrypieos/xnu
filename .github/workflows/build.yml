@@ -142,7 +142,7 @@ jobs:
       id-token: write
       attestations: write
       artifact-metadata: write
-    uses: blueberrypieos/workflows/.github/workflows/attest.yml@v17
+    uses: blueberrypieos/workflows/.github/workflows/attest.yml@v18
     with:
       artifact: ${{ needs.binary.outputs.artifact }}
 
@@ -151,6 +151,6 @@ jobs:
     if: github.event_name == 'push' && github.ref_type == 'tag'
     permissions:
       contents: write
-    uses: blueberrypieos/workflows/.github/workflows/release.yml@v17
+    uses: blueberrypieos/workflows/.github/workflows/release.yml@v18
     with:
       artifact: ${{ needs.binary.outputs.artifact }}

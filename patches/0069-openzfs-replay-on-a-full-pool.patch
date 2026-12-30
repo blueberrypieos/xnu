@@ -1,0 +1,78 @@
+Description: Replay an intent log on a full pool
+ After a sudden stop the changes that fsync() confirmed are in the intent log,
+ and the next mount replays them. When the pool was full by then, or the file
+ system had reached its quota, the replay got ENOSPC or EDQUOT, stopped, and
+ the rest of the log was lost. A transaction of a replay passes quotas now, and
+ on a full pool it can use a quarter of the space that ZFS keeps free.
+ Operations that free space can use half of it, so files and file systems can
+ be removed after any replay. A log that needs more than this quarter still
+ loses its last records, with "ZFS replay transaction error" in the kernel's
+ log.
+Author: The Blueberry Pie OS Authors
+Forwarded: no
+Last-Update: 2026-12-28
+
+--- a/src/openzfs/module/zfs/dmu_tx.c
++++ b/src/openzfs/module/zfs/dmu_tx.c
+@@ -19,6 +19,7 @@
+  *
+  * CDDL HEADER END
+  */
++/* Modified 2026-12-28 by The Blueberry Pie OS Authors: the replay of an intent log passes quotas and can use a quarter of the slop space (CDDL-1.0 section 3.3). */
+ /*
+  * Copyright (c) 2005, 2010, Oracle and/or its affiliates. All rights reserved.
+  * Copyright 2011 Nexenta Systems, Inc.  All rights reserved.
+@@ -37,6 +38,7 @@
+ #include <sys/zap_impl.h>
+ #include <sys/spa.h>
+ #include <sys/brt_impl.h>
++#include <sys/zil_impl.h>
+ #include <sys/sa.h>
+ #include <sys/sa_impl.h>
+ #include <sys/zfs_context.h>
+@@ -1137,9 +1139,17 @@ dmu_tx_try_assign(dmu_tx_t *tx)
+ 	/* calculate memory footprint estimate */
+ 	uint64_t memory = towrite + tohold;
+ 
++	/*
++	 * What is replayed from an intent log was accepted before, so it is not
++	 * refused for a quota, and on a full pool it can use a quarter of the
++	 * slop space; dsl_dir_tempreserve_impl() tells it from a removal.
++	 */
++	boolean_t netfree = tx->tx_netfree || (tx->tx_objset != NULL &&
++	    tx->tx_objset->os_zil != NULL && tx->tx_objset->os_zil->zl_replay);
++
+ 	if (tx->tx_dir != NULL && asize != 0) {
+ 		int err = dsl_dir_tempreserve_space(tx->tx_dir, memory,
+-		    asize, tx->tx_netfree, &tx->tx_tempreserve_cookie, tx);
++		    asize, netfree, &tx->tx_tempreserve_cookie, tx);
+ 		if (err != 0)
+ 			return (err);
+ 	}
+--- a/src/openzfs/module/zfs/dsl_dir.c
++++ b/src/openzfs/module/zfs/dsl_dir.c
+@@ -19,6 +19,7 @@
+  *
+  * CDDL HEADER END
+  */
++/* Modified 2026-12-28 by The Blueberry Pie OS Authors: the replay of an intent log leaves space for removals (CDDL-1.0 section 3.3). */
+ /*
+  * Copyright (c) 2005, 2010, Oracle and/or its affiliates. All rights reserved.
+  * Copyright (c) 2012, 2018 by Delphix. All rights reserved.
+@@ -1339,6 +1340,16 @@ top_of_function:
+ 		    (netfree) ?
+ 		    ZFS_SPACE_CHECK_RESERVED : ZFS_SPACE_CHECK_NORMAL);
+ 
++		/*
++		 * A replayed transaction has netfree set, but may add data. It
++		 * can use a quarter of the slop space only, so that removals
++		 * still get through after any replay.
++		 */
++		if (netfree && !tx->tx_netfree) {
++			avail -= MIN(avail,
++			    spa_get_slop_space(dd->dd_pool->dp_spa) / 4);
++		}
++
+ 		if (avail < quota) {
+ 			quota = avail;
+ 			retval = SET_ERROR(ENOSPC);

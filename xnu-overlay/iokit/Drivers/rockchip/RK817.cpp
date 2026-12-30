@@ -106,6 +106,7 @@ enum { OFF_SETTLE_MS = 300, OFF_TRY_MS = 1000, OFF_RETRY_MS = 15, OFF_CHECK_MS =
 enum { GUARD_GRACE_MS = 120000, GUARD_POLLS = 6, GUARD_AGAIN_MS = 300000, GAUGE_AGE_MS = 40000, HALT_PERCENT_MAX = 50 };
 enum { REFUSED_BOOST = 1, REFUSED_UNREAD = 2 };
 enum { SLOT_NONE, SLOT_OFF, SLOT_BOOST };
+enum { LIMIT_TRIES = 3, LIMIT_RETRY_S = 60 };
 #define OCV_POINTS      32
 
 /*
@@ -289,6 +290,10 @@ class RK817 : public RKRegulators
 	uint64_t buckBaselineObserved;
     IORegistryEntry *buckVoteNode;
 
+	bool limited, limitLogged;
+	uint8_t limitTries;
+	uint64_t limitAgain;
+
 	RK817Battery *battery;
 	uint32_t senseMicroOhm, resistanceMicroOhm, designMicroAh;
 	uint32_t ocvPoints, ocvMicroVolt[OCV_POINTS], ocvPercent[OCV_POINTS];
@@ -384,6 +389,7 @@ private:
 	bool pause(uint32_t ms);
 	void followPause(uint32_t ms);
 	IOReturn pollRead(uint8_t reg, uint8_t *data, uint32_t length);
+	IOReturn pollLimit(uint8_t *was, uint8_t *want);
 	IOReturn codecRegisters(struct PieRK817CodecRequest *request);
 	void threadDone(void);
 	void endThreads(const char *why);
@@ -394,6 +400,8 @@ private:
 	static bool powerOffHandler(void *arg);
 
 	void setInputLimit(void);
+	IOReturn writeLimit(uint8_t *was, uint8_t *want);
+	void keepInputLimit(bool external);
 	bool batteryFound(IOService *provider);
 	int ocvCharge(int millivolt);
 	void batteryStart(void);
@@ -1860,22 +1868,32 @@ onRG353V(void)
  * On the RG353V, set the charger's USB input current limit to 1.5 A with
  * CHRG_IN's USB_ILIM_EN enabled and USB_ILIM_SEL set to 011. Keep the
  * voltage limit in CHRG_IN<7:4> and leave the other charger registers
- * unchanged.
+ * unchanged. On the RG353V, CHRG_IN<3:0> read 8 again after USB power has
+ * gone, so the battery's polls set the limit again, as keepInputLimit says.
  */
 void
 RK817::setInputLimit(void)
 {
 	uint8_t out[2], now;
-	if (!onRG353V() || bus->readRegisters(address, PMIC_CHRG_OUT, out, sizeof(out)) != kIOReturnSuccess) {
+	limited = onRG353V();
+	if (!limited || bus->readRegisters(address, PMIC_CHRG_OUT, out, sizeof(out)) != kIOReturnSuccess) {
 		return;
 	}
-	uint8_t want = (uint8_t)((out[1] & ~CHRG_IN_USB_ILIM) | CHRG_IN_USB_ILIM_1500MA);
-	if (out[1] == want) {
+	uint8_t want;
+	if ((out[1] & CHRG_IN_USB_ILIM) == CHRG_IN_USB_ILIM_1500MA) {
 		IOLog("RK817: charger: CHRG_OUT 0x%02x, CHRG_IN 0x%02x, input limit 1.5 A\n", out[0], out[1]);
 		return;
 	}
-	if (bus->writeRegisters(address, PMIC_CHRG_IN, &want, 1) != kIOReturnSuccess ||
-	    read(PMIC_CHRG_IN, &now) != kIOReturnSuccess) {
+	IOLockLock(lock);
+	if (lastUsb < 0) {
+		checkPower();
+	}
+	IOReturn ret = writeLimit(&out[1], &want);
+	IOLockUnlock(lock);
+	if (ret == kIOReturnNotReady) {
+		return;
+	}
+	if (ret != kIOReturnSuccess || read(PMIC_CHRG_IN, &now) != kIOReturnSuccess) {
 		IOLog("RK817: charger: CHRG_IN 0x%02x could not be set to 0x%02x\n", out[1], want);
 		return;
 	}
@@ -2093,6 +2111,95 @@ RK817::pollRead(uint8_t reg, uint8_t *data, uint32_t length)
 	return ret;
 }
 
+IOReturn
+RK817::writeLimit(uint8_t *was, uint8_t *want)
+{
+	if (readBoost() != 0 || read(PMIC_CHRG_IN, was) != kIOReturnSuccess) {
+		return kIOReturnNotReady;
+	}
+	*want = (uint8_t)((*was & ~CHRG_IN_USB_ILIM) | CHRG_IN_USB_ILIM_1500MA);
+	if (*was == *want) {
+		return kIOReturnNotReady;
+	}
+	IOReturn ret = write(PMIC_CHRG_IN, *want);
+	if (limitTries < LIMIT_TRIES) {
+		limitTries++;
+	}
+	uint64_t delay;
+	clock_interval_to_absolutetime_interval(LIMIT_RETRY_S, kSecondScale, &delay);
+	limitAgain = mach_continuous_time() + delay;
+	return ret;
+}
+
+/*
+ * CHRG_IN written with the input limit of 1.5 A, as pollRead's transfers, if
+ * the charger still has USB power and CHRG_IN still reads another limit. Both
+ * are read again just before, in one hold of the lock with the write, so that
+ * no suspend comes between. was: what CHRG_IN read; want: what it should read.
+ * It is not made while BOOST or the OTG switch may be on, or in a suspend.
+ */
+IOReturn
+RK817::pollLimit(uint8_t *was, uint8_t *want)
+{
+	IOLockLock(lock);
+	while (!stopping && checkDue()) {
+		IOLockSleep(lock, &checkAt, THREAD_UNINT);
+	}
+	IOReturn ret = stopping ? kIOReturnOffline : !boostOff() || codec.suspended ? kIOReturnNotReady : kIOReturnSuccess;
+	if (ret == kIOReturnSuccess && usbPower(0) != 1) {
+		ret = kIOReturnNotReady;
+	}
+	if (ret == kIOReturnSuccess) {
+		ret = writeLimit(was, want);
+	}
+	IOLockUnlock(lock);
+	return ret;
+}
+
+/*
+ * At the end of each poll: the input limit that setInputLimit set, set again
+ * if CHRG_IN reads another one while the charger has USB power, external.
+ * That finds an unplug between two polls too, and a charger that came in a
+ * suspend. Only CHRG_IN<3:0> change.
+ */
+void
+RK817::keepInputLimit(bool external)
+{
+	uint8_t in, want, now = 0;
+	if (!limited) {
+		return;
+	}
+	if (external && pollRead(PMIC_CHRG_IN, &in, 1) != kIOReturnSuccess) {
+		return;
+	}
+	bool due = mach_continuous_time() >= limitAgain;
+	bool right = external && (in & CHRG_IN_USB_ILIM) == CHRG_IN_USB_ILIM_1500MA;
+	if (due || right) {
+		limitLogged = false;
+	}
+	if (due && (!external || right || limitTries < LIMIT_TRIES)) {
+		limitTries = 0;
+	}
+	if (!external || right || (!due && limitTries == LIMIT_TRIES)) {
+		return;
+	}
+	IOReturn ret = pollLimit(&in, &want);
+	if (ret == kIOReturnSuccess) {
+		ret = pollRead(PMIC_CHRG_IN, &now, 1);
+	}
+	if (ret == kIOReturnOffline || ret == kIOReturnNotReady) {
+		return;
+	}
+	if (ret == kIOReturnSuccess && now == want) {
+		IOLog("RK817: charger: CHRG_IN 0x%02x set again to 0x%02x: input limit 1.5 A\n", in, want);
+		return;
+	}
+	if (!limitLogged) {
+		IOLog("RK817: charger: CHRG_IN 0x%02x does not keep the input limit of 1.5 A\n", in);
+		limitLogged = true;
+	}
+}
+
 /*
  * One poll of the charger's state, and of the gauge with gauge; false if
  * the state does not read. A gauge reading that gives a charge keeps it
@@ -2200,6 +2307,7 @@ RK817::batteryPoll(bool gauge)
 		v[BAT_PERCENT], v[BAT_VOLTAGE], v[BAT_CURRENT], v[BAT_REMAINING],
 	};
 	battery->report(&r);
+	keepInputLimit(external);
 	return true;
 }
 

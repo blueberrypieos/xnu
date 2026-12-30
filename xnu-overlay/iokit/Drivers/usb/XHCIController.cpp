@@ -3240,7 +3240,7 @@ XHCIController::start(IOService *provider)
 	w32(rt, RT_ERSTSZ, 1);
 	w64(rt, RT_ERDP, eventsPhys);
 	w64(rt, RT_ERSTBA, erstPhys);
-	w32(rt, RT_IMOD, 4000);
+	w32(rt, RT_IMOD, 160);
 	w32(rt, RT_IMAN, IMAN_IE | IMAN_IP);
 
 	workLoop = IOWorkLoop::workLoop();
