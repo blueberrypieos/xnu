@@ -2,3 +2,10 @@
 # Copyright (c) 2026 The Blueberry Pie OS Authors
 
 iokit/Drivers/mediatek/MTKUSB.cpp		optional config_rpi
+iokit/Drivers/mediatek/MTKBus.cpp		optional config_rpi
+iokit/Drivers/mediatek/MTKPins.cpp		optional config_rpi
+iokit/Drivers/mediatek/MTKSPI.cpp		optional config_rpi
+iokit/Drivers/mediatek/MTKI2C.cpp		optional config_rpi
+iokit/Drivers/mediatek/CrosEC.cpp		optional config_rpi
+iokit/Drivers/mediatek/I2CTouchpad.cpp		optional config_rpi
+iokit/Drivers/mediatek/MTKBacklight.cpp		optional config_rpi

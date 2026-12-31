@@ -5,6 +5,9 @@ xnu (12377.121.6+pie33) blueberry-pie-os; urgency=medium
     kernel stops. The other devices follow in later versions.
   * The MT8189 kernel drives all five USB controllers, with USB 3 on the one
     with the hub. The boot argument pie_usb3=0 turns USB 3 off.
+  * It also drives the keyboard, the touchpad and the backlight, and reads the
+    lid and the battery: hw.lid_opened and hw.battery.
+    hw.display.brightness and hw.display.blank set the backlight.
 
  -- Maxwell <maxwell@blueberrypieos.com>  Thu, 31 Dec 2026 00:14:05 +0000
 
