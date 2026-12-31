@@ -9,13 +9,10 @@
 #include <mach/mach_time.h>
 #include <os/atomic_private.h>
 #include <sys/errno.h>
-#include <sys/proc.h>
-#include <sys/reboot.h>
-#include <sys/signal.h>
 #include <sys/sysctl.h>
 
 #include "../../pie/sensor_watch.h"
-#include "QcomGuard.h"
+#include "../PIEHalt.h"
 #include "QcomRegisters.h"
 #include "QcomTSENS.h"
 
@@ -56,23 +53,6 @@ static int sHalt = HALT_DEFAULT;
 static int sValues[SENSORS];
 static int sTemperature = UNKNOWN;
 static uint64_t sExpires;
-static uint32_t sHalting[2];
-
-void
-QcomHalt(bool emergency, const char *reason)
-{
-	if ((!emergency && (get_system_inshutdown() || get_system_inuserspacereboot())) ||
-	    !os_atomic_cmpxchg(&sHalting[emergency], 0, 1, acq_rel)) {
-		return;
-	}
-	IOLog("SM8250: %s, %shalting\n", reason, emergency ? "emergency " : "");
-	if (emergency) {
-		int error = reboot_kernel(RB_HALT | RB_QUICK, NULL);
-		IOLog("SM8250: emergency halt returned %d\n", error);
-	} else {
-		proc_signal(1, SIGUSR2);
-	}
-}
 
 static uint64_t
 milliseconds(void)
@@ -263,11 +243,11 @@ struct Temperatures {
 			hot = highest < os_atomic_load(&sHalt, relaxed) ? 0 : hot < HOT_POLLS ? hot + 1 : HOT_POLLS;
 			highest = UNKNOWN;
 			if (hot == HOT_POLLS) {
-				QcomHalt(true, "temperature limit reached");
+				PIEHalt(true, "temperature limit reached");
 			}
 		}
 		if (action.halt) {
-			QcomHalt(false, "temperature sensor lost");
+			PIEHalt(false, "temperature sensor lost");
 		}
 	}
 };

@@ -16,6 +16,7 @@
 #include <sys/errno.h>
 #include <sys/sysctl.h>
 
+#include "../PIEHalt.h"
 #include "../rockchip/RKSoC.h"
 #include "../rpi/RPiPlatform.h"
 #include "QcomGuard.h"
@@ -292,7 +293,7 @@ QcomBattery::guard(void)
 	}
 	low = !weak ? 0 : low < LOW_POLLS ? low + 1 : LOW_POLLS;
 	if (low == LOW_POLLS && mach_absolute_time() >= guardFrom) {
-		QcomHalt(false, "low battery");
+		PIEHalt(false, "low battery");
 	}
 }
 

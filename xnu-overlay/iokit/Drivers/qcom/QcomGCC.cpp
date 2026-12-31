@@ -37,6 +37,13 @@ enum {
 	RCG_CFG_MASK     = 0x1F | 7U << 8 | 3U << 12 | 1U << 20,
 	RCG_CFG_DUAL_EDGE = 2U << 12,
 	RCG_MND_MASK     = 0xFF,
+	RCG_TABLE        = 0x14,
+	RCG_TABLE_ON     = 1U << 0,
+	RCG_TABLE_CFG    = 0x1C,
+	RCG_TABLE_SIZE   = 8,
+	RCG_CFG_DIVIDER  = 0x1F,
+	RCG_CFG_MODE     = 3U << 12,
+	RCG_CFG_SOURCE   = 7U << 8,
 };
 
 static volatile uint32_t *sGCC;
@@ -166,13 +173,12 @@ updateRoot(uint32_t rcg)
 }
 
 static bool
-setRate(uint32_t rcg, const QcomClockRate *rate)
+setRate(uint32_t rcg, const QcomClockRate *rate, uint32_t high = 0)
 {
 	/* The divider field counts halves, less one. */
 	uint32_t cfg = (2U * rate->div - 1) | (uint32_t)rate->source << 8;
 	if (rate->n != 0) {
-		/* High for half of the period: n halves of a cycle of the divided source. */
-		uint32_t m = rate->m, n = rate->n, d = n;
+		uint32_t m = rate->m, n = rate->n, d = high != 0 ? high : n;
 		gccWrite(rcg + RCG_M, m);
 		gccWrite(rcg + RCG_N, ~(n - m) & RCG_MND_MASK);
 		gccWrite(rcg + RCG_D, ~d & RCG_MND_MASK);
@@ -241,10 +247,51 @@ QcomGCCState::rate(uint32_t rcg, const QcomClockRate *setting)
 	return save(rcg + RCG_CFG, RCG_CFG_MASK, true) && setRate(rcg, setting);
 }
 
+void
+QcomGCCMotorOff(void)
+{
+	gccWrite(GCC_GP1_CBCR, QcomGCCRead(GCC_GP1_CBCR) & ~(uint32_t)CBCR_ENABLE);
+}
+
+bool
+QcomGCCState::motorDuty(unsigned duty)
+{
+	static const QcomClockRate motor = { 10000, GCC_SOURCE_XO, 16, 1, 120 };
+	if (duty < 50 || duty > 254) {
+		return false;
+	}
+	const uint32_t root = GCC_GP1_RCG;
+	if (!count && (!save(root + RCG_CFG, RCG_CFG_MASK, true) ||
+	    !save(root + RCG_M, ~0U) || !save(root + RCG_N, ~0U) ||
+	    !save(root + RCG_D, ~0U))) {
+		return false;
+	}
+	unsigned high = 2U * motor.n * duty / 255;
+	unsigned limit = 2U * (motor.n - motor.m);
+	return setRate(GCC_GP1_RCG, &motor, high > limit ? limit : high);
+}
+
+int
+QcomGCCState::serialCrystal(uint32_t rcg)
+{
+	static const QcomClockRate crystal = { 19200000, GCC_SOURCE_XO, 1, 0, 0 };
+	if (!(QcomGCCRead(rcg + RCG_TABLE) & RCG_TABLE_ON)) {
+		return rate(rcg, &crystal) ? 0 : -1;
+	}
+	for (int i = 0; i < RCG_TABLE_SIZE; i++) {
+		uint32_t cfg = QcomGCCRead(rcg + RCG_TABLE_CFG + 4 * i);
+		if ((cfg & (RCG_CFG_SOURCE | RCG_CFG_MODE)) == 0 && (cfg & RCG_CFG_DIVIDER) <= 1) {
+			return i;
+		}
+	}
+	return -1;
+}
+
 bool
 QcomGCCState::votes(uint32_t bits, uint32_t reg)
 {
-	if ((reg != GCC_VOTES_1 && (reg != GCC_VOTES_0 || bits != GCC_VOTE_PRNG_AHB)) || !save(reg, bits)) {
+	if ((reg != GCC_VOTES_1 && !(reg == GCC_VOTES_0 && bits == GCC_VOTE_PRNG_AHB) &&
+	    !(reg == GCC_VOTES_2 && !(bits & ~0x20FU))) || !save(reg, bits)) {
 		return false;
 	}
 	RPiGPIOUpdate(&sGCC[reg / 4], 0, bits);

@@ -21,6 +21,9 @@ xnu (12377.121.6+pie32) blueberry-pie-os; urgency=medium
     below: hw.battery, with the limit in hw.battery.halt_percent. It drives
     the power and volume keys, reads the board's clock, hw.rtc.counter, and
     uses the chip's random numbers.
+  * Three serial engines of the SM8250 carry the buses of its devices. The
+    motor takes the rumble effects of games, and hw.display.brightness sets
+    the screen's backlight.
   * This kernel keeps copies of its panic log, so that it comes through a
     restart whole.
 

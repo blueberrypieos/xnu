@@ -68,6 +68,7 @@ static const struct {
 	{ "ldoa5", 880, 880, true },
 	{ "ldoa9", 1200, 1200, true },
 	{ "ldoa12", 1800, 1800, true },
+	{ "ldoc1", 1800, 1800, true },
 	{ "ldoc5", 1800, 1800, true },
 	{ "smpa4", 1800, 1800, true },
 	{ "smpa5", 1900, 1900, true },
@@ -294,20 +295,33 @@ QcomRPMhSetRegulator(const char *name, uint32_t millivolts)
 bool
 QcomRPMhBus(const char *name, bool on)
 {
+	static unsigned qupUsers;
 	bool keep = !strcmp(name, "CN0");
 	if (keep && !on) {
 		return false;
 	}
-	if (strcmp(name, "SN6") && strcmp(name, "SN9") && strcmp(name, "SN12") && !keep) {
+	bool qup = !strcmp(name, "QUP0");
+	if (!qup && strcmp(name, "SN6") && strcmp(name, "SN9") && strcmp(name, "SN12") && !keep) {
 		return false;
 	}
 	if (!take()) {
 		return false;
 	}
+	if (qup && (on ? qupUsers != 0 : qupUsers != 1)) {
+		bool valid = qupUsers != 0;
+		if (valid) {
+			qupUsers = on ? qupUsers + 1 : qupUsers - 1;
+		}
+		os_atomic_store(&sBusy, 0, release);
+		return valid;
+	}
 	uint32_t addr = setUp() ? findResource(BCM_SLAVE, name) : 0;
 	const RPMhCommand vote = { addr, BCM_COMMIT | (on ? BCM_VALID | BCM_LOWEST : 0U) };
 	bool sent = false;
 	bool ok = addr != 0 && send(&vote, 1, &sent);
+	if (qup && sent) {
+		qupUsers = on && ok ? 1 : 0;
+	}
 	if (!ok) {
 		IOLog("QcomRPMh: bus %s: %s\n", name, addr != 0 ? "no answer" : "unknown");
 		const RPMhCommand drop = { addr, BCM_COMMIT };

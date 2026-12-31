@@ -46,10 +46,13 @@ enum {
 	GCC_DDRSS_PCIE_SF_TBU_CBCR    = 0x8D058,
 	GCC_AGGRE_NOC_PCIE_TBU_CBCR   = 0x9000C,
 
+	GCC_GP1_CBCR                  = 0x64000,
+	GCC_GP1_RCG                   = 0x64004,
 	GCC_PRNG_AHB_CBCR             = 0x34004,
 	GCC_VOTES_0                   = 0x52000,
 	GCC_VOTE_PRNG_AHB             = 1U << 13,
 	GCC_VOTES_1                   = 0x52008,
+	GCC_VOTES_2                   = 0x52010,
 	GCC_VOTE_PCIE_0_SLV_AXI       = 1U << 0,
 	GCC_VOTE_PCIE_0_MSTR_AXI      = 1U << 1,
 	GCC_VOTE_PCIE_0_CFG_AHB       = 1U << 2,
@@ -71,6 +74,7 @@ enum { GCC_SOURCE_XO = 0, GCC_SOURCE_GPLL0 = 1 };
 
 /* Maps the controller; false if the device tree has none. */
 bool QcomGCCSetUp(void);
+void QcomGCCMotorOff(void);
 uint32_t QcomGCCRead(uint32_t off);
 /* A branch clock on, with no wait for it. */
 void QcomGCCBranchEnable(uint32_t cbcr);
@@ -91,6 +95,8 @@ struct QcomGCCState {
 	bool powerOn(uint32_t reg);
 	bool reset(uint32_t reg, bool hold);
 	bool rate(uint32_t rcg, const QcomClockRate *rate);
+	bool motorDuty(unsigned duty);
+	int serialCrystal(uint32_t rcg);
 	bool votes(uint32_t bits, uint32_t reg = GCC_VOTES_1);
 	bool enable(const uint32_t *branches, unsigned n);
 	void restore(void);

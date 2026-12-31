@@ -57,7 +57,10 @@ static const struct {
 } kFunctions[] = {
 	{ 0, LINES - 1, 0, "gpio" },
 	{ 0, 3, 1, "qup19" },
+	{ 36, 37, 1, "qup13" },
 	{ 80, 80, 1, "pci_e0" },
+	{ 115, 116, 1, "qup2" },
+	{ 136, 136, 2, "gcc_gp1" },
 };
 
 class PieGPIOQcomBank;
@@ -135,6 +138,14 @@ protected:
 	virtual bool hwRead(unsigned line) APPLE_KEXT_OVERRIDE { return (read(line, LEVEL) & LEVEL_IN) != 0; }
 	virtual void hwWrite(unsigned line, bool high) APPLE_KEXT_OVERRIDE
 	{ change(line, LEVEL, LEVEL_OUT, high ? LEVEL_OUT : 0); }
+	virtual bool hwCanWriteMasked(void) override { return true; }
+	virtual void hwWriteMasked(uint64_t mask, uint64_t levels) override
+	{
+		for (; mask != 0; mask &= mask - 1) {
+			unsigned line = (unsigned)__builtin_ctzll(mask);
+			hwWrite(line, (levels & (1ULL << line)) != 0);
+		}
+	}
 	virtual bool hwSupportsBias(void) APPLE_KEXT_OVERRIDE { return true; }
 	virtual bool hwSetBias(unsigned line, uint8_t bias) APPLE_KEXT_OVERRIDE;
 	virtual uint8_t hwGetBias(unsigned line) APPLE_KEXT_OVERRIDE;
@@ -374,6 +385,7 @@ PieGPIOQcomBank::stop(IOService *provider)
 		for (unsigned line = 0; line < fLineCount; line++) {
 			if (fArmed & (1ULL << line)) { hwSetEdges(line, false, false); }
 		}
+		dropWriters(~0ULL);
 		fUsable = 0;
 		return kIOReturnSuccess;
 	});
@@ -414,6 +426,9 @@ PieGPIOQcomBank::hwDriveOutput(unsigned line, bool high)
 	    strcmp(fLines[line].consumer, "QcomPCIe") == 0) {
 		uint32_t pad = pin == WLAN_ENABLE && high ? CONTROL_DRIVE | PULL_UP : (uint32_t)PULL_DOWN;
 		change(line, CONTROL, CONTROL_OUTPUT | CONTROL_DRIVE | CONTROL_PULL, CONTROL_OUTPUT | pad);
+	} else if ((pin == 85 || pin == 136) && !strcmp(fLines[line].consumer, "QcomVibrator")) {
+		uint32_t drive = pin == 136 ? 3U << 6 : 0;
+		change(line, CONTROL, CONTROL_OUTPUT | CONTROL_DRIVE | CONTROL_PULL, CONTROL_OUTPUT | drive);
 	} else {
 		hwSetOutput(line, true);
 	}

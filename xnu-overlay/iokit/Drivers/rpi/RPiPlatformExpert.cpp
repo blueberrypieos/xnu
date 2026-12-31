@@ -16,6 +16,7 @@
 #include <pexpert/arm64/board_config.h>
 #if SM8250
 #include "../qcom/QcomDump.h"
+#include "../qcom/QcomVibrator.h"
 #endif
 
 extern "C" {
@@ -421,7 +422,10 @@ RPiPlatformExpert::haltRestart(unsigned int type)
 #endif
 #if SM8250
 	if (type == kPERestartCPU || type == kPEHaltCPU || type == kPEUPSDelayHaltCPU) {
+		QcomVibratorOff();
 		QcomDumpOffAgain();
+	} else if (type == kPEPanicBegin) {
+		QcomVibratorOff();
 	}
 #endif
 #if PANIC_REGION_TWICE

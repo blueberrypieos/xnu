@@ -56,6 +56,7 @@ static const struct {
 	{ 5, 0xBD41 }, { 5, 0xBD42 }, { 5, 0xBD43 }, { 5, 0xBD44 }, { 5, 0xBD45 }, { 5, 0xBD46 }, { 5, 0xBD47 },
 
 	{ 4, 0xC940 }, { 4, 0xC941 }, { 4, 0xC942 }, { 4, 0xC944 }, { 4, 0xC945 }, { 4, 0xC946 },
+	{ 5, 0xD846 }, { 5, 0xD953 }, { 5, 0xD954 }, { 5, 0xD963 }, { 5, 0xD964 }, { 5, 0xD965 },
 };
 
 static QcomRegisters sObserver, sWriter;

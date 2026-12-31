@@ -29,6 +29,4 @@ QcomBatteryLow(const QcomBatteryReading &now, int limit)
 	return now.milliampere <= -kQcomBatteryDrain && (weak || now.percent == 0);
 }
 
-void QcomHalt(bool emergency, const char *reason);
-
 #endif
