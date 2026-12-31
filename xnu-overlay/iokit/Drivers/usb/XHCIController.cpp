@@ -16,6 +16,11 @@
 
 #include "../rpi/RPiPlatform.h"
 #include "PIEUSB.h"
+#if MT8189
+#include "../mediatek/MTKUSB.h"
+#else
+#define PIE_XHCI_IMOD 160
+#endif
 
 enum {
 	CAP_CAPLENGTH = 0x00, CAP_HCSPARAMS1 = 0x04, CAP_HCSPARAMS2 = 0x08,
@@ -1058,6 +1063,12 @@ XHCIController::addEndpointLocked(uint32_t slot, uint32_t dci, uint32_t type, co
 	epc[2] = (uint32_t)dequeue;
 	epc[3] = (uint32_t)(dequeue >> 32);
 	epc[4] = avgTRB | (type == EP_INTERRUPT_IN || type == EP_INTERRUPT_OUT || isoch ? avgTRB << 16 : 0);
+#if MT8189
+	if (type == EP_INTERRUPT_IN || type == EP_INTERRUPT_OUT || isoch) {
+		epc[5] = MTKUSBPeriodicWord5(d->speed >= SPEED_SUPER, d->ttSlot != 0, isoch ? isoch_burst(ep) : 0);
+		epc[6] = 0;
+	}
+#endif
 	return commandLocked(d->inPhys, 0, TRB_CONFIGURE_EP << TRB_TYPE_SHIFT | slot << 24, NULL);
 }
 
@@ -3236,6 +3247,12 @@ XHCIController::start(IOService *provider)
 		return false;
 	}
 	nub = provider;
+#if MT8189
+	MTKUSBStart usb;
+	if (!usb.prepare(provider)) {
+		return false;
+	}
+#endif
 	regsMap = provider->mapDeviceMemoryWithIndex(0);
 	if (regsMap == NULL) {
 		IOLog("XHCI: cannot map the registers\n");
@@ -3336,7 +3353,7 @@ XHCIController::start(IOService *provider)
 	w32(rt, RT_ERSTSZ, 1);
 	w64(rt, RT_ERDP, eventsPhys);
 	w64(rt, RT_ERSTBA, erstPhys);
-	w32(rt, RT_IMOD, 160);
+	w32(rt, RT_IMOD, PIE_XHCI_IMOD);
 	w32(rt, RT_IMAN, IMAN_IE | IMAN_IP);
 
 	workLoop = IOWorkLoop::workLoop();
@@ -3374,6 +3391,9 @@ XHCIController::start(IOService *provider)
 	}
 	thread_set_thread_name(thread, "XHCI ports");
 	thread_deallocate(thread);
+#if MT8189
+	usb.commit();
+#endif
 	return true;
 }
 

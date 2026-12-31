@@ -12,3 +12,8 @@
     "     'IONameMatch'     = 'mediatek,mt8189';"
     "     'IOProbeScore'    = 1000:32;"
     "   },"
+    "   {"
+    "     'IOClass'         = XHCIController;"
+    "     'IOProviderClass' = IOPlatformDevice;"
+    "     'IONameMatch'     = 'mediatek,mt8189-xhci';"
+    "   },"

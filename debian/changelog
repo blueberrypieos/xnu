@@ -2,8 +2,9 @@ xnu (12377.121.6+pie33) blueberry-pie-os; urgency=medium
 
   * A kernel for the MT8189, the Kompanio 540: all eight cores, the RAM
     console and the watchdog, which resets the machine 15 seconds after the
-    kernel stops. USB, the keyboard and the other devices follow in later
-    versions.
+    kernel stops. The other devices follow in later versions.
+  * The MT8189 kernel drives all five USB controllers, with USB 3 on the one
+    with the hub. The boot argument pie_usb3=0 turns USB 3 off.
 
  -- Maxwell <maxwell@blueberrypieos.com>  Thu, 31 Dec 2026 00:14:05 +0000
 
