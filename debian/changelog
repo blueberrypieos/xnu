@@ -8,6 +8,9 @@ xnu (12377.121.6+pie33) blueberry-pie-os; urgency=medium
   * It also drives the keyboard, the touchpad and the backlight, and reads the
     lid and the battery: hw.lid_opened and hw.battery.
     hw.display.brightness and hw.display.blank set the backlight.
+  * The MT8189 kernel reads the chip's temperatures, and sets the speed of the
+    cores by them: hw.thermal and hw.cpufreq. It halts at the temperature in
+    hw.thermal.halt, and when a sensor stops to answer for a minute.
 
  -- Maxwell <maxwell@blueberrypieos.com>  Thu, 31 Dec 2026 00:14:05 +0000
 
