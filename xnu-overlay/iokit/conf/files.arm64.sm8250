@@ -3,6 +3,8 @@
 
 iokit/Drivers/qcom/QcomDump.cpp			optional config_rpi
 iokit/Drivers/qcom/QcomGCC.cpp			optional config_rpi
+iokit/Drivers/qcom/QcomPCIe.cpp			optional config_rpi
 iokit/Drivers/qcom/QcomRPMh.cpp			optional config_rpi
 iokit/Drivers/qcom/QcomSDHCI.cpp		optional config_rpi
 iokit/Drivers/qcom/QcomSMMU.cpp			optional config_rpi
+iokit/Drivers/qcom/QcomUSB.cpp			optional config_rpi

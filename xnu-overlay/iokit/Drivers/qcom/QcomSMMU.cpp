@@ -72,6 +72,34 @@ setUpBank(void)
 	return true;
 }
 
+static bool
+syncStreams(void)
+{
+	OSSynchronizeIO();
+	sSMMU[SMMU_TLB_ALL / 4] = 0;
+	sSMMU[SMMU_TLB_SYNC / 4] = 0;
+	for (unsigned t = 0; t < 1000; t++) {
+		if (!(sSMMU[SMMU_TLB_STATUS / 4] & 1)) {
+			return true;
+		}
+		IODelay(1);
+	}
+	return false;
+}
+
+static void
+restoreStream(QcomSMMUStream *stream)
+{
+	if (stream->changed) {
+		sSMMU[SMMU_SMR / 4 + stream->entry] = stream->match;
+		sSMMU[SMMU_S2CR / 4 + stream->entry] = stream->before;
+		stream->changed = false;
+		if (!syncStreams()) {
+			IOLog("QcomSMMU: stream %u did not sync on restore\n", stream->entry);
+		}
+	}
+}
+
 /*
  * The hypervisor turns a stream set to bypass into one that faults, so such a
  * stream goes to a context bank with its translation off, which has the same
@@ -110,6 +138,13 @@ passStream(uint16_t stream, QcomSMMUStream *result)
 	uint32_t type = S2CR_BYPASS;
 	result->entry = entry;
 	result->before = *s2cr;
+	result->match = *smr;
+	if (matched && (result->before == S2CR_BYPASS ||
+	    (sBankOffset != 0 && result->before == (S2CR_TRANSLATE | sBank)))) {
+		result->now = result->before;
+		return NULL;
+	}
+	result->changed = true;
 	*s2cr = S2CR_BYPASS;
 	if ((*s2cr & S2CR_TYPE_MASK) != S2CR_BYPASS) {
 		if (!setUpBank()) {
@@ -122,25 +157,53 @@ passStream(uint16_t stream, QcomSMMUStream *result)
 	if (!matched) {
 		*smr = SMR_VALID | stream;
 	}
-	OSSynchronizeIO();
-	sSMMU[SMMU_TLB_ALL / 4] = 0;
-	sSMMU[SMMU_TLB_SYNC / 4] = 0;
-	for (unsigned t = 0; t < 1000 && (sSMMU[SMMU_TLB_STATUS / 4] & 1); t++) {
-		IODelay(1);
+	if (!syncStreams()) {
+		return "the SMMU did not sync";
 	}
-	if (!(*smr & SMR_VALID) || ((result->now ^ type) & S2CR_TYPE_MASK)) {
+	if (*smr != (matched ? result->match : SMR_VALID | stream) ||
+	    ((result->now ^ type) & S2CR_TYPE_MASK) || (type == S2CR_TRANSLATE && (result->now & 0xff) != sBank)) {
 		return "the SMMU refuses its stream";
 	}
 	return NULL;
 }
 
+static bool
+take(void)
+{
+	for (unsigned t = 0; !os_atomic_cmpxchg(&sBusy, 0, 1, acquire); t++) {
+		if (t == 100) {
+			return false;
+		}
+		IOSleep(1);
+	}
+	return true;
+}
+
+void
+QcomSMMURestoreStream(QcomSMMUStream *stream)
+{
+	if (!stream->changed) {
+		return;
+	}
+	if (!take()) {
+		IOLog("QcomSMMU: busy restoring stream %u\n", stream->entry);
+		return;
+	}
+	restoreStream(stream);
+	os_atomic_store(&sBusy, 0, release);
+}
+
 const char *
 QcomSMMUPassStream(uint16_t stream, QcomSMMUStream *result)
 {
-	while (!os_atomic_cmpxchg(&sBusy, 0, 1, acquire)) {
-		IOSleep(1);
+	*result = {};
+	if (!take()) {
+		return "the SMMU stays busy";
 	}
 	const char *problem = passStream(stream, result);
+	if (problem != NULL) {
+		restoreStream(result);
+	}
 	os_atomic_store(&sBusy, 0, release);
 	return problem;
 }

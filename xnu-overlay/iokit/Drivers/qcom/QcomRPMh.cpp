@@ -37,8 +37,14 @@ enum {
 	VRM_VOLTAGE       = 0x0,
 	VRM_ENABLE        = 0x4,
 	VRM_MODE          = 0x8,
+	VRM_MODE_AUTO     = 6,
 	VRM_MODE_HIGH     = 7,
 	VRM_SLAVE         = 4,
+
+	BCM_SLAVE         = 5,
+	BCM_LOWEST        = 1U << 14 | 1U << 0,
+	BCM_VALID         = 1U << 29,
+	BCM_COMMIT        = 1U << 30,
 
 	DB_BASE           = 0x80860000,
 	DB_SIZE           = 0x20000,
@@ -56,22 +62,33 @@ struct RPMhCommand {
 static const struct {
 	const char *name;
 	uint32_t lowest, highest;
+	bool counted;
 } kRegulators[] = {
-	{ "ldoc6", 1800, 2960 },                /* the SD card's signals */
-	{ "ldoc9", 2704, 2960 },                /* the SD card */
+	{ "ldoa2", 3072, 3072, true },
+	{ "ldoa5", 880, 880, true },
+	{ "ldoa9", 1200, 1200, true },
+	{ "ldoa12", 1800, 1800, true },
+	{ "ldoc5", 1800, 1800, true },
+	{ "smpa4", 1800, 1800, true },
+	{ "smpa5", 1900, 1900, true },
+	{ "smpa6", 950, 950, true },
+	{ "smpc8", 1350, 1350, true },
+	{ "ldoc6", 1800, 2960, false },                /* the SD card's signals */
+	{ "ldoc9", 2704, 2960, false },                /* the SD card */
 };
 
 static volatile uint32_t *sRSC;
 static volatile uint32_t *sDB;
 static uint32_t sBusy;
+static unsigned sUsers[sizeof(kRegulators) / sizeof(kRegulators[0])];
 
-static volatile uint32_t *
+static IOMemoryMap *
 mapRegisters(IOPhysicalAddress base, IOPhysicalLength size)
 {
 	IODeviceMemory *range = IODeviceMemory::withRange(base, size);
 	IOMemoryMap *map = range != NULL ? range->map(kIOMapInhibitCache) : NULL;
 	OSSafeReleaseNULL(range);
-	return map != NULL ? (volatile uint32_t *)map->getVirtualAddress() : NULL;
+	return map;
 }
 
 /* Called with sBusy held. */
@@ -91,15 +108,21 @@ setUp(void)
 		return false;
 	}
 	OSSafeReleaseNULL(rsc);
-	volatile uint32_t *regs = sRSC != NULL ? sRSC : mapRegisters(RSC_BASE, RSC_SIZE);
-	volatile uint32_t *data = mapRegisters(DB_BASE, DB_SIZE);
-	if (regs == NULL || data == NULL) {
+	IOMemoryMap *control = mapRegisters(RSC_BASE, RSC_SIZE);
+	IOMemoryMap *db = mapRegisters(DB_BASE, DB_SIZE);
+	if (control == NULL || db == NULL) {
+		OSSafeReleaseNULL(control);
+		OSSafeReleaseNULL(db);
 		IOLog("QcomRPMh: cannot map the registers\n");
 		return false;
 	}
+	volatile uint32_t *regs = (volatile uint32_t *)control->getVirtualAddress();
+	volatile uint32_t *data = (volatile uint32_t *)db->getVirtualAddress();
 	uint32_t id = regs[RSC_ID / 4];
 	if (((id >> 16) & 0xFF) != 2 || data[1] != DB_MAGIC) {
 		IOLog("QcomRPMh: controller %08x or its database %08x is unknown\n", id, data[1]);
+		control->release();
+		db->release();
 		return false;
 	}
 	sRSC = regs;
@@ -134,7 +157,7 @@ findResource(uint32_t slaveKind, const char *name)
 }
 
 static bool
-send(const RPMhCommand *cmds, unsigned count)
+send(const RPMhCommand *cmds, unsigned count, bool *sent = NULL)
 {
 	for (unsigned t = 0; !(sRSC[TCS_STATUS / 4] & 1); t++) {
 		if (t == 1000) {
@@ -163,6 +186,9 @@ send(const RPMhCommand *cmds, unsigned count)
 	(void)sRSC[TCS_CONTROL / 4];
 	sRSC[TCS_CONTROL / 4] = CONTROL_AMC | CONTROL_TRIGGER;
 
+	if (sent != NULL) {
+		*sent = true;
+	}
 	bool done = false;
 	for (unsigned t = 0; !done && t < 2000; t++) {
 		IODelay(10);
@@ -178,51 +204,111 @@ send(const RPMhCommand *cmds, unsigned count)
 	return done;
 }
 
-static void
+static bool
 take(void)
 {
-	while (!os_atomic_cmpxchg(&sBusy, 0, 1, acquire)) {
+	for (unsigned t = 0; !os_atomic_cmpxchg(&sBusy, 0, 1, acquire); t++) {
+		if (t == 200) {
+			IOLog("QcomRPMh: controller busy\n");
+			return false;
+		}
 		IOSleep(1);
 	}
+	return true;
 }
 
 static bool
-allowed(const char *name, uint32_t millivolts)
+regulator(unsigned index, uint32_t mv)
 {
-	for (unsigned i = 0; i < sizeof(kRegulators) / sizeof(kRegulators[0]); i++) {
-		if (strcmp(name, kRegulators[i].name) == 0) {
-			return millivolts == 0 || (millivolts >= kRegulators[i].lowest && millivolts <= kRegulators[i].highest);
+	const char *name = kRegulators[index].name;
+	bool smp = name[0] == 's';
+	bool keep = QcomRPMhKeepSupply(name);
+	bool shared = kRegulators[index].counted;
+	unsigned &users = sUsers[index];
+	if (keep && mv == 0) {
+		IOLog("QcomRPMh: refusing to switch off %s\n", name);
+		return false;
+	}
+	if (shared && mv != 0 && users != 0) {
+		if (!keep) {
+			users++;
+		}
+		return true;
+	}
+	if (shared && mv == 0 && users != 1) {
+		if (users == 0) {
+			return false;
+		}
+		users--;
+		return true;
+	}
+	if (!setUp()) {
+		return false;
+	}
+	uint32_t addr = findResource(VRM_SLAVE, name);
+	if (addr == 0) {
+		IOLog("QcomRPMh: no regulator %s\n", name);
+		return false;
+	}
+	const RPMhCommand on[] = {
+		{ addr + VRM_VOLTAGE, mv },
+		{ addr + VRM_MODE, smp ? VRM_MODE_AUTO : VRM_MODE_HIGH },
+		{ addr + VRM_ENABLE, 1 },
+	};
+	const RPMhCommand off = { addr + VRM_ENABLE, 0 };
+	bool sent = false;
+	bool ok = mv != 0 ? send(on, 3, &sent) : send(&off, 1, &sent);
+	if (shared && sent) {
+		users = ok && mv != 0 ? 1 : 0;
+		if (!ok && mv != 0 && !keep && !send(&off, 1)) {
+			IOLog("QcomRPMh: cannot withdraw %s\n", name);
 		}
 	}
-	return false;
+	if (!ok) {
+		IOLog("QcomRPMh: %s: no answer to %u mV\n", name, mv);
+	}
+	return ok;
 }
 
 bool
 QcomRPMhSetRegulator(const char *name, uint32_t millivolts)
 {
-	if (!allowed(name, millivolts)) {
-		IOLog("QcomRPMh: %s: %u mV refused\n", name, millivolts);
+	for (unsigned i = 0; i < sizeof(kRegulators) / sizeof(kRegulators[0]); i++) {
+		if (strcmp(name, kRegulators[i].name) != 0) {
+			continue;
+		}
+		if (millivolts != 0 && (millivolts < kRegulators[i].lowest || millivolts > kRegulators[i].highest)) {
+			break;
+		}
+		if (!take()) {
+			return false;
+		}
+		bool ok = regulator(i, millivolts);
+		os_atomic_store(&sBusy, 0, release);
+		return ok;
+	}
+	IOLog("QcomRPMh: %s: %u mV refused\n", name, millivolts);
+	return false;
+}
+
+bool
+QcomRPMhBus(const char *name, bool on)
+{
+	if (strcmp(name, "SN6") && strcmp(name, "SN9") && strcmp(name, "SN12")) {
 		return false;
 	}
-	take();
-	bool ok = false;
-	if (setUp()) {
-		uint32_t addr = findResource(VRM_SLAVE, name);
-		if (addr == 0) {
-			IOLog("QcomRPMh: no regulator %s\n", name);
-		} else if (millivolts != 0) {
-			const RPMhCommand on[] = {
-				{ addr + VRM_VOLTAGE, millivolts },
-				{ addr + VRM_MODE, VRM_MODE_HIGH },
-				{ addr + VRM_ENABLE, 1 },
-			};
-			ok = send(on, 3);
-		} else {
-			const RPMhCommand off = { addr + VRM_ENABLE, 0 };
-			ok = send(&off, 1);
-		}
-		if (addr != 0 && !ok) {
-			IOLog("QcomRPMh: %s: no answer to %u mV\n", name, millivolts);
+	if (!take()) {
+		return false;
+	}
+	uint32_t addr = setUp() ? findResource(BCM_SLAVE, name) : 0;
+	const RPMhCommand vote = { addr, BCM_COMMIT | (on ? BCM_VALID | BCM_LOWEST : 0U) };
+	bool sent = false;
+	bool ok = addr != 0 && send(&vote, 1, &sent);
+	if (!ok) {
+		IOLog("QcomRPMh: bus %s: %s\n", name, addr != 0 ? "no answer" : "unknown");
+		const RPMhCommand drop = { addr, BCM_COMMIT };
+		if (on && sent && !send(&drop, 1)) {
+			IOLog("QcomRPMh: cannot withdraw %s\n", name);
 		}
 	}
 	os_atomic_store(&sBusy, 0, release);

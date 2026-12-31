@@ -71,7 +71,7 @@ install:
 	$(call KEXT,PIECPUFreq,CPUFreq,RPiCPUFreq.cpp,,,$(LEGACY_SOCS))
 	$(call KEXT,PIEDMA,DMA,DMAController.cpp DMABCM2835.cpp DMADWAxi.cpp,-I$(CURDIR)/kexts/DMA/include,,$(LEGACY_SOCS))
 	$(call KEXT,piegpio,GPIO,PieGPIOController.cpp PieGPIOUserClient.cpp PieGPIOBCM2711.cpp PieGPIORP1.cpp \
-		PieGPIOBrcmstb.cpp PieGPIORockchip.cpp PieGPIOSunxi.cpp,$(PIEGPIO))
+		PieGPIOBrcmstb.cpp PieGPIORockchip.cpp PieGPIOSunxi.cpp PieGPIOQcom.cpp,$(PIEGPIO))
 	$(call KEXT,PIEEthernet,Ethernet,RPiGENET.cpp RPiGEM.cpp RPiPHY.cpp VirtioMMIONet.cpp,,$(KX)/IONetworkingFamily,$(LEGACY_SOCS))
 	$(call KEXT,PIEUSBEthernet,USBEthernet,AXUSBEthernet.cpp RTLUSBEthernet.cpp,-Wall -Werror -Wno-inconsistent-missing-override,$(KX)/IONetworkingFamily)
 	$(call KEXT,PIERTC,RTC,RPiRTC.cpp,,,$(LEGACY_SOCS))

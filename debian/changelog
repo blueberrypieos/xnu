@@ -2,7 +2,12 @@ xnu (12377.121.6+pie32) blueberry-pie-os; urgency=medium
 
   * A kernel for the SM8250, the Snapdragon 865: all eight cores, and the SD
     card with DMA. A machine starts with its device tree and pieboot 0.1.7.
-    USB, network and the other devices follow in later versions.
+    The other devices follow in later versions.
+  * On the SM8250 the first USB controller works as a host at high speed,
+    without SuperSpeed. The PCI Express port of the Wi-Fi chip starts, with
+    32 messages. piegpio drives the chip's pins, and leaves the ones alone
+    that the firmware keeps. USB and PCI Express start once the boot volume
+    is there.
   * At each start this kernel turns the memory dump of the chip's firmware
     off, which could write to internal storage after a crash. The sysctl
     hw.firmware_dump says how that went. The boot argument

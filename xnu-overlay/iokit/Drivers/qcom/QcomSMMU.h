@@ -12,6 +12,8 @@
 struct QcomSMMUStream {
 	uint32_t entry;
 	uint32_t before, now;
+	uint32_t match;
+	bool changed;
 };
 
 /*
@@ -19,6 +21,7 @@ struct QcomSMMUStream {
  * processors' SMMU untranslated. NULL, or what went wrong. May sleep.
  */
 const char *QcomSMMUPassStream(uint16_t stream, QcomSMMUStream *result);
+void QcomSMMURestoreStream(QcomSMMUStream *stream);
 /* Logs a stream, and the last fault of any. */
 void QcomSMMULog(const char *who, const QcomSMMUStream *stream);
 

@@ -24,6 +24,10 @@ enum {
 	CBCR_FSM_ON      = 2U << 28,
 	CBCR_OFF         = 1U << 31,
 
+	BCR_ASSERT       = 1U << 0,
+	GDSCR_COLLAPSE   = 1U << 0,
+	GDSCR_ON         = 1U << 31,
+
 	RCG_CMD          = 0x00,
 	RCG_CFG          = 0x04,
 	RCG_M            = 0x08,
@@ -89,8 +93,8 @@ QcomGCCBranchEnable(uint32_t cbcr)
 	gccWrite(cbcr, QcomGCCRead(cbcr) | CBCR_ENABLE);
 }
 
-bool
-QcomGCCBranchWait(uint32_t cbcr)
+static bool
+waitForBranch(uint32_t cbcr, bool direct)
 {
 	uint32_t value = 0;
 	for (unsigned t = 0; t < 1000; t++) {
@@ -101,18 +105,69 @@ QcomGCCBranchWait(uint32_t cbcr)
 		IODelay(1);
 	}
 	/* One that the hardware gates is off whenever nobody needs it. */
-	return (value & CBCR_HW_GATED) != 0;
+	return (value & CBCR_HW_GATED) && (!direct || (value & CBCR_ENABLE));
 }
 
 bool
-QcomGCCSetRate(uint32_t rcg, const QcomClockRate *rate)
+QcomGCCBranchWait(uint32_t cbcr)
 {
-	if (rate->source == GCC_SOURCE_GPLL0) {
-		/* Drivers start on different threads, and share this register. */
+	return waitForBranch(cbcr, false);
+}
+
+static uint32_t sPLLLock;
+static unsigned sPLLUsers;
+static bool sKeepPLL;
+
+static bool
+pllVote(bool enable, bool permanent)
+{
+	for (unsigned t = 0; !os_atomic_cmpxchg(&sPLLLock, 0, 1, acquire); t++) {
+		if (t == 1000) {
+			return false;
+		}
+		IODelay(1);
+	}
+	if (enable) {
+		if (sPLLUsers == 0) {
+			sKeepPLL = (QcomGCCRead(GCC_PLL_VOTE) & PLL_VOTE_GPLL0) != 0;
+		}
+		if (permanent) {
+			sKeepPLL = true;
+		} else {
+			sPLLUsers++;
+		}
 		RPiGPIOUpdate(&sGCC[GCC_PLL_VOTE / 4], 0, PLL_VOTE_GPLL0);
-		(void)sGCC[GCC_PLL_VOTE / 4];
+	} else if (--sPLLUsers == 0 && !sKeepPLL) {
+		RPiGPIOUpdate(&sGCC[GCC_PLL_VOTE / 4], PLL_VOTE_GPLL0, 0);
+	}
+	bool voted = (QcomGCCRead(GCC_PLL_VOTE) & PLL_VOTE_GPLL0) != 0;
+	bool ok = voted == (enable || sPLLUsers != 0 || sKeepPLL);
+	if (!ok && enable && !permanent) {
+		sPLLUsers--;
+	}
+	os_atomic_store(&sPLLLock, 0, release);
+	if (ok && enable) {
 		IODelay(100);
 	}
+	return ok;
+}
+
+static bool
+updateRoot(uint32_t rcg)
+{
+	gccWrite(rcg + RCG_CMD, QcomGCCRead(rcg + RCG_CMD) | RCG_CMD_UPDATE);
+	for (unsigned t = 0; t < 500; t++) {
+		if (!(QcomGCCRead(rcg + RCG_CMD) & RCG_CMD_UPDATE)) {
+			return true;
+		}
+		IODelay(1);
+	}
+	return false;
+}
+
+static bool
+setRate(uint32_t rcg, const QcomClockRate *rate)
+{
 	/* The divider field counts halves, less one. */
 	uint32_t cfg = (2U * rate->div - 1) | (uint32_t)rate->source << 8;
 	if (rate->n != 0) {
@@ -124,12 +179,107 @@ QcomGCCSetRate(uint32_t rcg, const QcomClockRate *rate)
 		cfg |= RCG_CFG_DUAL_EDGE;
 	}
 	gccWrite(rcg + RCG_CFG, (QcomGCCRead(rcg + RCG_CFG) & ~RCG_CFG_MASK) | cfg);
-	gccWrite(rcg + RCG_CMD, QcomGCCRead(rcg + RCG_CMD) | RCG_CMD_UPDATE);
-	for (unsigned t = 0; t < 500; t++) {
-		if (!(QcomGCCRead(rcg + RCG_CMD) & RCG_CMD_UPDATE)) {
+	return updateRoot(rcg);
+}
+
+bool
+QcomGCCSetRate(uint32_t rcg, const QcomClockRate *rate)
+{
+	return (rate->source != GCC_SOURCE_GPLL0 || pllVote(true, true)) && setRate(rcg, rate);
+}
+
+bool
+QcomGCCState::save(uint32_t reg, uint32_t mask, bool root)
+{
+	if (count == sizeof(changes) / sizeof(changes[0])) {
+		return false;
+	}
+	changes[count++] = { reg, mask, QcomGCCRead(reg) & mask, root };
+	return true;
+}
+
+bool
+QcomGCCState::powerOn(uint32_t reg)
+{
+	if (!save(reg, GDSCR_COLLAPSE)) {
+		return false;
+	}
+	gccWrite(reg, QcomGCCRead(reg) & ~(uint32_t)GDSCR_COLLAPSE);
+	for (unsigned t = 0; t < 2000; t++) {
+		if ((QcomGCCRead(reg) & (GDSCR_ON | GDSCR_COLLAPSE)) == GDSCR_ON) {
+			IODelay(1);
 			return true;
 		}
 		IODelay(1);
 	}
 	return false;
+}
+
+bool
+QcomGCCState::reset(uint32_t reg, bool hold)
+{
+	if (hold && !save(reg, BCR_ASSERT)) {
+		return false;
+	}
+	uint32_t bit = hold ? BCR_ASSERT : 0;
+	gccWrite(reg, (QcomGCCRead(reg) & ~(uint32_t)BCR_ASSERT) | bit);
+	return (QcomGCCRead(reg) & BCR_ASSERT) == bit;
+}
+
+bool
+QcomGCCState::rate(uint32_t rcg, const QcomClockRate *setting)
+{
+	if (setting->n != 0) {
+		return false;
+	}
+	if (setting->source == GCC_SOURCE_GPLL0 && !pll) {
+		pll = pllVote(true, false);
+		if (!pll) {
+			return false;
+		}
+	}
+	return save(rcg + RCG_CFG, RCG_CFG_MASK, true) && setRate(rcg, setting);
+}
+
+bool
+QcomGCCState::votes(uint32_t bits)
+{
+	if (!save(GCC_VOTES_1, bits)) {
+		return false;
+	}
+	RPiGPIOUpdate(&sGCC[GCC_VOTES_1 / 4], 0, bits);
+	return (QcomGCCRead(GCC_VOTES_1) & bits) == bits;
+}
+
+bool
+QcomGCCState::enable(const uint32_t *branches, unsigned n)
+{
+	for (unsigned i = 0; i < n; i++) {
+		if (!save(branches[i], CBCR_ENABLE)) {
+			return false;
+		}
+		QcomGCCBranchEnable(branches[i]);
+	}
+	for (unsigned i = 0; i < n; i++) {
+		if (!waitForBranch(branches[i], true)) {
+			return false;
+		}
+	}
+	return true;
+}
+
+void
+QcomGCCState::restore(void)
+{
+	while (count != 0) {
+		Change &c = changes[--count];
+		RPiGPIOUpdate(&sGCC[c.reg / 4], c.mask, c.before);
+		if ((QcomGCCRead(c.reg) & c.mask) != c.before || (c.root && !updateRoot(c.reg - RCG_CFG))) {
+			IOLog("QcomGCC: cannot restore register %x\n", c.reg);
+		}
+	}
+	if (pll && !pllVote(false, false)) {
+		IOLog("QcomGCC: cannot release GPLL0\n");
+	}
+	pll = false;
 }
