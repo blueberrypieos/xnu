@@ -3366,6 +3366,7 @@ Files-Included:
  kexts/GPIO/PieGPIOBrcmstb.cpp
  kexts/GPIO/PieGPIOController.cpp
  kexts/GPIO/PieGPIOController.h
+ kexts/GPIO/PieGPIOQcom.cpp
  kexts/GPIO/PieGPIORP1.cpp
  kexts/GPIO/PieGPIORockchip.cpp
  kexts/GPIO/PieGPIORockchipRegs.h

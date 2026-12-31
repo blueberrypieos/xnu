@@ -57,3 +57,8 @@
     "     'IOProviderClass' = IOPlatformDevice;"
     "     'IONameMatch'     = 'mediatek,cpufreq-hw';"
     "   },"
+    "   {"
+    "     'IOClass'         = MTKGraphicsPlatform;"
+    "     'IOProviderClass' = IOPlatformDevice;"
+    "     'IONameMatch'     = 'mediatek,mt8189-mfgcfg';"
+    "   },"

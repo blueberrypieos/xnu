@@ -2,7 +2,7 @@ xnu (12377.121.6+pie33) blueberry-pie-os; urgency=medium
 
   * A kernel for the MT8189, the Kompanio 540: all eight cores, the RAM
     console and the watchdog, which resets the machine 15 seconds after the
-    kernel stops. The other devices follow in later versions.
+    kernel stops.
   * The MT8189 kernel drives all five USB controllers, with USB 3 on the one
     with the hub. The boot argument pie_usb3=0 turns USB 3 off.
   * It also drives the keyboard, the touchpad and the backlight, and reads the
@@ -11,6 +11,8 @@ xnu (12377.121.6+pie33) blueberry-pie-os; urgency=medium
   * The MT8189 kernel reads the chip's temperatures, and sets the speed of the
     cores by them: hw.thermal and hw.cpufreq. It halts at the temperature in
     hw.thermal.halt, and when a sensor stops to answer for a minute.
+  * It switches the power and the clock of the MT8189's GPU for a graphics
+    driver.
 
  -- Maxwell <maxwell@blueberrypieos.com>  Thu, 31 Dec 2026 00:14:05 +0000
 
@@ -18,7 +20,6 @@ xnu (12377.121.6+pie32) blueberry-pie-os; urgency=medium
 
   * A kernel for the SM8250, the Snapdragon 865: all eight cores, and the SD
     card with DMA. A machine starts with its device tree and pieboot 0.1.7.
-    The other devices follow in later versions.
   * On the SM8250 the first USB controller works as a host at high speed,
     without SuperSpeed. The PCI Express port of the Wi-Fi chip starts, with
     32 messages. piegpio drives the chip's pins, and leaves the ones alone

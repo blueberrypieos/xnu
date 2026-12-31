@@ -77,6 +77,12 @@ MTKThermalGPU(void)
 	return fresh() ? os_atomic_load(&sGPU, relaxed) : kMTKUnknown;
 }
 
+int
+MTKThermalRestAt(void)
+{
+	return kMTKHot + (os_atomic_load(&sCPUsSlow, relaxed) ? 5000 : 0);
+}
+
 void
 MTKThermalCPUsSlow(bool can)
 {
@@ -261,7 +267,7 @@ struct Temperatures {
 		os_atomic_store(&sGPU, blind ? kMTKUnknown : gpu, relaxed);
 		os_atomic_store(&sExpires, now + kPIESensorLostMs, release);
 
-		int restAt = kMTKHot + (os_atomic_load(&sCPUsSlow, relaxed) ? 5000 : 0);
+		int restAt = MTKThermalRestAt();
 		bool rest = blind || most >= restAt - (resting ? 10000 : 0);
 		if (rest != resting) {
 			resting = rest;

@@ -11,3 +11,4 @@ iokit/Drivers/mediatek/I2CTouchpad.cpp		optional config_rpi
 iokit/Drivers/mediatek/MTKBacklight.cpp		optional config_rpi
 iokit/Drivers/mediatek/MTKThermal.cpp		optional config_rpi
 iokit/Drivers/mediatek/MTKCPUFreq.cpp		optional config_rpi
+iokit/Drivers/mediatek/MTKGraphicsPlatform.cpp	optional config_rpi

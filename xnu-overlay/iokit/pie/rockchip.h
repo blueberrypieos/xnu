@@ -229,6 +229,9 @@ IOReturn pie_rk_power_domain_state(unsigned domain, pie_rk_power_domain_info_t *
  * and, on RK3566, a fresh retained supply vote. It never retunes a shared PLL. Zero is
  * BadArgument. Other rates are Unsupported. Stop DMA and revoke mappings
  * before off. Clock calls do not reset the GPU or prove memory retirement.
+ * On the MT8189 the GPU may run below the requested rate while hot.
+ * On the MT8189, during the five seconds after a refused raise, set can
+ * succeed at the current rate. The next raise waits until the pause ends.
  */
 IOReturn pie_rk_gpu_clock_get(pie_rk_gpu_clock_info_t *info);
 IOReturn pie_rk_gpu_clock_set(IOService *client, uint64_t hz);

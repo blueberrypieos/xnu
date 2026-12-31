@@ -442,6 +442,7 @@ RKGraphicsPlatform::suspendEnd(IOService *client)
     return error;
 }
 
+#if !MT8189
 IOReturn pie_rk_power_domain_on(unsigned domain, IOService *client)
 {
     RKGraphicsPlatform *platform = __atomic_load_n(&graphicsPlatform, __ATOMIC_ACQUIRE);
@@ -499,6 +500,7 @@ IOReturn pie_rk_graphics_suspend_end(IOService *client)
     RKGraphicsPlatform *platform = __atomic_load_n(&graphicsPlatform, __ATOMIC_ACQUIRE);
     return platform ? platform->suspendEnd(client) : kIOReturnNoDevice;
 }
+#endif
 
 bool
 RKGraphicsPlatform::gatesOpen(unsigned reg, uint32_t mask)

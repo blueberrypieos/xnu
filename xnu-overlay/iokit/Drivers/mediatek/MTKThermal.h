@@ -12,4 +12,5 @@ enum { kMTKUnknown = INT32_MIN, kMTKHot = 85000 };
 /* Millidegrees Celsius, or kMTKUnknown when the chip cannot be watched. */
 int MTKThermalHottest(void);
 int MTKThermalGPU(void);
+int MTKThermalRestAt(void);
 void MTKThermalCPUsSlow(bool can);
