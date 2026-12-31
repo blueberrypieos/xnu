@@ -13,9 +13,16 @@
 #include "RPiPlatform.h"
 #include "BootDisplayInternal.h"
 #include "config_h700.h"
+#include <pexpert/arm64/board_config.h>
+#if SM8250
+#include "../qcom/QcomDump.h"
+#endif
 
 extern "C" {
 #include <pexpert/pexpert.h>
+#if PANIC_REGION_TWICE
+void PE_store_panic_twice(void);
+#endif
 }
 
 #pragma mark PSCI
@@ -135,6 +142,10 @@ OSDefineMetaClassAndStructors(RPiPlatformExpert, IODTPlatformExpert);
 bool
 RPiPlatformExpert::start(IOService *provider)
 {
+#if SM8250
+	QcomWatchdogOff();
+	QcomDumpOff();
+#endif
 #if defined(ARM64_BOARD_CONFIG_H700)
 	IOLog("H700: Cortex-A53 GICv2\n");
 #endif
@@ -408,6 +419,16 @@ RPiPlatformExpert::haltRestart(unsigned int type)
 	if (type == kPERestartCPU) { rpi_watchdog_restart(); }
 	if (type == kPEPanicRestartCPU || type == kPEPanicRestartCPUNoCallouts) { rpi_watchdog_panic_restart(); }
 #endif
+#if SM8250
+	if (type == kPERestartCPU || type == kPEHaltCPU || type == kPEUPSDelayHaltCPU) {
+		QcomDumpOffAgain();
+	}
+#endif
+#if PANIC_REGION_TWICE
+	if (type == kPEPanicRestartCPU || type == kPEPanicRestartCPUNoCallouts) {
+		PE_store_panic_twice();
+	}
+#endif
 	if (!psci_ready) {
 		return super::haltRestart(type);
 	}
@@ -476,6 +497,9 @@ RPiPublishDTChildren(IOService *parent, IORegistryEntry *dtNode)
 				nub->attach(parent);
 				bool mbox = IODTMatchNubWithKeys(nub, "'brcm,bcm2835-mbox'");
 				bool pm = IODTMatchNubWithKeys(nub, "('brcm,bcm2835-pm-wdt', 'brcm,bcm2711-pm', 'brcm,bcm2712-pm', 'snps,dw-wdt', 'allwinner,sun50i-h616-wdt', 'allwinner,sun6i-a31-wdt')");
+#if SM8250
+				pm = pm || IODTMatchNubWithKeys(nub, PIE_QCOM_WATCHDOGS);
+#endif
 				if (mbox || pm) {
 					nub->getResources();
 				}

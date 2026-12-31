@@ -1,0 +1,62 @@
+Description: Barriers around reads of PAR_EL1 for the Cortex-A77
+ A Cortex-A77 up to r1p0 can stop for good when it reads PAR_EL1 near loads
+ from devices and exclusive stores. Arm's number for it is 1508412. A board
+ header with CORTEX_A77_ERRATUM_1508412 gets a DMB before and after each read.
+Author: The Blueberry Pie OS Authors
+Origin: vendor, Arm Cortex-A77 Software Developer Errata Notice
+Forwarded: not-needed
+Last-Update: 2026-12-28
+
+--- a/xnu/osfmk/arm64/machine_routines_asm.s
++++ b/xnu/osfmk/arm64/machine_routines_asm.s
+@@ -25,6 +25,7 @@
+  *
+  * @APPLE_OSREFERENCE_LICENSE_HEADER_END@
+  */
++/* Modified 2026-12-28: barriers around reads of PAR_EL1 for the Cortex-A77 (APSL 2.0 section 2.2(b)). */
+ 
+ #include <machine/asm.h>
+ #include <arm64/exception_asm.h>
+@@ -401,6 +402,12 @@ L_set_locked_reg_panic_str:
+ 	.asciz	"attempt to set locked register: (%llx)\n"
+ #endif /* DEBUG || DEVELOPMENT */
+ 
++.macro PAR_READ_BARRIER
++#if CORTEX_A77_ERRATUM_1508412
++	dmb		sy
++#endif
++.endmacro
++
+ /*
+  *	MMU kernel virtual to physical address translation
+  */
+@@ -413,7 +420,9 @@ LEXT(mmu_kvtop)
+ 	msr		DAIFSet, #(DAIFSC_STANDARD_DISABLE)		// Disable all asynchronous exceptions
+ 	at		s1e1r, x0									// Translation Stage 1 EL1
+ 	isb		sy
++	PAR_READ_BARRIER
+ 	mrs		x1, PAR_EL1									// Read result
++	PAR_READ_BARRIER
+ 	msr		DAIF, x2									// Restore interrupt state
+ 	tbnz	x1, #0, L_mmu_kvtop_invalid					// Test Translation not valid
+ 	bfm		x1, x0, #0, #11								// Add page offset
+@@ -437,7 +446,9 @@ LEXT(mmu_uvtop)
+ 	msr		DAIFSet, #(DAIFSC_STANDARD_DISABLE)		// Disable all asynchronous exceptions
+ 	at		s1e0r, x0									// Translation Stage 1 EL0
+ 	isb		sy
++	PAR_READ_BARRIER
+ 	mrs		x1, PAR_EL1									// Read result
++	PAR_READ_BARRIER
+ 	msr		DAIF, x2									// Restore interrupt state
+ 	tbnz	x1, #0, L_mmu_uvtop_invalid					// Test Translation not valid
+ 	bfm		x1, x0, #0, #11								// Add page offset
+@@ -458,7 +469,9 @@ LEXT(mmu_kvtop_wpreflight)
+ 	mrs		x2, DAIF									// Load current DAIF
+ 	msr		DAIFSet, #(DAIFSC_STANDARD_DISABLE)		// Disable all asynchronous exceptions
+ 	at		s1e1w, x0									// Translation Stage 1 EL1
++	PAR_READ_BARRIER
+ 	mrs		x1, PAR_EL1									// Read result
++	PAR_READ_BARRIER
+ 	msr		DAIF, x2									// Restore interrupt state
+ 	tbnz	x1, #0, L_mmu_kvtop_wpreflight_invalid		// Test Translation not valid
+ 	bfm		x1, x0, #0, #11								// Add page offset

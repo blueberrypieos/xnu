@@ -1,3 +1,19 @@
+xnu (12377.121.6+pie32) blueberry-pie-os; urgency=medium
+
+  * A kernel for the SM8250, the Snapdragon 865: all eight cores, and the SD
+    card with DMA. A machine starts with its device tree and pieboot 0.1.7.
+    USB, network and the other devices follow in later versions.
+  * At each start this kernel turns the memory dump of the chip's firmware
+    off, which could write to internal storage after a crash. The sysctl
+    hw.firmware_dump says how that went. The boot argument
+    pie_firmware_dump=1 leaves the dump as the firmware set it. The chip's
+    watchdog stays off, and hw.watchdog.enabled=1 is refused. Check-ins from
+    user space work.
+  * This kernel keeps copies of its panic log, so that it comes through a
+    restart whole.
+
+ -- Maxwell <maxwell@blueberrypieos.com>  Wed, 30 Dec 2026 12:17:25 +0000
+
 xnu (12377.121.6+pie31) blueberry-pie-os; urgency=medium
 
   * A broadcast TLB flush is repeated on the RK3566, the BCM2712 and on

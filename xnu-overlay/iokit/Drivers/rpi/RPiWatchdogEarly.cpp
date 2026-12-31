@@ -11,6 +11,9 @@
 #include "RPiPlatform.h"
 #include "../../pie/watchdog.h"
 #include "../../pie/trial_boot.h"
+#if SM8250
+#include "../qcom/QcomDump.h"
+#endif
 
 extern "C" {
 #include <kern/clock.h>
@@ -149,6 +152,11 @@ denyTrial(const char *why)
 static bool
 decide(void)
 {
+#if SM8250
+	if (IODTMatchNubWithKeys(sNub, PIE_QCOM_WATCHDOGS)) {
+		return true;
+	}
+#endif
 	if (sMap == NULL) {
 		sMap = sNub->mapDeviceMemoryWithIndex(0, kIOMapInhibitCache);
 		if (sMap == NULL || sMap->getLength() < (sSun6i ? SUN_REGS_SIZE : sDW ? DW_REGS_SIZE : PM_REGS_SIZE) ||

@@ -38,6 +38,8 @@
 				<string>snps,dw-wdt</string>
 				<string>allwinner,sun50i-h616-wdt</string>
 				<string>allwinner,sun6i-a31-wdt</string>
+				<string>qcom,kpss-wdt</string>
+				<string>qcom,msm-watchdog</string>
 			</array>
 			<key>IOMatchCategory</key>
 			<string>PIEWatchdog</string>

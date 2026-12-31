@@ -44,6 +44,11 @@
  * it cannot be disarmed: hw.watchdog.enabled=0 and pie_watchdog=0 fail, and
  * a halt leaves the longest period running.
  *
+ * The watchdog of the SM8250 (qcom,kpss-wdt, qcom,msm-watchdog) is refused:
+ * its reset may start the firmware's memory dump. This driver does not touch
+ * its registers, hw.watchdog.enabled=1 fails with ENOTSUP, and the check-ins
+ * from user space work as on the other boards.
+ *
  * User space checks in through IOWatchDogTimer: an administrator
  * sets the service's properties to a number of seconds N
  * (IORegistryEntrySetCFProperties with a CFNumber), and must set it again
@@ -63,7 +68,7 @@
  * whether the hardware is armed: until then, a trial does not count it.
  *
  * Registry property WatchdogState: armed, disarmed, qemu (not armed: QEMU),
- * expiring (hw.watchdog.test_expire). The hw.watchdog sysctls: enabled
+ * refused (SM8250), expiring (hw.watchdog.test_expire). The hw.watchdog sysctls: enabled
  * (root: 1 arms, 0 disarms), timeout (root: 2-15 s, 2-89 s on a
  * DesignWare watchdog; EBUSY while test_expire is set), remaining (ms,
  * -1 when not armed), pets, user_timeout (s, 0 when off), user_remaining
@@ -148,7 +153,7 @@ private:
 	uint64_t fUserDeadline;
 	uint64_t fPetTime;
 	char fUserName[32];
-	bool fQEMU, fExpiring, fSysctls, fDW, fSun6i, fTrial;
+	bool fQEMU, fExpiring, fSysctls, fDW, fSun6i, fRefused, fTrial;
 	bool fOwnInstance, fGateAdded, fTimerAdded, fUserShutdown, fUserSet, fBootDue, fRestarting;
 	volatile bool fStopping;
 	thread_t volatile fInternal;
@@ -159,7 +164,7 @@ private:
 	bool
 	hardwareArmed(void)
 	{
-		return fSun6i ? (rd(SUN_MODE) & SUN_ENABLE) != 0 : fDW ? (rd(DW_CR) & DW_CR_EN) != 0 :
+		return fRefused ? false : fSun6i ? (rd(SUN_MODE) & SUN_ENABLE) != 0 : fDW ? (rd(DW_CR) & DW_CR_EN) != 0 :
 		       (rd(PM_RSTC) & PM_RSTC_WRCFG) == PM_RSTC_WRCFG_FULL_RESET;
 	}
 	uint32_t maxTimeoutS(void) const { return fSun6i ? 16U : fDW ? kDWMaxTimeoutS : kMaxTimeoutS; }
@@ -207,18 +212,19 @@ static RPiWatchdog *sWatchdog;
 bool
 RPiWatchdog::start(IOService *provider)
 {
-	fMap = provider->mapDeviceMemoryWithIndex(0, kIOMapInhibitCache);
+	fRefused = IODTMatchNubWithKeys(provider, "('qcom,kpss-wdt', 'qcom,msm-watchdog')");
+	fMap = fRefused ? NULL : provider->mapDeviceMemoryWithIndex(0, kIOMapInhibitCache);
 	fDW = IODTMatchNubWithKeys(provider, "'snps,dw-wdt'");
 	fSun6i = IODTMatchNubWithKeys(provider, "('allwinner,sun50i-h616-wdt', 'allwinner,sun6i-a31-wdt')");
-	if (fMap == NULL || fMap->getLength() < (fSun6i ? SUN_REGS_SIZE : fDW ? DW_REGS_SIZE : PM_REGS_SIZE) ||
-	    (fSun6i && fMap->getPhysicalAddress() != 0x030090a0)) {
+	if (!fRefused && (fMap == NULL || fMap->getLength() < (fSun6i ? SUN_REGS_SIZE : fDW ? DW_REGS_SIZE : PM_REGS_SIZE) ||
+	    (fSun6i && fMap->getPhysicalAddress() != 0x030090a0))) {
 		if (fSun6i) {
 			IOLog("H700: watchdog refuses register map\n");
 		}
 		IOLog("RPiWatchdog: cannot map its registers\n");
 		return false;
 	}
-	fRegs = (volatile uint32_t *)fMap->getVirtualAddress();
+	fRegs = fMap != NULL ? (volatile uint32_t *)fMap->getVirtualAddress() : NULL;
 	/* Reject duplicates before either instance can alter the PM block. */
 	if (!OSCompareAndSwapPtr(NULL, this, &sWatchdog)) {
 		IOLog("RPiWatchdog: another instance owns the hardware\n");
@@ -236,7 +242,7 @@ RPiWatchdog::start(IOService *provider)
 		bootArg = 1;
 	}
 	uint32_t revision = 0;
-	fQEMU = !fSun6i && !fDW && (RPiFirmwareProperty(FW_GET_FIRMWARE_REVISION, &revision, sizeof(revision)) != kIOReturnSuccess ||
+	fQEMU = !fSun6i && !fDW && !fRefused && (RPiFirmwareProperty(FW_GET_FIRMWARE_REVISION, &revision, sizeof(revision)) != kIOReturnSuccess ||
 	    revision < FW_VIDEOCORE_SINCE);
 
 	fWorkLoop = IOWorkLoop::workLoop();
@@ -274,14 +280,16 @@ RPiWatchdog::start(IOService *provider)
 	}
 
 	fGate->runActionBlock(^IOReturn {
-		uint32_t rstc = rd(fSun6i ? SUN_MODE : fDW ? DW_CR : PM_RSTC);
-		uint32_t wdog = rd(fSun6i ? SUN_CFG : fDW ? DW_TORR : PM_WDOG);
+		uint32_t rstc = fRefused ? 0 : rd(fSun6i ? SUN_MODE : fDW ? DW_CR : PM_RSTC);
+		uint32_t wdog = fRefused ? 0 : rd(fSun6i ? SUN_CFG : fDW ? DW_TORR : PM_WDOG);
 		if (fQEMU && hardwareArmed()) {
 			IOLog("RPiWatchdog: firmware revision check failed (%u), but the watchdog is armed, so not QEMU's\n",
 			    revision);
 			fQEMU = false;
 		}
-		if (fQEMU) {
+		if (fRefused) {
+			IOLog("RPiWatchdog: this board's watchdog is refused; the check-ins from user space work\n");
+		} else if (fQEMU) {
 			IOLog("RPiWatchdog: firmware revision %u is not the VideoCore's (QEMU's: 346337, whose model "
 			    "resets at once when armed); not armed\n", revision);
 		} else if (bootArg == 0) {
@@ -464,7 +472,7 @@ RPiWatchdog::disarm(void)
 void
 RPiWatchdog::updateState(void)
 {
-	setProperty("WatchdogState", fExpiring ? "expiring" : fArmed ? "armed" : fQEMU ? "qemu" : "disarmed");
+	setProperty("WatchdogState", fExpiring ? "expiring" : fArmed ? "armed" : fRefused ? "refused" : fQEMU ? "qemu" : "disarmed");
 	OSNumber *n = OSNumber::withNumber(fTimeoutS, 32);
 	if (n != NULL) {
 		setProperty("WatchdogTimeout", n);
@@ -584,7 +592,7 @@ RPiWatchdog::haltRestart(void *target, void *, UInt32 messageType, IOService *, 
 int
 RPiWatchdog::setEnabled(bool on)
 {
-	if (!on && fDW && fArmed) {
+	if ((on && fRefused) || (!on && fDW && fArmed)) {
 		return ENOTSUP;
 	}
 	if (!on && fTrial) {

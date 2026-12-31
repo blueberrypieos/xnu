@@ -7368,6 +7368,7 @@ Files: debian/*
  xnu-overlay/iokit/Drivers/allwinner/*
  xnu-overlay/iokit/Drivers/nvme/*
  xnu-overlay/iokit/Drivers/pci/*
+ xnu-overlay/iokit/Drivers/qcom/*
  xnu-overlay/iokit/Drivers/rockchip/*
  xnu-overlay/iokit/Drivers/rpi/*
  xnu-overlay/iokit/Drivers/sbsa/*
@@ -7388,11 +7389,13 @@ Files: debian/*
  xnu-overlay/osfmk/kern/pie_cpu.c
  xnu-overlay/pexpert/arm/pe_gicv2.c
  xnu-overlay/pexpert/arm/pe_gicv3.c
+ xnu-overlay/pexpert/arm/pe_panic_twice.h
  xnu-overlay/pexpert/pexpert/arm64/BCM2711.h
  xnu-overlay/pexpert/pexpert/arm64/BCM2712.h
  xnu-overlay/pexpert/pexpert/arm64/H700.h
  xnu-overlay/pexpert/pexpert/arm64/RK3566.h
  xnu-overlay/pexpert/pexpert/arm64/SBSA.h
+ xnu-overlay/pexpert/pexpert/arm64/SM8250.h
  xnu-overlay/pexpert/pexpert/arm64/cortex_arm64_common.h
  xnu-overlay/pexpert/pexpert/arm64/pie_gic.h
  xnu-overlay/tools/filter_kernel_exports.py
@@ -7749,6 +7752,7 @@ Files: xnu/config/MASTER
  xnu-overlay/config/MASTER.arm64.h700
  xnu-overlay/config/MASTER.arm64.rk3566
  xnu-overlay/config/MASTER.arm64.sbsa
+ xnu-overlay/config/MASTER.arm64.sm8250
 Copyright: 1986 Carnegie-Mellon University
  2001-2024 Apple Inc.
  2026 The Blueberry Pie OS Authors
@@ -8296,6 +8300,16 @@ Files: patches/0036-core-preferences.patch
 Copyright: 2016-2020 Apple Inc.
  2026 The Blueberry Pie OS Authors
 License: LicenseRef-APSL-2.0-OS-reference
+
+Files: patches/0035-cortex-a77-erratum-1508412.patch
+Copyright: 2007-2015 Apple Inc.
+ 2026 The Blueberry Pie OS Authors
+License: LicenseRef-APSL-2.0-OS-reference
+
+Files: patches/0037-panic-log-twice.patch
+Copyright: 2000-2017, 2024 Apple Inc.
+ 2026 The Blueberry Pie OS Authors
+License: APSL-2.0
 
 Files: patches/0032-protected-trial-root.patch
 Copyright: 2005, 2010 Oracle and/or its affiliates
