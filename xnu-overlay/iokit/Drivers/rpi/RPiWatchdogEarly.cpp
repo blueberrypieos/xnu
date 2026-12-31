@@ -11,8 +11,12 @@
 #include "RPiPlatform.h"
 #include "../../pie/watchdog.h"
 #include "../../pie/trial_boot.h"
+#include <pexpert/arm64/board_config.h>
 #if SM8250
 #include "../qcom/QcomDump.h"
+#endif
+#if MT8189
+#include "../../pie/mtk_watchdog.h"
 #endif
 
 extern "C" {
@@ -57,6 +61,9 @@ static uint32_t sBootS;
 static uint64_t sBootDeadline;
 static bool sDW;
 static bool sSun6i;
+#if MT8189
+static bool sMTK;
+#endif
 static bool sTrial;
 static bool sKextArmed;
 static int sTrialState = kTrialOpen;
@@ -70,6 +77,11 @@ wr(unsigned off, uint32_t v)
 static bool
 hardwareArmed(void)
 {
+#if MT8189
+	if (sMTK) {
+		return mtk_watchdog_on(sRegs);
+	}
+#endif
 	if (sSun6i) {
 		return (sRegs[SUN_MODE / 4] & SUN_ENABLE) != 0;
 	}
@@ -98,6 +110,12 @@ dwSet(uint32_t top)
 static void
 setCount(void)
 {
+#if MT8189
+	if (sMTK) {
+		mtk_watchdog_set(sRegs, kTimeoutS);
+		return;
+	}
+#endif
 	if (sSun6i) {
 		sRegs[SUN_CFG / 4] = (sRegs[SUN_CFG / 4] & ~3U) | 1U;
 		sRegs[SUN_MODE / 4] = (sRegs[SUN_MODE / 4] & ~0xf0U) | SUN_16S | SUN_ENABLE;
@@ -149,6 +167,28 @@ denyTrial(const char *why)
 	return false;
 }
 
+#if MT8189
+static bool
+decideMTK(void)
+{
+	uint32_t bootArg = 1;
+	PE_parse_boot_argn("pie_watchdog", &bootArg, sizeof(bootArg));
+	if (bootArg == 0) {
+		mtk_watchdog_off(sRegs);
+		IOLog("RPiWatchdog: pie_watchdog=0; the kernel does not arm it\n");
+		return true;
+	}
+	setCount();
+	sMayArm = mtk_watchdog_resets(sRegs);
+	if (!sMayArm) {
+		uint32_t mode = sRegs[MTK_WDT_MODE / 4];
+		mtk_watchdog_off(sRegs);
+		IOLog("RPiWatchdog: bad mode 0x%08x, %s\n", mode, hardwareArmed() ? "still on" : "disabled");
+	}
+	return true;
+}
+#endif
+
 static bool
 decide(void)
 {
@@ -177,6 +217,11 @@ decide(void)
 	if (hardwareArmed()) {
 		setCount();
 	}
+#if MT8189
+	if (sMTK) {
+		return decideMTK();
+	}
+#endif
 	if (sSun6i) {
 		uint32_t bootArg = 1;
 		PE_parse_boot_argn("pie_watchdog", &bootArg, sizeof(bootArg));
@@ -252,7 +297,13 @@ tick(thread_call_param_t, thread_call_param_t)
 		if (sTrial && !sMayArm && !denyTrial("no hardware watchdog")) {
 			panic("RPiWatchdog: protected trial has no hardware watchdog");
 		}
-		if (sMayArm) {
+		bool pet = sMayArm;
+#if MT8189
+		if (sMTK && sRegs != NULL && hardwareArmed()) {
+			pet = true;
+		}
+#endif
+		if (pet) {
 			setCount();
 			if (sSun6i) {
 				if (sBootS != 0) { IOLog("H700: early watchdog %u s, boot deadline %u s\n", periodS(), sBootS); }
@@ -290,6 +341,9 @@ rpi_watchdog_early_start(IOService *nub)
 	nub->retain();
 	sDW = IODTMatchNubWithKeys(nub, "'snps,dw-wdt'");
 	sSun6i = IODTMatchNubWithKeys(nub, "('allwinner,sun50i-h616-wdt', 'allwinner,sun6i-a31-wdt')");
+#if MT8189
+	sMTK = IODTMatchNubWithKeys(nub, PIE_WATCHDOG_NAMES);
+#endif
 	IOLock *lock = IOLockAlloc();
 	sCall = thread_call_allocate_with_priority(tick, NULL, THREAD_CALL_PRIORITY_KERNEL_HIGH);
 	if (lock == NULL || sCall == NULL) {
@@ -357,6 +411,12 @@ rpi_watchdog_halt(void)
 	}
 	os_atomic_store(&sStopped, true, relaxed);
 	volatile uint32_t *regs = os_atomic_load(&sRegs, acquire);
+#if MT8189
+	if (regs != NULL && sMTK) {
+		mtk_watchdog_off(regs);
+		regs = NULL;
+	}
+#endif
 	if (regs != NULL && sSun6i) {
 		regs[SUN_MODE / 4] &= ~SUN_ENABLE;
 	} else if (regs != NULL && sDW) {

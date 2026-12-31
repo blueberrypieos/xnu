@@ -504,6 +504,9 @@ RPiPublishDTChildren(IOService *parent, IORegistryEntry *dtNode)
 #if SM8250
 				pm = pm || IODTMatchNubWithKeys(nub, PIE_QCOM_WATCHDOGS);
 #endif
+#ifdef PIE_WATCHDOG_NAMES
+				pm = pm || IODTMatchNubWithKeys(nub, PIE_WATCHDOG_NAMES);
+#endif
 				if (mbox || pm) {
 					nub->getResources();
 				}

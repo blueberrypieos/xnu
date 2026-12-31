@@ -49,6 +49,9 @@
  * its registers, hw.watchdog.enabled=1 fails with ENOTSUP, and the check-ins
  * from user space work as on the other boards.
  *
+ * The MT8189's watchdog (mediatek,mt8189-wdt) is described in
+ * <pie/mtk_watchdog.h>. It can be disarmed.
+ *
  * User space checks in through IOWatchDogTimer: an administrator
  * sets the service's properties to a number of seconds N
  * (IORegistryEntrySetCFProperties with a CFNumber), and must set it again
@@ -70,7 +73,7 @@
  * Registry property WatchdogState: armed, disarmed, qemu (not armed: QEMU),
  * refused (SM8250), expiring (hw.watchdog.test_expire). The hw.watchdog sysctls: enabled
  * (root: 1 arms, 0 disarms), timeout (root: 2-15 s, 2-89 s on a
- * DesignWare watchdog; EBUSY while test_expire is set), remaining (ms,
+ * DesignWare watchdog, 2-31 s on the MT8189's; EBUSY while test_expire is set), remaining (ms,
  * -1 when not armed), pets, user_timeout (s, 0 when off), user_remaining
  * (ms, -1 when off), user_pid, and test_expire (root: 1 stops setting
  * the count, as a hung kernel would, with the hardware armed: the board
@@ -97,6 +100,7 @@
 #include <string.h>
 #include <sys/sysctl.h>
 
+#include <pie/mtk_watchdog.h>
 #include <pie/rpi.h>
 #include <pie/watchdog.h>
 
@@ -153,7 +157,7 @@ private:
 	uint64_t fUserDeadline;
 	uint64_t fPetTime;
 	char fUserName[32];
-	bool fQEMU, fExpiring, fSysctls, fDW, fSun6i, fRefused, fTrial;
+	bool fQEMU, fExpiring, fSysctls, fDW, fSun6i, fMTK, fRefused, fTrial;
 	bool fOwnInstance, fGateAdded, fTimerAdded, fUserShutdown, fUserSet, fBootDue, fRestarting;
 	volatile bool fStopping;
 	thread_t volatile fInternal;
@@ -164,10 +168,11 @@ private:
 	bool
 	hardwareArmed(void)
 	{
-		return fRefused ? false : fSun6i ? (rd(SUN_MODE) & SUN_ENABLE) != 0 : fDW ? (rd(DW_CR) & DW_CR_EN) != 0 :
+		return fRefused ? false : fMTK ? mtk_watchdog_on(fRegs) :
+		       fSun6i ? (rd(SUN_MODE) & SUN_ENABLE) != 0 : fDW ? (rd(DW_CR) & DW_CR_EN) != 0 :
 		       (rd(PM_RSTC) & PM_RSTC_WRCFG) == PM_RSTC_WRCFG_FULL_RESET;
 	}
-	uint32_t maxTimeoutS(void) const { return fSun6i ? 16U : fDW ? kDWMaxTimeoutS : kMaxTimeoutS; }
+	uint32_t maxTimeoutS(void) const { return fMTK ? (uint32_t)MTK_WDT_MAX_S : fSun6i ? 16U : fDW ? kDWMaxTimeoutS : kMaxTimeoutS; }
 	uint32_t
 	periodS(void) const
 	{
@@ -216,7 +221,8 @@ RPiWatchdog::start(IOService *provider)
 	fMap = fRefused ? NULL : provider->mapDeviceMemoryWithIndex(0, kIOMapInhibitCache);
 	fDW = IODTMatchNubWithKeys(provider, "'snps,dw-wdt'");
 	fSun6i = IODTMatchNubWithKeys(provider, "('allwinner,sun50i-h616-wdt', 'allwinner,sun6i-a31-wdt')");
-	if (!fRefused && (fMap == NULL || fMap->getLength() < (fSun6i ? SUN_REGS_SIZE : fDW ? DW_REGS_SIZE : PM_REGS_SIZE) ||
+	fMTK = IODTMatchNubWithKeys(provider, "'mediatek,mt8189-wdt'");
+	if (!fRefused && (fMap == NULL || fMap->getLength() < (fMTK ? MTK_WDT_SIZE : fSun6i ? SUN_REGS_SIZE : fDW ? DW_REGS_SIZE : PM_REGS_SIZE) ||
 	    (fSun6i && fMap->getPhysicalAddress() != 0x030090a0))) {
 		if (fSun6i) {
 			IOLog("H700: watchdog refuses register map\n");
@@ -242,7 +248,7 @@ RPiWatchdog::start(IOService *provider)
 		bootArg = 1;
 	}
 	uint32_t revision = 0;
-	fQEMU = !fSun6i && !fDW && !fRefused && (RPiFirmwareProperty(FW_GET_FIRMWARE_REVISION, &revision, sizeof(revision)) != kIOReturnSuccess ||
+	fQEMU = !fSun6i && !fDW && !fMTK && !fRefused && (RPiFirmwareProperty(FW_GET_FIRMWARE_REVISION, &revision, sizeof(revision)) != kIOReturnSuccess ||
 	    revision < FW_VIDEOCORE_SINCE);
 
 	fWorkLoop = IOWorkLoop::workLoop();
@@ -280,8 +286,8 @@ RPiWatchdog::start(IOService *provider)
 	}
 
 	fGate->runActionBlock(^IOReturn {
-		uint32_t rstc = fRefused ? 0 : rd(fSun6i ? SUN_MODE : fDW ? DW_CR : PM_RSTC);
-		uint32_t wdog = fRefused ? 0 : rd(fSun6i ? SUN_CFG : fDW ? DW_TORR : PM_WDOG);
+		uint32_t rstc = fRefused ? 0 : rd(fMTK ? MTK_WDT_MODE : fSun6i ? SUN_MODE : fDW ? DW_CR : PM_RSTC);
+		uint32_t wdog = fRefused ? 0 : rd(fMTK ? MTK_WDT_LENGTH : fSun6i ? SUN_CFG : fDW ? DW_TORR : PM_WDOG);
 		if (fQEMU && hardwareArmed()) {
 			IOLog("RPiWatchdog: firmware revision check failed (%u), but the watchdog is armed, so not QEMU's\n",
 			    revision);
@@ -415,6 +421,12 @@ RPiWatchdog::free(void)
 void
 RPiWatchdog::pet(void)
 {
+	if (fMTK) {
+		mtk_watchdog_set(fRegs, fTimeoutS);
+		fPetTime = mach_absolute_time();
+		fPets++;
+		return;
+	}
 	if (fSun6i) {
 		dwWr(SUN_CFG, (rd(SUN_CFG) & ~3U) | 1U);
 		dwWr(SUN_MODE, (rd(SUN_MODE) & ~0xf0U) | (sunInterval(fTimeoutS) << 4) | SUN_ENABLE);
@@ -448,6 +460,13 @@ RPiWatchdog::arm(void)
 void
 RPiWatchdog::disarm(void)
 {
+	if (fMTK) {
+		mtk_watchdog_off(fRegs);
+		fArmed = false;
+		fExpiring = false;
+		pie_watchdog_kext_armed(false);
+		return;
+	}
 	if (fSun6i) {
 		dwWr(SUN_MODE, rd(SUN_MODE) & ~SUN_ENABLE);
 		fArmed = false;
@@ -663,7 +682,7 @@ RPiWatchdog::remainingMs(void)
 	int ms = -1, *out = &ms;        /* by pointer: kxld has no block runtime for byref captures */
 	fGate->runActionBlock(^IOReturn {
 		if (fArmed && hardwareArmed()) {
-			if (fSun6i) {
+			if (fSun6i || fMTK) {
 				uint64_t ns;
 				absolutetime_to_nanoseconds(mach_absolute_time() - fPetTime, &ns);
 				uint64_t elapsed = ns / 1000000, period = periodS() * 1000ULL;
@@ -736,7 +755,7 @@ sysctl_watchdog(struct sysctl_oid *oidp, void *, int which, struct sysctl_req *r
 
 SYSCTL_NODE(_hw, OID_AUTO, watchdog, CTLFLAG_RW | CTLFLAG_LOCKED, NULL, "hardware watchdog");
 WD_OID(enabled, CTLFLAG_RW, WD_ENABLED, "1: armed; 0: not");
-WD_OID(timeout, CTLFLAG_RW, WD_TIMEOUT, "at least this many seconds from the last time the count was set to a reset, 2-15 (2-89 on a DesignWare watchdog); not while test_expire is set");
+WD_OID(timeout, CTLFLAG_RW, WD_TIMEOUT, "at least this many seconds from the last time the count was set to a reset, 2-15 (2-89 on a DesignWare watchdog, 2-31 on the MT8189's); not while test_expire is set");
 WD_OID(remaining, CTLFLAG_RD, WD_REMAINING, "ms the count has left, -1 when not armed");
 WD_OID(pets, CTLFLAG_RD, WD_PETS, "times the count was set");
 WD_OID(user_timeout, CTLFLAG_RD, WD_USER_TIMEOUT, "seconds between user space's check-ins, 0: none due");

@@ -40,6 +40,7 @@
 				<string>allwinner,sun6i-a31-wdt</string>
 				<string>qcom,kpss-wdt</string>
 				<string>qcom,msm-watchdog</string>
+				<string>mediatek,mt8189-wdt</string>
 			</array>
 			<key>IOMatchCategory</key>
 			<string>PIEWatchdog</string>
