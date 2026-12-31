@@ -242,13 +242,13 @@ QcomGCCState::rate(uint32_t rcg, const QcomClockRate *setting)
 }
 
 bool
-QcomGCCState::votes(uint32_t bits)
+QcomGCCState::votes(uint32_t bits, uint32_t reg)
 {
-	if (!save(GCC_VOTES_1, bits)) {
+	if ((reg != GCC_VOTES_1 && (reg != GCC_VOTES_0 || bits != GCC_VOTE_PRNG_AHB)) || !save(reg, bits)) {
 		return false;
 	}
-	RPiGPIOUpdate(&sGCC[GCC_VOTES_1 / 4], 0, bits);
-	return (QcomGCCRead(GCC_VOTES_1) & bits) == bits;
+	RPiGPIOUpdate(&sGCC[reg / 4], 0, bits);
+	return (QcomGCCRead(reg) & bits) == bits;
 }
 
 bool

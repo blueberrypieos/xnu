@@ -16,8 +16,12 @@
  * that it relies on, also when setting the sensors up has failed. It calls
  * reading() for each valid and new reading, and poll() at least every two
  * seconds, and does what poll() says. With a reading each second, one that
- * is missing does no harm. A reading that the driver finds implausible, or
- * that a stopped sensor repeats, is none.
+ * is missing does no harm. A new reading can repeat the last temperature.
+ * Ignore readings known to be stale or implausible.
+ *
+ * Use startAfterFirstReading() to keep the lowest speed and full fan for
+ * sensors that have never answered. Each sensor starts its own watch on
+ * its first reading. Only a sensor that has answered can cause a halt.
  *
  * A sensor without a reading for kPIESensorLostMs is lost, also when the
  * next reading comes before the next poll(). It is back when its readings
@@ -44,6 +48,7 @@ struct PIESensorAction {
 	uint32_t lost;                  /* a bit for each lost sensor */
 	bool lowestSpeed, fullFan;
 	bool halt;
+	uint32_t missing;
 };
 
 class PIESensorWatch
@@ -51,7 +56,7 @@ class PIESensorWatch
 	struct Sensor {
 		uint64_t last, steadySince, haltAt;
 	} sensors[kPIESensorsMax];
-	uint32_t watched, lost;
+	uint32_t watched, lost, pending;
 
 	static uint64_t
 	since(uint64_t then, uint64_t now)
@@ -69,17 +74,25 @@ class PIESensorWatch
 	}
 
 public:
-	constexpr PIESensorWatch() : sensors(), watched(0), lost(0) {}
+	constexpr PIESensorWatch() : sensors(), watched(0), lost(0), pending(0) {}
 
 	void
 	start(uint32_t which, uint64_t now)
 	{
 		watched = which;
 		lost = 0;
+		pending = 0;
 		for (unsigned i = 0; i < kPIESensorsMax; i++) {
 			sensors[i].last = sensors[i].steadySince = now;
 			sensors[i].haltAt = 0;
 		}
+	}
+
+	void
+	startAfterFirstReading(uint32_t which, uint64_t now)
+	{
+		start(which, now);
+		pending = which;
 	}
 
 	void
@@ -89,7 +102,11 @@ public:
 			return;
 		}
 		struct Sensor &s = sensors[sensor];
-		if (since(s.last, now) >= kPIESensorLostMs) {
+		uint32_t bit = 1U << sensor;
+		if (pending & bit) {
+			pending &= ~bit;
+			s.steadySince = now;
+		} else if (since(s.last, now) >= kPIESensorLostMs) {
 			lose(sensor, now);
 			s.steadySince = now;
 		}
@@ -103,7 +120,7 @@ public:
 		for (unsigned i = 0; i < kPIESensorsMax; i++) {
 			uint32_t bit = 1U << i;
 			struct Sensor &s = sensors[i];
-			if (!(watched & bit)) {
+			if (!(watched & bit) || (pending & bit)) {
 				continue;
 			}
 			if (since(s.last, now) >= kPIESensorLostMs) {
@@ -117,7 +134,8 @@ public:
 			}
 		}
 		action.lost = lost;
-		action.lowestSpeed = action.fullFan = lost != 0;
+		action.missing = pending;
+		action.lowestSpeed = action.fullFan = (lost | pending) != 0;
 		return action;
 	}
 };

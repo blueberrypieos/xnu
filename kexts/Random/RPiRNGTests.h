@@ -77,7 +77,7 @@ RNGTestFIPS140(const uint8_t *bytes)
 			}
 		}
 	}
-	return (const char *)0;
+	return nullptr;
 }
 
 #endif /* _RPI_RNG_TESTS_H */

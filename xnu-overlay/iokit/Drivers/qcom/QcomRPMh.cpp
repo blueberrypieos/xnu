@@ -294,7 +294,11 @@ QcomRPMhSetRegulator(const char *name, uint32_t millivolts)
 bool
 QcomRPMhBus(const char *name, bool on)
 {
-	if (strcmp(name, "SN6") && strcmp(name, "SN9") && strcmp(name, "SN12")) {
+	bool keep = !strcmp(name, "CN0");
+	if (keep && !on) {
+		return false;
+	}
+	if (strcmp(name, "SN6") && strcmp(name, "SN9") && strcmp(name, "SN12") && !keep) {
 		return false;
 	}
 	if (!take()) {
@@ -307,7 +311,7 @@ QcomRPMhBus(const char *name, bool on)
 	if (!ok) {
 		IOLog("QcomRPMh: bus %s: %s\n", name, addr != 0 ? "no answer" : "unknown");
 		const RPMhCommand drop = { addr, BCM_COMMIT };
-		if (on && sent && !send(&drop, 1)) {
+		if (on && sent && !keep && !send(&drop, 1)) {
 			IOLog("QcomRPMh: cannot withdraw %s\n", name);
 		}
 	}

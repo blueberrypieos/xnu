@@ -1,10 +1,18 @@
 # SPDX-License-Identifier: BSD-2-Clause
 # Copyright (c) 2026 The Blueberry Pie OS Authors
 
+iokit/Drivers/qcom/QcomBattery.cpp		optional config_rpi
+iokit/Drivers/qcom/QcomCPUFreq.cpp		optional config_rpi
 iokit/Drivers/qcom/QcomDump.cpp			optional config_rpi
+iokit/Drivers/qcom/QcomFan.cpp			optional config_rpi
 iokit/Drivers/qcom/QcomGCC.cpp			optional config_rpi
+iokit/Drivers/qcom/QcomKeys.cpp			optional config_rpi
 iokit/Drivers/qcom/QcomPCIe.cpp			optional config_rpi
+iokit/Drivers/qcom/QcomRNG.cpp			optional config_rpi
 iokit/Drivers/qcom/QcomRPMh.cpp			optional config_rpi
+iokit/Drivers/qcom/QcomRTC.cpp			optional config_rpi
 iokit/Drivers/qcom/QcomSDHCI.cpp		optional config_rpi
 iokit/Drivers/qcom/QcomSMMU.cpp			optional config_rpi
+iokit/Drivers/qcom/QcomSPMI.cpp			optional config_rpi
+iokit/Drivers/qcom/QcomTSENS.cpp		optional config_rpi
 iokit/Drivers/qcom/QcomUSB.cpp			optional config_rpi

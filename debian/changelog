@@ -14,6 +14,13 @@ xnu (12377.121.6+pie32) blueberry-pie-os; urgency=medium
     pie_firmware_dump=1 leaves the dump as the firmware set it. The chip's
     watchdog stays off, and hw.watchdog.enabled=1 is refused. Check-ins from
     user space work.
+  * The SM8250 kernel reads the chip's temperatures, and sets the fan and the
+    speed of the cores by them: hw.thermal and hw.cpufreq. It halts at 100
+    degrees Celsius, and when a sensor stops to answer for a minute.
+  * It reads the battery too, and halts when the charge stays at 5 percent or
+    below: hw.battery, with the limit in hw.battery.halt_percent. It drives
+    the power and volume keys, reads the board's clock, hw.rtc.counter, and
+    uses the chip's random numbers.
   * This kernel keeps copies of its panic log, so that it comes through a
     restart whole.
 

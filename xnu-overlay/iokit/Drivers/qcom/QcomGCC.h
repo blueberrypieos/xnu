@@ -46,6 +46,9 @@ enum {
 	GCC_DDRSS_PCIE_SF_TBU_CBCR    = 0x8D058,
 	GCC_AGGRE_NOC_PCIE_TBU_CBCR   = 0x9000C,
 
+	GCC_PRNG_AHB_CBCR             = 0x34004,
+	GCC_VOTES_0                   = 0x52000,
+	GCC_VOTE_PRNG_AHB             = 1U << 13,
 	GCC_VOTES_1                   = 0x52008,
 	GCC_VOTE_PCIE_0_SLV_AXI       = 1U << 0,
 	GCC_VOTE_PCIE_0_MSTR_AXI      = 1U << 1,
@@ -88,7 +91,7 @@ struct QcomGCCState {
 	bool powerOn(uint32_t reg);
 	bool reset(uint32_t reg, bool hold);
 	bool rate(uint32_t rcg, const QcomClockRate *rate);
-	bool votes(uint32_t bits);
+	bool votes(uint32_t bits, uint32_t reg = GCC_VOTES_1);
 	bool enable(const uint32_t *branches, unsigned n);
 	void restore(void);
 
