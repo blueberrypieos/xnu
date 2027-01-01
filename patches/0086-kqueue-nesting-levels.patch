@@ -1,0 +1,184 @@
+Description: The levels of nested kqueues rise towards the outer ones
+ When a kqueue is put into another one, that one and everything it is in are
+ raised above it first, all under one lock. One walk checks them and marks the
+ new levels, a second one stores the levels. The request is refused with
+ EINVAL, and all levels stay, when the kqueue is found on the way up, or when
+ more than ten would be nested.
+Author: The Blueberry Pie OS Authors
+Forwarded: not-needed
+Last-Update: 2027-01-01
+
+--- a/xnu/bsd/kern/kern_event.c
++++ b/xnu/bsd/kern/kern_event.c
+@@ -26,6 +26,7 @@
+  * @APPLE_OSREFERENCE_LICENSE_HEADER_END@
+  *
+  */
++/* Modified 2026-12-28: the levels of nested kqueues rise towards the outer ones (APSL 2.0 section 2.2(b)). */
+ /*-
+  * Copyright (c) 1999,2000,2001 Jonathan Lemon <jlemon@FreeBSD.org>
+  * All rights reserved.
+@@ -5114,6 +5115,78 @@
+  */
+ #define MAX_NESTED_KQ 10
+ 
++/* Held while a kqueue is put into another one. Taken before any kqueue lock. */
++static LCK_MTX_DECLARE(kq_nest_lock, &kq_lck_grp);
++
++/* The marks of a request are this plus the level, and above those of all requests before. */
++static uint64_t kq_nest_base;
++
++/*
++ * Check that a kqueue can be raised to a level, and everything it is in above
++ * that. Fails if child is among them (nesting it would make a cycle), or if it
++ * gets too deep. Each kqueue is marked with the level it has to get.
++ *
++ * Takes the locks of the kqueues from the inside out, like kqfile_wakeup().
++ */
++static bool
++kqueue_nest_check(struct kqueue *kq, uint16_t level, struct kqueue *child)
++{
++	struct kqfile *kqf = __container_of(kq, struct kqfile, kqf_kqueue);
++	struct knote *kn;
++	bool fits = true;
++
++	LCK_MTX_ASSERT(&kq_nest_lock, LCK_MTX_ASSERT_OWNED);
++
++	if (kq->kq_state & (KQ_WORKQ | KQ_WORKLOOP)) {
++		return true;
++	}
++	if (kq == child) {
++		return false;
++	}
++	if (kq->kq_level >= level || kqf->kqf_nest_mark >= kq_nest_base + level) {
++		return true;
++	}
++	if (level > MAX_NESTED_KQ) {
++		return false;
++	}
++
++	kqlock(kq);
++	kqf->kqf_nest_mark = kq_nest_base + level;
++	SLIST_FOREACH(kn, &kqf->kqf_sel.si_note, kn_selnext) {
++		if (!kqueue_nest_check(knote_get_kq(kn), level + 1, child)) {
++			fits = false;
++			break;
++		}
++	}
++	kqunlock(kq);
++	return fits;
++}
++
++/*
++ * Raise a kqueue, and everything it is in, to the levels they were marked with.
++ */
++static void
++kqueue_nest_raise(struct kqueue *kq)
++{
++	struct kqfile *kqf = __container_of(kq, struct kqfile, kqf_kqueue);
++	struct knote *kn;
++
++	LCK_MTX_ASSERT(&kq_nest_lock, LCK_MTX_ASSERT_OWNED);
++
++	if ((kq->kq_state & (KQ_WORKQ | KQ_WORKLOOP)) ||
++	    kqf->kqf_nest_mark <= kq_nest_base) {
++		return;
++	}
++
++	kqlock(kq);
++	kq->kq_level = (uint16_t)(kqf->kqf_nest_mark - kq_nest_base);
++	kqf->kqf_nest_mark = 0;
++	SLIST_FOREACH(kn, &kqf->kqf_sel.si_note, kn_selnext) {
++		kqueue_nest_raise(knote_get_kq(kn));
++	}
++	kqunlock(kq);
++}
++
+ /*
+  * The callers has taken a use-count reference on this kqueue and will donate it
+  * to the kqueue we are being added to.  This keeps the kqueue from closing until
+@@ -5136,46 +5209,30 @@
+ 
+ 	/*
+ 	 * We have to avoid creating a cycle when nesting kqueues
+-	 * inside another.  Rather than trying to walk the whole
+-	 * potential DAG of nested kqueues, we just use a simple
+-	 * ceiling protocol.  When a kqueue is inserted into another,
+-	 * we check that the (future) parent is not already nested
+-	 * into another kqueue at a lower level than the potenial
+-	 * child (because it could indicate a cycle).  If that test
+-	 * passes, we just mark the nesting levels accordingly.
+-	 *
+-	 * Only up to MAX_NESTED_KQ can be nested.
++	 * inside another.  The level of a kqueue is always lower than
++	 * the levels of the kqueues it is in.  To keep it so, the
++	 * (future) parent and everything it is in are raised above the
++	 * child first.  Nothing is raised if the child is found on the
++	 * way up, or if more than MAX_NESTED_KQ would be nested.
+ 	 *
+ 	 * Note: kqworkq and kqworkloop cannot be nested and have reused their
+ 	 *       kq_level field, so ignore these as parent.
+ 	 */
+ 
+-	kqlock(parentkq);
++	lck_mtx_lock(&kq_nest_lock);
+ 
+ 	if ((parentkq->kq_state & (KQ_WORKQ | KQ_WORKLOOP)) == 0) {
+-		if (parentkq->kq_level > 0 &&
+-		    parentkq->kq_level < kq->kq_level) {
+-			kqunlock(parentkq);
++		uint16_t level = MAX(kq->kq_level, 1);
++
++		kq_nest_base += MAX_NESTED_KQ + 1;
++		if (!kqueue_nest_check(parentkq, level + 1, kq)) {
++			lck_mtx_unlock(&kq_nest_lock);
+ 			knote_set_error(kn, EINVAL);
+ 			return 0;
+ 		}
+-
+-		/* set parent level appropriately */
+-		uint16_t plevel = (parentkq->kq_level == 0)? 2: parentkq->kq_level;
+-		if (plevel < kq->kq_level + 1) {
+-			if (kq->kq_level + 1 > MAX_NESTED_KQ) {
+-				kqunlock(parentkq);
+-				knote_set_error(kn, EINVAL);
+-				return 0;
+-			}
+-			plevel = kq->kq_level + 1;
+-		}
+-
+-		parentkq->kq_level = plevel;
++		kqueue_nest_raise(parentkq);
+ 	}
+ 
+-	kqunlock(parentkq);
+-
+ 	kn->kn_filtid = EVFILTID_KQREAD;
+ 	kqlock(kq);
+ 	KNOTE_ATTACH(&kqf->kqf_sel.si_note, kn);
+@@ -5186,6 +5243,7 @@
+ 
+ 	int count = kq->kq_count;
+ 	kqunlock(kq);
++	lck_mtx_unlock(&kq_nest_lock);
+ 	return count > 0;
+ }
+ 
+--- a/xnu/bsd/sys/eventvar.h
++++ b/xnu/bsd/sys/eventvar.h
+@@ -25,6 +25,7 @@
+  *
+  * @APPLE_OSREFERENCE_LICENSE_HEADER_END@
+  */
++/* Modified 2027-01-01: the mark for the level of a nested kqueue (APSL 2.0 section 2.2(b)). */
+ /*
+  * Copyright (c) 1999,2000 Jonathan Lemon <jlemon@FreeBSD.org>
+  * All rights reserved.
+@@ -174,6 +175,7 @@
+ 	struct kqtailq      kqf_queue;      /* queue of woken up knotes */
+ 	struct kqtailq      kqf_suppressed; /* suppression queue */
+ 	struct selinfo      kqf_sel;        /* parent select/kqueue info */
++	uint64_t            kqf_nest_mark;  /* level a request asks for, see kqueue_nest_check() */
+ #define kqf_lock     kqf_kqueue.kq_lock
+ #define kqf_state    kqf_kqueue.kq_state
+ #define kqf_level    kqf_kqueue.kq_level

@@ -549,7 +549,7 @@ public:
 		int mc = gpu > hottest ? gpu : hottest;
 		hot = blind || mc >= limit - (hot ? 10000 : 0);
 		if (faulted) {
-			if (clockPending || (hot && retrySlow)) {
+			if (clockPending || retrySlow) {
 				slowAfterFault();
 			}
 			return NotReady;

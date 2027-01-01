@@ -1,3 +1,22 @@
+xnu (12377.121.6+pie34) blueberry-pie-os; urgency=medium
+
+  * A kqueue can be put into others up to ten levels deep, and never into
+    itself by way of others. Such a request gets EINVAL.
+  * When a terminal is hung up, the kernel holds on to its session leader
+    while that gets SIGHUP. A leader in the middle of an exec gets none.
+    TIOCGSID returns the ID that the session keeps.
+  * A copy of an I/O request that is partly done keeps its position in the
+    list of buffers.
+  * Extensions that are built with the public kernel headers alone can use
+    IODeleteData and IODeleteDataShareable.
+  * SM8250: a charger that is plugged in just before the shutdown for a low
+    battery stops it. Fan and backlight can be set again when the power chip
+    names their owner late at the start.
+  * If the MT8189 GPU is still on after a lost clock command, it returns
+    to its slow clock even when the chip is cool.
+
+ -- Maxwell <maxwell@blueberrypieos.com>  Fri, 01 Jan 2027 02:31:50 +0000
+
 xnu (12377.121.6+pie33) blueberry-pie-os; urgency=medium
 
   * A kernel for the MT8189, the Kompanio 540: all eight cores, the RAM

@@ -130,6 +130,7 @@ class QcomBattery : public IOPMPowerSource
 	int design;
 	uint64_t guardFrom;
 	unsigned low;
+	bool haltDeferred;
 
 	bool readPair(uint16_t address, uint16_t copy, uint16_t *value);
 	bool poll(void);
@@ -207,6 +208,9 @@ QcomBattery::poll(void)
 	}
 	if (QcomSPMIRead(PM8150B, USB_STATUS, &usb, 1, true) == kIOReturnSuccess) {
 		v[BAT_EXTERNAL] = (usb & USB_PRESENT) != 0;
+		if (v[BAT_EXTERNAL] == 1) {
+			haltDeferred = false;
+		}
 	}
 	if (v[BAT_EXTERNAL] >= 0 && QcomSPMIRead(PM8150B, POWER_PATH, &path, 1, true) == kIOReturnSuccess &&
 	    QcomSPMIRead(PM8150B, CHARGER_STATUS, &charger, 1, true) == kIOReturnSuccess) {
@@ -293,6 +297,13 @@ QcomBattery::guard(void)
 	}
 	low = !weak ? 0 : low < LOW_POLLS ? low + 1 : LOW_POLLS;
 	if (low == LOW_POLLS && mach_absolute_time() >= guardFrom) {
+		uint8_t usb;
+		if (QcomSPMIRead(PM8150B, USB_STATUS, &usb, 1, true) == kIOReturnSuccess &&
+		    (usb & USB_PRESENT) && now.external == 0 && !haltDeferred) {
+			haltDeferred = true;
+			low = 0;
+			return;
+		}
 		PIEHalt(false, "low battery");
 	}
 }
@@ -348,6 +359,7 @@ QcomBattery::start(IOService *provider)
 		return false;
 	}
 	low = 0;
+	haltDeferred = false;
 	clock_interval_to_deadline(GUARD_FROM_MS, kMillisecondScale, &guardFrom);
 	if (!RKStartThread(this, &QcomBattery::pollThread, "QcomBattery")) {
 		IOLog("QcomBattery: no thread\n");

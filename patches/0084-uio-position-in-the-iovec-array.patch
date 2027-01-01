@@ -1,0 +1,148 @@
+Description: Copies of a request keep its position in the iovec array
+ uio_duplicate copies the entries that are left from the current position on.
+ uio_restore copies the whole array from its start, and then takes the
+ position and the count that the snapshot has in its own array. uio_duplicate
+ passes empty entries at the position with uio_update, which counts them. A
+ memory descriptor of a request lowers its count by the entries that its copy
+ has passed, and is refused when none is left.
+Author: The Blueberry Pie OS Authors
+Forwarded: not-needed
+Last-Update: 2027-01-01
+
+--- a/xnu/bsd/kern/kern_subr.c
++++ b/xnu/bsd/kern/kern_subr.c
+@@ -25,6 +25,7 @@
+  *
+  * @APPLE_OSREFERENCE_LICENSE_HEADER_END@
+  */
++/* Modified 2026-12-28: copies of a request keep its position in the iovec array (APSL 2.0 section 2.2(b)). */
+ /* Copyright (c) 1995 NeXT Computer, Inc. All Rights Reserved */
+ /*
+  * Copyright (c) 1982, 1986, 1991, 1993
+@@ -1367,7 +1368,6 @@
+ 	uio_t new_uio;
+ 	size_t n;
+ 	struct kern_iovec *kiovp;
+-	struct user_iovec *uiovp;
+ 
+ 	if (uio->uio_max_iovs < 0 || uio->uio_max_iovs > UIO_MAXIOV) {
+ 		return NULL;
+@@ -1388,30 +1388,18 @@
+ 
+ 			kiovp = uio_kiovp(new_uio);
+ 
+-			for (n = 0; n < new_uio->uio_max_iovs; ++n) {
++			/*
++			 * uio may have used up entries already: only uio_iovcnt
++			 * of them are left behind its current position.
++			 */
++			for (n = 0; n < new_uio->uio_iovcnt; ++n) {
+ 				kiovp_set_base(&kiovp[n],
+ 				    kiovp_get_base(&kiovp_old[n]));
+ 			}
+-		} else {
+-			uiovp = uio_uiovp(new_uio);
+ 		}
+ 
+ 		/* advance to first nonzero iovec */
+-		for (n = 0; n < new_uio->uio_max_iovs; ++n) {
+-			if (UIO_IS_USER_SPACE(new_uio)) {
+-				if (uiovp->iov_len != 0) {
+-					break;
+-				}
+-
+-				uiovp = uio_advance_user(new_uio);
+-			} else {
+-				if (kiovp->iov_len != 0) {
+-					break;
+-				}
+-
+-				kiovp = uio_advance_sys(new_uio);
+-			}
+-		}
++		uio_update(new_uio, 0);
+ 	} else {
+ 		new_uio->uio_iovs = NULL;
+ 	}
+@@ -1427,8 +1415,6 @@
+ int
+ uio_restore(uio_t uio, uio_t snapshot_uio)
+ {
+-	struct kern_iovec *kiovp;
+-	struct user_iovec *uiovp;
+ 	size_t n;
+ 
+ 	if (uio->uio_max_iovs != snapshot_uio->uio_max_iovs) {
+@@ -1449,36 +1435,19 @@
+ 		n = UIO_SIZEOF_IOVS(snapshot_uio->uio_max_iovs);
+ 		bcopy((const void *)snapshot_uio->uio_iovbase, (void *)uio->uio_iovbase, n);
+ 		if (UIO_IS_SYS_SPACE(uio)) {
+-			struct kern_iovec *kiovp_old = uio_kiovp(snapshot_uio);
+-
+-			kiovp = uio_kiovp(uio);
++			/* the whole arrays: both uios may have moved on in theirs */
++			struct kern_iovec *kiovp_old = snapshot_uio->uio_iovbase;
++			struct kern_iovec *kiovp = uio->uio_iovbase;
+ 
+ 			for (n = 0; n < snapshot_uio->uio_max_iovs; ++n) {
+ 				kiovp_set_base(&kiovp[n],
+ 				    kiovp_get_base(&kiovp_old[n]));
+ 			}
+-		} else {
+-			uiovp = uio_uiovp(uio);
+-		}
+-
+-		/* advance to first nonzero iovec */
+-		for (n = 0; n < uio->uio_max_iovs; ++n) {
+-			if (UIO_IS_USER_SPACE(uio)) {
+-				if (uiovp->iov_len != 0) {
+-					break;
+-				}
+-
+-				uiovp = uio_advance_user(uio);
+-			} else {
+-				if (kiovp->iov_len != 0) {
+-					break;
+-				}
+-
+-				kiovp = uio_advance_sys(uio);
+-			}
+ 		}
+ 
+-		uio->uio_iovs = uio->uio_iovbase;
++		/* same position in the array as in the snapshot */
++		uio->uio_iovs = (void *)((uintptr_t)uio->uio_iovbase +
++		    ((uintptr_t)snapshot_uio->uio_iovs - (uintptr_t)snapshot_uio->uio_iovbase));
+ 	} else {
+ 		assert(uio->uio_iovs == NULL);
+ 	}
+--- a/xnu/iokit/Kernel/IOMemoryDescriptor.cpp
++++ b/xnu/iokit/Kernel/IOMemoryDescriptor.cpp
+@@ -25,6 +25,7 @@
+  *
+  * @APPLE_OSREFERENCE_LICENSE_HEADER_END@
+  */
++/* Modified 2027-01-01: the count of a copied request (APSL 2.0 section 2.2(b)). */
+ /* Modified 2026-11-01: Raspberry Pi 4 and 5 support (APSL 2.0 section 2.2(b)). */
+ #define IOKIT_ENABLE_SHARED_PTR
+ 
+@@ -2314,9 +2315,19 @@
+ #ifndef __LP64__
+ 			_rangesIsAllocated = true;
+ #endif /* !__LP64__ */
++			UInt32 skipped;
+ 			switch (type) {
+ 			case kIOMemoryTypeUIO:
+ 				_ranges.v = (IOVirtualRange *) uio_duplicate((uio_t) buffers);
++				if (!_ranges.v) {
++					return false;
++				}
++				// The copy starts at the first range that is not empty.
++				skipped = (UInt32) (uio_iovcnt((uio_t) buffers) - uio_iovcnt((uio_t) _ranges.v));
++				if (count <= skipped) {
++					return false;
++				}
++				count -= skipped;
+ 				break;
+ 
+ #ifndef __LP64__

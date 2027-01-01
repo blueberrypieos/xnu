@@ -1,0 +1,36 @@
+Description: The type check of IODeleteData works with the public headers alone
+ IODeleteData and IODeleteDataShareable check the type of the pointer with
+ KT_TYPES_COMPATIBLE, which kern/kalloc.h defines. IOLib.h has the same three
+ definitions now, for extensions that are built with the public headers only.
+Author: The Blueberry Pie OS Authors
+Forwarded: not-needed
+Last-Update: 2027-01-01
+
+--- a/xnu/iokit/IOKit/IOLib.h
++++ b/xnu/iokit/IOKit/IOLib.h
+@@ -26,6 +26,7 @@
+  * @APPLE_OSREFERENCE_LICENSE_HEADER_END@
+  */
+ /* Modified 2026-11-01: Raspberry Pi 4 and 5 support (APSL 2.0 section 2.2(b)). */
++/* Modified 2027-01-01: the type check of IODeleteData with the public headers alone (APSL 2.0 section 2.2(b)). */
+ /*
+  * Copyright (c) 1998 Apple Computer, Inc.  All rights reserved.
+  *
+@@ -97,6 +98,17 @@
+ 	return s;
+ }
+ 
++/* As in <kern/kalloc.h>, which is not among the public headers. */
++#ifndef KT_TYPES_COMPATIBLE
++#if __has_builtin(__builtin_xnu_type_summary)
++#define KT_TYPES_COMPATIBLE(t1, t2)    __builtin_xnu_types_compatible(t1, t2)
++#elif defined(__cplusplus)
++#define KT_TYPES_COMPATIBLE(t1, t2)    __is_same(__remove_cv(t1), __remove_cv(t2))
++#else
++#define KT_TYPES_COMPATIBLE(t1, t2)    __builtin_types_compatible_p(t1, t2)
++#endif
++#endif
++
+ #define IOKIT_TYPE_IS_COMPATIBLE_PTR(ptr, type) \
+ 	(KT_TYPES_COMPATIBLE(os_get_pointee_type(ptr), type) ||   \
+ 	    KT_TYPES_COMPATIBLE(os_get_pointee_type(ptr), void))  \

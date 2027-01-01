@@ -145,30 +145,31 @@ setUp(unsigned block)
 }
 
 static unsigned
-channelFor(unsigned block)
+channelFor(unsigned block, bool writing)
 {
 	static const unsigned pause[] = { 10, 250, 5000 };
-	static uint8_t attempts[BLOCKS];
-	static uint64_t next[BLOCKS];
+	static uint8_t attempts[2][BLOCKS];
+	static uint64_t next[2][BLOCKS];
 	const unsigned retries = sizeof(pause) / sizeof(pause[0]);
-	if (sChannels[block]) {
-		return sChannels[block];
+	const uint16_t &channel = sChannels[block];
+	if (channel && (!writing || (channel & CHANNEL_OURS))) {
+		return channel;
 	}
-	unsigned n = attempts[block];
+	unsigned n = attempts[writing][block];
 	if (!sObserver.words) {
 		if (!setUp(block)) {
 			return 0;
 		}
-	} else if (n) {
-		if (n > retries || mach_absolute_time() < next[block]) {
-			return 0;
+	} else if (n || (writing && channel)) {
+		if (n > retries || mach_absolute_time() < next[writing][block]) {
+			return channel;
 		}
 		setUp(block);
 	}
-	if (!sChannels[block] && attempts[block]++ < retries) {
-		clock_interval_to_deadline(pause[n], kMillisecondScale, &next[block]);
+	if (!(channel & CHANNEL_OURS) && attempts[writing][block]++ < retries) {
+		clock_interval_to_deadline(pause[n], kMillisecondScale, &next[writing][block]);
 	}
-	return sChannels[block];
+	return channel;
 }
 
 static bool
@@ -205,7 +206,7 @@ QcomSPMIRead(uint8_t sid, uint16_t address, void *data, size_t length, bool star
 		return kIOReturnTimeout;
 	}
 	IOReturn result = kIOReturnNoDevice;
-	unsigned channel = channelFor((uint32_t)sid << 8 | address >> 8) & ~CHANNEL_OURS;
+	unsigned channel = channelFor((uint32_t)sid << 8 | address >> 8, false) & ~CHANNEL_OURS;
 	if (channel != 0) {
 		volatile uint32_t *regs = &sObserver.words[CHANNEL_STRIDE / 4 * (channel - 1)];
 		result = runCommand(regs, COMMAND_READ | (uint32_t)(address & 0xFF) << 4 | (uint32_t)(length - 1));
@@ -232,7 +233,7 @@ QcomSPMIWrite(uint8_t sid, uint16_t address, uint8_t value)
 		return kIOReturnTimeout;
 	}
 	IOReturn result = kIOReturnNoDevice;
-	unsigned channel = channelFor((uint32_t)sid << 8 | address >> 8);
+	unsigned channel = channelFor((uint32_t)sid << 8 | address >> 8, true);
 	if (channel != 0 && !(channel & CHANNEL_OURS)) {
 		result = kIOReturnNotPermitted;
 	} else if (channel != 0) {

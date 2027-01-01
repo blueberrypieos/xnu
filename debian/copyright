@@ -8113,6 +8113,36 @@ Copyright: 2007-2012 Apple Inc.
  2026 The Blueberry Pie OS Authors
 License: LicenseRef-APSL-2.0-OS-reference
 
+Files: patches/0084-uio-position-in-the-iovec-array.patch
+Copyright: 1998-2021 Apple Inc.
+ 2000-2006 Apple Computer, Inc.
+ 1995 NeXT Computer, Inc.
+ 1982, 1986, 1991, 1993 The Regents of the University of California
+ UNIX System Laboratories, Inc.
+ 2026-2027 The Blueberry Pie OS Authors
+License: LicenseRef-APSL-2.0-OS-reference AND BSD-4-Clause-UC
+
+Files: patches/0085-tty-session-leader-reference.patch
+Copyright: 1997-2020 Apple Inc.
+ 1995, 1997 Apple Computer, Inc.
+ 1995 NeXT Computer, Inc.
+ 1982, 1986, 1989-1991, 1993 The Regents of the University of California
+ UNIX System Laboratories, Inc.
+ 2026-2027 The Blueberry Pie OS Authors
+License: LicenseRef-APSL-2.0-OS-reference AND BSD-4-Clause-UC
+
+Files: patches/0086-kqueue-nesting-levels.patch
+Copyright: 2000-2021 Apple Inc.
+ 2003 Apple Computer, Inc.
+ 1999-2001 Jonathan Lemon <jlemon@FreeBSD.org>
+ 2026-2027 The Blueberry Pie OS Authors
+License: LicenseRef-APSL-2.0-OS-reference AND BSD-2-Clause
+
+Files: patches/0087-iolib-type-check-in-public-headers.patch
+Copyright: 1998-2016 Apple Computer, Inc.
+ 2027 The Blueberry Pie OS Authors
+License: LicenseRef-APSL-2.0-OS-reference
+
 Files: patches/0049-child-controller-semaphore.patch
 Copyright: 2019 Apple Computer, Inc.
  2026 The Blueberry Pie OS Authors

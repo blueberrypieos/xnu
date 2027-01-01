@@ -1,0 +1,108 @@
+Description: The terminal takes a reference on the session leader
+ When a terminal is hung up, its session leader is looked up under the session
+ lock and referenced while it gets SIGHUP. A leader in the middle of an exec
+ is passed over, because exec needs the terminal's lock: proc_ref_nowait gives
+ its reference back then. TIOCGSID returns the ID that the session keeps.
+Author: The Blueberry Pie OS Authors
+Forwarded: not-needed
+Last-Update: 2027-01-01
+
+--- a/xnu/bsd/kern/kern_proc.c
++++ b/xnu/bsd/kern/kern_proc.c
+@@ -25,6 +25,7 @@
+  *
+  * @APPLE_OSREFERENCE_LICENSE_HEADER_END@
+  */
++/* Modified 2027-01-01: proc_ref_nowait gives back the reference on a process in an exec (APSL 2.0 section 2.2(b)). */
+ /* Modified 2026-11-14: task_read_for_pid honours com.apple.system-task-ports.read (APSL 2.0 section 2.2(b)). */
+ /* Copyright (c) 1995 NeXT Computer, Inc. All Rights Reserved */
+ /*
+@@ -1070,7 +1071,8 @@
+ 		if (wait) {
+ 			return proc_ref_wait_for_exec(p, bits, locked);
+ 		} else {
+-			/* can't wait - just return null */
++			/* can't wait - give the ref back, and just return null */
++			proc_rele(p);
+ 			return PROC_NULL;
+ 		}
+ 	}
+--- a/xnu/bsd/kern/tty.c
++++ b/xnu/bsd/kern/tty.c
+@@ -25,6 +25,7 @@
+  *
+  * @APPLE_OSREFERENCE_LICENSE_HEADER_END@
+  */
++/* Modified 2026-12-28: a reference on the session leader for its SIGHUP (APSL 2.0 section 2.2(b)). */
+ /*-
+  * Copyright (c) 1982, 1986, 1990, 1991, 1993
+  *      The Regents of the University of California.  All rights reserved.
+@@ -2038,8 +2039,24 @@
+ 		    !ISSET(tp->t_cflag, CLOCAL)) {
+ 			SET(tp->t_state, TS_ZOMBIE);
+ 			CLR(tp->t_state, TS_CONNECTED);
+-			if (tp->t_session && tp->t_session->s_leader) {
+-				psignal(tp->t_session->s_leader, SIGHUP);
++			if (tp->t_session) {
++				struct session *sessp = tp->t_session;
++				proc_t leader = PROC_NULL;
++
++				/*
++				 * The leader clears s_leader under the session lock
++				 * when it exits, and is freed only after that.
++				 * Don't wait for an exec here: it needs our tty lock.
++				 */
++				session_lock(sessp);
++				if (sessp->s_leader) {
++					leader = proc_ref_nowait(sessp->s_leader);
++				}
++				session_unlock(sessp);
++				if (leader != PROC_NULL) {
++					psignal(leader, SIGHUP);
++					proc_rele(leader);
++				}
+ 			}
+ 			ttyflush(tp, FREAD | FWRITE);
+ 			rval = 0;
+--- a/xnu/bsd/kern/tty_compat.c
++++ b/xnu/bsd/kern/tty_compat.c
+@@ -25,6 +25,7 @@
+  *
+  * @APPLE_OSREFERENCE_LICENSE_HEADER_END@
+  */
++/* Modified 2026-12-28: TIOCGSID returns the ID of the session (APSL 2.0 section 2.2(b)). */
+ /* Copyright (c) 1997 Apple Computer, Inc. All Rights Reserved */
+ /*-
+  * Copyright (c) 1982, 1986, 1991, 1993
+@@ -517,7 +518,11 @@
+ 			return ENOTTY;
+ 		}
+ 
+-		*(int *) data =  proc_getpid(tp->t_session->s_leader);
++		/*
++		 * The leader may exit at any time, so don't follow the pointer:
++		 * its pid is the ID of the session.
++		 */
++		*(int *) data = tp->t_session->s_sid;
+ 		break;
+ 
+ 	default:
+--- a/xnu/bsd/sys/proc_internal.h
++++ b/xnu/bsd/sys/proc_internal.h
+@@ -25,6 +25,7 @@
+  *
+  * @APPLE_OSREFERENCE_LICENSE_HEADER_END@
+  */
++/* Modified 2026-12-28: the lock that holds for s_leader (APSL 2.0 section 2.2(b)). */
+ /* Copyright (c) 1995, 1997 Apple Computer, Inc. All Rights Reserved */
+ /*-
+  * Copyright (c) 1986, 1989, 1991, 1993
+@@ -139,7 +140,7 @@
+ struct session {
+ 	lck_mtx_t               s_mlock;             /* session lock          */
+ 	LIST_ENTRY(session)     s_hash;              /* (LL) hash linkage     */
+-	struct proc            *s_leader;            /* (C)  session leader   */
++	struct proc            *s_leader;            /* (SL) session leader; referenced by nobody, NULL once it exits */
+ 	struct vnode           *s_ttyvp;             /* (SL) Vnode of controlling terminal */
+ 	struct tty             *s_ttyp;              /* (SL) Controlling terminal */
+ 	uint32_t                s_ttyvid;            /* (SL) Vnode id of the controlling terminal */
