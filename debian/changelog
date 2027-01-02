@@ -1,3 +1,9 @@
+xnu (12377.121.6+pie35) blueberry-pie-os; urgency=medium
+
+  * The MT8189 GPU now starts when the firmware leaves bus locks open.
+
+ -- Maxwell <maxwell@blueberrypieos.com>  Sat, 02 Jan 2027 05:06:00 +0000
+
 xnu (12377.121.6+pie34) blueberry-pie-os; urgency=medium
 
   * A kqueue can be put into others up to ten levels deep, and never into

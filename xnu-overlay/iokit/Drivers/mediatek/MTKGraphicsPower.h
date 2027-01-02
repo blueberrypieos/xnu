@@ -131,7 +131,7 @@ class Power
 	}
 
 	bool
-	stopped() const
+	domainsStopped() const
 	{
 		for (unsigned n = 0; n < DOMAINS; n++) {
 			uint32_t off = STOPPED | (n ? (uint32_t)SRAM_OFF : 0U);
@@ -139,8 +139,10 @@ class Power
 				return false;
 			}
 		}
-		return offStatus() && locksMatch(true);
+		return offStatus();
 	}
+
+	bool stopped() const { return domainsStopped() && locksMatch(true); }
 
 	bool
 	clockRight() const
@@ -235,15 +237,22 @@ class Power
 	}
 
 	bool
+	closeLocks()
+	{
+		for (const Lock &l : kLocks) {
+			r.write(l.block, l.set, l.bits);
+			if (!wait(l.block, l.state, l.bits, l.bits)) {
+				return false;
+			}
+		}
+		return true;
+	}
+
+	bool
 	domainOff(unsigned n)
 	{
-		if (n == 1) {
-			for (const Lock &l : kLocks) {
-				r.write(l.block, l.set, l.bits);
-				if (!wait(l.block, l.state, l.bits, l.bits)) {
-					return false;
-				}
-			}
+		if (n == 1 && !closeLocks()) {
+			return false;
 		}
 		if (n && (r.read(SPM, control(n)) & RESET_OFF) &&
 		    (!change(n, SRAM_OFF, true) || !wait(SPM, control(n), SRAM_IS_OFF, SRAM_IS_OFF))) {
@@ -482,8 +491,12 @@ public:
 		if (!offStatus()) {
 			return Busy;
 		}
-		if (!stopped() || !clockRight()) {
+		if (!domainsStopped() || !clockRight()) {
 			problem = "unexpected MFG controls or clock";
+			return NotReady;
+		}
+		if ((!locksMatch(true) && !closeLocks()) || !stopped()) {
+			problem = "MFG bus lock did not close";
 			return NotReady;
 		}
 		if (!supplies(0)) {
